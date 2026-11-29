@@ -29658,10 +29658,13 @@ try {
     const activeRawModel = String(lastCall?.model || state.lastData?.model || '').trim();
     const activeNorm = activeRawModel.toLowerCase();
     const isUsingOrch = /orchestrator|worker/.test(activeNorm);
+    const isUsingOrchCarbon = isUsingOrch && /carbon/.test(activeNorm);
     const isUsingHydro = !isUsingOrch && /hydrogen/.test(activeNorm);
     const isUsingNeon = !isUsingOrch && /neon/.test(activeNorm);
     const isUsingCarbon = !isUsingOrch && /carbon/.test(activeNorm);
-    // 按当前对话实测逐轮数据校准（结合系统前缀保底法则 ~27.5K）
+    const isNeonHighTier = isUsingNeon && /(high|xhigh)/i.test(activeRawModel);
+
+    // 按当前对话实测逐轮数据校准（结合 20x 缓存价差、Carbon ~1.65x 思考输出膨胀与系统前缀保底 ~27.5K）
     const authTurns = typeof buildAuthoritativeMainTurns === 'function' ? (buildAuthoritativeMainTurns()?.turns || []) : [];
     const mixedOrchTurns = authTurns.filter(tr => {
       const tCalls = Array.isArray(tr?.calls) ? tr.calls : [];
@@ -29672,17 +29675,31 @@ try {
     });
 
     const SYS_PREFIX_CACHE_FLOOR = 27500;
-    const recentTurnOuts = authTurns.slice(-8)
+    const CARBON_THINKING_MULT = 1.65;
+    const NEON_MED_OUT_FACTOR = 0.67;
+    const recentTurns = authTurns.slice(-8);
+    const recentTurnOuts = recentTurns
       .map(tr => (tr.calls || []).reduce((s, c) => s + Math.max(0, Number(c?.outputTokens || 0)), 0))
       .filter(v => v > 0);
     const avgTurnOut = recentTurnOuts.length
       ? Math.max(avgOut, Math.round(recentTurnOuts.reduce((a, b) => a + b, 0) / recentTurnOuts.length))
       : avgOut;
+    const avgCallsPerTurn = recentTurns.length
+      ? recentTurns.reduce((s, tr) => s + (Array.isArray(tr?.calls) ? tr.calls.length : 1), 0) / recentTurns.length
+      : 1;
+    const isComplexDebugSession = ctxTokens >= 80000 || avgCallsPerTurn >= 4;
+
+    // 归一化为同等任务下 Neon 标准输出量：若当前正在用 Carbon，按 1.65x 思考膨胀反推等效 Neon 输出
+    const baseNeonOut = (isUsingCarbon || isUsingOrchCarbon)
+      ? Math.max(250, Math.round(avgTurnOut / CARBON_THINKING_MULT))
+      : avgTurnOut;
+    const effectiveCarbonOut = Math.round(baseNeonOut * CARBON_THINKING_MULT);
+    const neonMedOut = Math.max(200, Math.round(baseNeonOut * NEON_MED_OUT_FACTOR));
 
     let orchHandoffCacheTokens = Math.min(ctxTokens, SYS_PREFIX_CACHE_FLOOR);
     let orchPlannerFrac = 0.25;
     let orchHandoffSampleCount = 0;
-    let orchMeasuredAvgStepCalls = 2;
+    let orchMeasuredAvgStepCalls = Math.max(2, Math.round(avgCallsPerTurn));
 
     if (mixedOrchTurns.length > 0) {
       let handoffCacheRatios = [];
@@ -29711,10 +29728,10 @@ try {
       }
     }
 
-    // 真实交接模型：
-    // 1) 规划步 (Neon): 若已有长上下文，规划切回也会重算部分前缀或增量，估算约 25% 上下文增量（若已连续用 Orchestrator 且规划高命中则折扣）+ 规划输出
+    // 真实交接模型（含工具声明变更导致 token-0 前缀断裂 + 复杂排错乒乓回退风险）：
+    // 1) 规划步 (Neon)
     const orchPlanUncached = ctxTokens > SYS_PREFIX_CACHE_FLOOR
-      ? Math.round(Math.min(ctxTokens, Math.max(8000, ctxTokens * (isUsingOrch ? 0.12 : orchPlannerFrac))))
+      ? Math.round(Math.min(ctxTokens, Math.max(8000, ctxTokens * (isUsingOrch ? 0.14 : orchPlannerFrac))))
       : ctxTokens;
     const orchPlanCached = Math.max(0, ctxTokens - orchPlanUncached);
     const orchPlanUsd = (
@@ -29723,20 +29740,20 @@ try {
       400 * neonRates.outputPerMillion
     ) / 1e6;
 
-    // 2) 执行步 (Hydrogen): 交接第 1 跳仅命中系统前缀缓存 (实测 ~27.5K 或本对话实测均值)，其余对话历史重算；后续同模型工具连调按增量重算
+    // 2) 执行步 (Hydrogen)：交接首跳仅保 ~27.5K 系统前缀或本对话实测前缀，其余历史重算；疑难排错额外计入 1.25x 试错/回退系数
     const execUncachedHandoff = Math.max(0, ctxTokens - orchHandoffCacheTokens);
     const followUpSteps = Math.max(0, Math.min(4, orchMeasuredAvgStepCalls - 2));
     const followUpInput = followUpSteps * Math.min(8000, Math.round(ctxTokens * 0.018));
     const followUpCache = followUpSteps * ctxTokens;
+    const pingPongFactor = isComplexDebugSession ? 1.25 : 1.0;
     const orchExecUsd = (
       execUncachedHandoff * hydroRates.inputPerMillion +
       orchHandoffCacheTokens * hydroRates.cacheReadPerMillion +
       followUpInput * hydroRates.inputPerMillion +
       followUpCache * hydroRates.cacheReadPerMillion +
-      avgTurnOut * hydroRates.outputPerMillion
+      baseNeonOut * pingPongFactor * hydroRates.outputPerMillion
     ) / 1e6;
     const orchCompareUsd = orchPlanUsd + orchExecUsd;
-    const coldSwitchPenaltyUsd = Math.max(0, orchCompareUsd - calcDirectUsd(hydroRates, hitRate));
 
     const fx = getEffectiveUsdToCnyRate();
     const fmtCny = (usd) => {
@@ -29745,44 +29762,59 @@ try {
       return cny < 0.01 ? '<¥0.01' : `¥${cny.toFixed(2)}`;
     };
 
-    const calcDirectTurnUsd = (rates, hit) => (
+    const calcDirectTurnUsd = (rates, hit, outTok = baseNeonOut) => (
       ctxTokens * (1 - hit) * rates.inputPerMillion +
       ctxTokens * hit * rates.cacheReadPerMillion +
-      avgTurnOut * rates.outputPerMillion
+      outTok * rates.outputPerMillion
     ) / 1e6;
+
+    const neonDirectUsd = calcDirectTurnUsd(neonRates, hitRate, baseNeonOut);
+    const neonMedDirectUsd = calcDirectTurnUsd(neonRates, hitRate, neonMedOut);
+    const hydroDirectUsd = calcDirectTurnUsd(hydroRates, hitRate, baseNeonOut);
+    const carbonEffectiveUsd = calcDirectTurnUsd(carbonRates, hitRate, effectiveCarbonOut);
+    const carbonPromoActive = todayYmd <= '2026-11-30';
 
     const routes = [
       {
-        id: 'hydrogen',
-        label: '直连 Hydrogen',
-        usd: calcDirectTurnUsd(hydroRates, hitRate),
-        meta: `本对话保缓存 ${Math.round(hitRate * 100)}% · 输出 ${formatReqCompactTokens(avgTurnOut)}`,
-        promo: hydroRates.isPromo ? '限时优惠' : '',
-        isCurrent: isUsingHydro
-      },
-      {
         id: 'neon',
-        label: '直连 Neon',
-        usd: calcDirectTurnUsd(neonRates, hitRate),
-        meta: `本对话保缓存 ${Math.round(hitRate * 100)}% · 输出 $${neonRates.outputPerMillion}/M`,
+        label: isNeonHighTier ? '直连 Neon (降Med更省)' : '直连 Neon',
+        usd: isNeonHighTier ? neonMedDirectUsd : neonDirectUsd,
+        rawUsd: neonDirectUsd,
+        meta: isNeonHighTier
+          ? `当前High ${fmtCny(neonDirectUsd)} · 降Medium约${fmtCny(neonMedDirectUsd)} · 保缓存${Math.round(hitRate * 100)}%`
+          : `主力推荐 · 保缓存 ${Math.round(hitRate * 100)}%（免20倍冷输入）`,
         promo: neonRates.isPromo ? '限时优惠' : '',
         isCurrent: isUsingNeon
       },
       {
+        id: 'hydrogen',
+        label: '直连 Hydrogen',
+        usd: hydroDirectUsd,
+        meta: isComplexDebugSession
+          ? `单轮低价 · 疑难排错易多轮试错反超Neon`
+          : `小改动/单文件最省 · 保缓存 ${Math.round(hitRate * 100)}%`,
+        promo: hydroRates.isPromo ? '限时优惠' : '',
+        isCurrent: isUsingHydro
+      },
+      {
         id: 'carbon',
         label: '直连 Carbon',
-        usd: calcDirectTurnUsd(carbonRates, hitRate),
-        meta: `缓存 $${carbonRates.cacheReadPerMillion}/M · 输出 $${carbonRates.outputPerMillion}/M`,
-        promo: carbonRates.isPromo ? '限时优惠' : '',
+        usd: carbonEffectiveUsd,
+        meta: carbonPromoActive
+          ? `含~1.65×思考膨胀(${formatReqCompactTokens(effectiveCarbonOut)}) · 12/1起翻倍$4/$20`
+          : `正价$4/$20 + ~1.65×思考膨胀 · 贵于Neon`,
+        promo: carbonPromoActive ? '5折至11/30' : '',
         isCurrent: isUsingCarbon
       },
       {
         id: 'orch',
-        label: 'Orchestrator',
-        usd: orchCompareUsd,
-        meta: orchHandoffSampleCount > 0
-          ? `本对话实测交接(${orchHandoffSampleCount}次) · 保前缀 ${formatReqCompactTokens(orchHandoffCacheTokens)}`
-          : `跨模型交接掉缓存 · 仅保 ${formatReqCompactTokens(orchHandoffCacheTokens)} 系统前缀`,
+        label: isUsingOrchCarbon ? 'Orchestrator (Carbon)' : 'Orchestrator (Neon)',
+        usd: isUsingOrchCarbon ? (orchCompareUsd + (carbonEffectiveUsd - neonDirectUsd)) : orchCompareUsd,
+        meta: isUsingOrchCarbon
+          ? `高危避坑：思考膨胀+掉缓存双重消耗`
+          : (orchHandoffSampleCount > 0
+            ? `本对话实测交接(${orchHandoffSampleCount}次) · 仅保${formatReqCompactTokens(orchHandoffCacheTokens)}前缀`
+            : `切模改工具前缀掉缓存 · 仅大工程并行子代理划算`),
         promo: '',
         isCurrent: isUsingOrch
       }
@@ -29796,7 +29828,7 @@ try {
         routes.push({
           id: 'active',
           label: `直连 ${activeRates.displayName || activeRawModel}`,
-          usd: calcDirectTurnUsd(activeRates, hitRate),
+          usd: calcDirectTurnUsd(activeRates, hitRate, baseNeonOut),
           meta: `自动识别 · 缓存 $${activeRates.cacheReadPerMillion}/M`,
           promo: activeRates.isPromo ? '限时优惠' : '',
           isCurrent: true
@@ -29804,9 +29836,13 @@ try {
       }
     }
 
+    // 推荐决策：复杂长上下文/多步排错优先考虑直连保缓存主力（Neon），轻量小改动直连 Hydrogen 最省；绝不推荐 Orchestrator (Carbon)
     const sorted = routes.slice().sort((a, b) => a.usd - b.usd);
-    const winner = sorted[0];
-    const runnerUp = sorted[1] || winner;
+    const effectiveWinner = isComplexDebugSession
+      ? (neonMedDirectUsd <= hydroDirectUsd * 1.6 ? routes.find(r => r.id === 'neon') : sorted[0])
+      : sorted[0];
+    const winner = effectiveWinner || sorted[0];
+    const runnerUp = sorted.find(r => r.id !== winner.id) || winner;
 
     if (typeof document?.createElement === 'function' && typeof gridEl.replaceChildren === 'function') {
       const cols = routes.map(r => {
@@ -29842,23 +29878,38 @@ try {
     }
 
     if (ctxTokens < 1000 && calls.length === 0) {
-      badgeEl.setAttribute('data-winner', 'orch');
-      badgeEl.textContent = '新会话建议：重代码用 Orchestrator';
-      if (reasonEl) reasonEl.textContent = '当前对话几乎无历史缓存包袱，多步/大段代码生成选 Orchestrator 更省；单轮短问答直连 Hydrogen 即可。';
+      badgeEl.setAttribute('data-winner', 'neon');
+      badgeEl.textContent = '新会话：主力用直连 Neon Medium';
+      if (reasonEl) reasonEl.textContent = '小改动用直连 Hydrogen；疑难排错/架构用直连 Neon (Medium/High) 保 ~95% 缓存；仅“短规划+多子代理并行大工程”才用 Orchestrator (Neon)。';
+    } else if (isUsingOrchCarbon) {
+      badgeEl.setAttribute('data-winner', 'neon');
+      badgeEl.textContent = '避坑：建议退出 Orchestrator (Carbon)';
+      if (reasonEl) reasonEl.textContent = `Orchestrator (Carbon) 同时叠加思考输出膨胀与切模掉缓存双重消耗，建议改用直连 Neon (Medium) 保缓存（约 ${fmtCny(neonMedDirectUsd)}/轮）。`;
+    } else if (isUsingCarbon) {
+      badgeEl.setAttribute('data-winner', 'neon');
+      badgeEl.textContent = carbonPromoActive ? '注意：Carbon 5折至11/30且思考膨胀高' : '建议切回直连 Neon Medium';
+      if (reasonEl) reasonEl.textContent = carbonPromoActive
+        ? `Carbon 虽然 11/30 前 5 折($2/$10)，但思考输出约 1.65× 膨胀实际约 ${fmtCny(carbonEffectiveUsd)}/轮，12/1 起翻倍至 $4/$20；日常开发直连 Neon Medium（约 ${fmtCny(neonMedDirectUsd)}/轮）更稳更省额度。`
+        : `Carbon 已恢复正价($4/$20)且思考输出膨胀严重，当前上下文 ${formatReqCompactTokens(ctxTokens)} 改用直连 Neon Medium 可省约 ${fmtCny(Math.max(0, carbonEffectiveUsd - neonMedDirectUsd))}/轮。`;
+    } else if (isUsingOrch && ctxTokens >= 50000) {
+      badgeEl.setAttribute('data-winner', 'neon');
+      badgeEl.textContent = `长上下文建议改直连 Neon · 省 ${fmtCny(Math.max(0.01, orchCompareUsd - neonMedDirectUsd))}/轮`;
+      if (reasonEl) reasonEl.textContent = `当前上下文 ${formatReqCompactTokens(ctxTokens)}，Orchestrator 切换模型/工具声明导致缓存断裂（冷输入为缓存价 20 倍），非大工程并行子代理任务建议改直连 Neon Medium。`;
+    } else if (isNeonHighTier) {
+      badgeEl.setAttribute('data-winner', 'neon');
+      badgeEl.textContent = `保持直连 Neon · 降Medium约省 ${fmtCny(Math.max(0.01, neonDirectUsd - neonMedDirectUsd))}/轮`;
+      if (reasonEl) reasonEl.textContent = `本对话上下文 ${formatReqCompactTokens(ctxTokens)} 且直连保缓存 ${Math.round(hitRate * 100)}% 远优于切 Orchestrator（约 ${fmtCny(orchCompareUsd)}/轮）；非超难架构时将思考档降为 Medium 可再砍输出消耗。`;
     } else {
-      const saveCny = Math.max(0.01, (runnerUp.usd - winner.usd) * fx);
+      const saveCny = Math.max(0.01, Math.abs(runnerUp.usd - winner.usd) * fx);
       badgeEl.setAttribute('data-winner', winner.id === 'orch' ? 'orch' : 'neon');
       badgeEl.textContent = winner.isCurrent
-        ? `当前最优：${winner.label} · 省 ¥${saveCny.toFixed(2)}/轮`
+        ? `当前最优：${winner.label}`
         : `推荐 ${winner.label} · 省 ¥${saveCny.toFixed(2)}/轮`;
       if (reasonEl) {
-        if (winner.id === 'orch') {
-          reasonEl.textContent = `基于本对话当前上下文 ${formatReqCompactTokens(ctxTokens)}，Orchestrator 跨模掉缓存影响仍小（约 ${fmtCny(winner.usd)}/轮）综合最低。`;
+        if (isComplexDebugSession && winner.id === 'neon') {
+          reasonEl.textContent = `本对话已进入长上下文/多步排错（${formatReqCompactTokens(ctxTokens)}），直连 Neon 保缓存 ${Math.round(hitRate * 100)}% 一步到位，避免 Orchestrator 乒乓掉缓存（约 ${fmtCny(orchCompareUsd)}/轮）与 Hydrogen 反复试错。`;
         } else {
-          const sampleNote = orchHandoffSampleCount > 0
-            ? `（本对话实测 Orchestrator 交接仅保 ${formatReqCompactTokens(orchHandoffCacheTokens)} 前缀，比直连贵 ${fmtCny(Math.max(0, orchCompareUsd - winner.usd))}）`
-            : `（长上下文切 Orchestrator 会丢对话历史缓存，单轮约 ${fmtCny(orchCompareUsd)}）`;
-          reasonEl.textContent = `基于本对话当前上下文 ${formatReqCompactTokens(ctxTokens)} 与 ${Math.round(hitRate * 100)}% 命中率，${winner.label} 保缓存${winner.promo ? '叠加限时优惠' : ''}最优${sampleNote}。`;
+          reasonEl.textContent = `基于本对话当前上下文 ${formatReqCompactTokens(ctxTokens)} 与 ${Math.round(hitRate * 100)}% 命中率，${winner.label} 综合成本最低（切 Orchestrator 约 ${fmtCny(orchCompareUsd)}/轮）。`;
         }
       }
     }
@@ -50041,13 +50092,14 @@ var cumLockedKey = null;
     const fx = typeof getEffectiveUsdToCnyRate === 'function' ? getEffectiveUsdToCnyRate() : 6.67;
 
     let actualUSD = 0;
+    let tieredOptUSD = 0;
     let ifAllHydroUSD = 0;
-    let ifAllCarbonUSD = 0;
     let cacheLossUSD = 0;
+    let carbonActualUSD = 0;
+    let neonHighOutSaveUSD = 0;
     let totalTokens = 0;
     let uncachedTokens = 0;
     let cacheTokens = 0;
-    let highPriceTokens = 0;
     const byModelFamily = new Map();
 
     const todayStr = formatLocalYmd(new Date());
@@ -50091,22 +50143,38 @@ var cumLockedKey = null;
           byModelFamily.set(mk, prev);
 
           const cHydro = core.calculateReferenceModelCost(usage, 'gemini-4-hydrogen', { pricingDate: dKey, mode: 'all' });
-          const cCarbon = core.calculateReferenceModelCost(usage, 'gemini-4-carbon', { pricingDate: dKey, mode: 'all' });
           const hydroUsd = Number(cHydro?.totalCostUSD || actUsd);
-          const carbonUsd = Number(cCarbon?.totalCostUSD || actUsd);
-
           const isCheaperThanHydro = (mk === 'gemini-3.8-flash' || mk === 'gemini-3.5-flash-lite');
           ifAllHydroUSD += isCheaperThanHydro ? actUsd : Math.min(actUsd, hydroUsd);
-          ifAllCarbonUSD += isCheaperThanHydro ? actUsd : carbonUsd;
 
-          if (!isCheaperThanHydro && actUsd > hydroUsd * 1.15) {
-            highPriceTokens += tot;
+          // 分层现实优化估算（不把复杂 Neon 任务盲目等量换算成 Hydrogen）：
+          // 1) Neon High/XHigh -> 降为 Neon Medium（输出约减少 33%，保留高缓存）
+          // 2) Carbon -> 考虑 ~1.65x 思考输出膨胀与 12/1 翻倍，换算为等效 Neon Medium 成本
+          // 3) Opus -> 改用直连 Neon Medium
+          // 4) Hydrogen / Flash -> 保持原低价
+          const rawLower = String(rawKey || '').toLowerCase();
+          if (mk === 'gemini-4-neon' && (rawLower.includes(':high') || rawLower.includes(':xhigh'))) {
+            const medUsage = { inputTokens: inp, cacheTokens: ca, outputTokens: Math.round(out * 0.67), totalTokens: inp + ca + Math.round(out * 0.67) };
+            const medUsd = Number(core.calculateReferenceModelCost(medUsage, 'gemini-4-neon', { pricingDate: dKey, mode: 'all' })?.totalCostUSD || actUsd);
+            tieredOptUSD += Math.min(actUsd, medUsd);
+            neonHighOutSaveUSD += Math.max(0, actUsd - medUsd);
+          } else if (mk === 'gemini-4-carbon') {
+            carbonActualUSD += actUsd;
+            const eqNeonOut = Math.round(out / 1.65);
+            const eqNeonUsage = { inputTokens: inp, cacheTokens: ca, outputTokens: eqNeonOut, totalTokens: inp + ca + eqNeonOut };
+            const eqNeonUsd = Number(core.calculateReferenceModelCost(eqNeonUsage, 'gemini-4-neon', { pricingDate: dKey, mode: 'all' })?.totalCostUSD || actUsd);
+            tieredOptUSD += Math.min(actUsd, eqNeonUsd);
+          } else if (mk === 'claude-opus-5-5') {
+            const eqNeonUsd = Number(core.calculateReferenceModelCost(usage, 'gemini-4-neon', { pricingDate: dKey, mode: 'all' })?.totalCostUSD || actUsd);
+            tieredOptUSD += Math.min(actUsd, eqNeonUsd);
+          } else {
+            tieredOptUSD += actUsd;
           }
 
-          // 若能保持 85% 命中率，本可从缓存读取节省的费用
+          // 以直连单模型 90% 理想缓存命中为基准，核算因跨模/乒乓/超时导致的 20 倍冷输入额外损耗
           const tier = cAct?.matchedTier;
           if (tier && inp + ca > 0) {
-            const targetUncached = (inp + ca) * 0.15;
+            const targetUncached = (inp + ca) * 0.10;
             if (inp > targetUncached) {
               const extraUncached = inp - targetUncached;
               const diffPerM = Math.max(0, Number(tier.inputPerMillion || 0) - Number(tier.cacheReadPerMillion || 0));
@@ -50124,8 +50192,8 @@ var cumLockedKey = null;
         const cAct = core.calculateReferenceModelCost(usage, 'gemini-3.8-flash', { pricingDate: dKey, mode: 'all' });
         const actUsd = Number(cAct?.totalCostUSD || 0);
         actualUSD += actUsd;
+        tieredOptUSD += actUsd;
         ifAllHydroUSD += actUsd;
-        ifAllCarbonUSD += actUsd;
         totalTokens += tot;
         uncachedTokens += inp;
         cacheTokens += ca;
@@ -50137,14 +50205,14 @@ var cumLockedKey = null;
       return;
     }
 
-    // 月度视图如对齐了本月后端权威混合总价则同步差额锚点
+    // 月度视图对齐当月后端权威混合总价锚点
     if (viewType === 'monthly' && heatMonthOffset === 0) {
       const authMonthUsd = Number(ANTIGRAVITY_TOKEN_DATA?.referenceCost?.currentMonthHybrid?.hybrid?.combinedTotalUSD || 0);
       if (authMonthUsd > 0 && Math.abs(authMonthUsd - actualUSD) > 0.01) {
         const scale = authMonthUsd / Math.max(0.0001, actualUSD);
         actualUSD = authMonthUsd;
+        tieredOptUSD = tieredOptUSD * scale;
         ifAllHydroUSD = ifAllHydroUSD * scale;
-        ifAllCarbonUSD = ifAllCarbonUSD * scale;
       }
     }
 
@@ -50167,8 +50235,8 @@ var cumLockedKey = null;
       return cny < 0.01 ? '<¥0.01' : `¥${cny.toFixed(2)}`;
     };
 
+    const tieredSaveUSD = Math.max(0, actualUSD - tieredOptUSD);
     const hydroSaveUSD = Math.max(0, actualUSD - ifAllHydroUSD);
-    const carbonSaveUSD = Math.max(0, actualUSD - ifAllCarbonUSD);
     const topFamilies = Array.from(byModelFamily.entries())
       .sort((a, b) => b[1].usd - a[1].usd)
       .slice(0, 3)
@@ -50176,26 +50244,27 @@ var cumLockedKey = null;
       .join(' · ');
     const hitPctAll = (uncachedTokens + cacheTokens) > 0 ? ((cacheTokens / (uncachedTokens + cacheTokens)) * 100).toFixed(1) : '0.0';
 
-    const saveCnyHydro = hydroSaveUSD * fx;
+    const saveCnyTiered = tieredSaveUSD * fx;
     const cacheLossCny = cacheLossUSD * fx;
-    if (saveCnyHydro >= 1 || cacheLossCny >= 1) {
-      const totalPotentialCny = saveCnyHydro + cacheLossCny;
+    const totalActionableSaveCny = saveCnyTiered + cacheLossCny;
+    if (totalActionableSaveCny >= 1) {
       badgeEl.setAttribute('data-tone', 'save');
-      badgeEl.textContent = `优化潜力约省 ¥${totalPotentialCny.toFixed(2)}`;
+      badgeEl.textContent = `保缓存+降档约省 ¥${totalActionableSaveCny.toFixed(2)}`;
     } else {
       badgeEl.setAttribute('data-tone', 'good');
       badgeEl.textContent = '当前周期路由与缓存健康';
     }
 
     if (reasonEl) {
-      const parts = [`本周期实花 ${fmtCny(actualUSD)}（命中率 ${hitPctAll}%${topFamilies ? ` · 支出占比 ${topFamilies}` : ''}）。`];
-      if (saveCnyHydro >= 0.5) {
-        parts.push(`将高价模型（Neon/Opus/Carbon）改用直连 Hydrogen 约可省 ${fmtCny(hydroSaveUSD)}；`);
+      const parts = [`本周期实花 ${fmtCny(actualUSD)}（平均命中 ${hitPctAll}%${topFamilies ? ` · 支出占比 ${topFamilies}` : ''}）。`];
+      if (cacheLossCny >= 1) {
+        parts.push(`冷输入为缓存价 20 倍，因跨模切换/Orchestrator 乒乓或断档低于 90% 命中多付约 ${fmtCny(cacheLossUSD)}；`);
       }
-      if (cacheLossCny >= 0.5) {
-        parts.push(`未命中缓存输入额外多付约 ${fmtCny(cacheLossUSD)}，建议减少跨模型切换与长停顿冷重算。`);
-      } else {
-        parts.push('缓存保持良好，无明显掉缓存额外损失。');
+      if (saveCnyTiered >= 0.5) {
+        parts.push(`将 Neon High 降为 Medium 及替换超高耗模型可再省约 ${fmtCny(tieredSaveUSD)}。`);
+      }
+      if (carbonActualUSD > 0 && todayStr <= '2026-11-30') {
+        parts.push('提示：Carbon 5折于 11/30 截止，12/1 起翻倍至 $4/$20，日常主力建议用直连 Neon Medium。');
       }
       reasonEl.textContent = parts.join('');
     }
@@ -50205,24 +50274,24 @@ var cumLockedKey = null;
         lbl: '本周期实际花费',
         val: fmtCny(actualUSD),
         meta: `${fmtYi(totalTokens)} Token · ${topFamilies || '混合计价'}`,
-        best: saveCnyHydro < 0.5 && cacheLossCny < 0.5
+        best: totalActionableSaveCny < 1
       },
       {
-        lbl: '高耗改用 Hydrogen',
-        val: fmtCny(ifAllHydroUSD),
-        meta: saveCnyHydro >= 0.01 ? `比实花省 ${fmtCny(hydroSaveUSD)}` : '已接近最低模型档',
-        best: saveCnyHydro >= 0.5 && ifAllHydroUSD <= ifAllCarbonUSD
+        lbl: '直连 Neon Med 分层优化',
+        val: fmtCny(tieredOptUSD),
+        meta: saveCnyTiered >= 0.01 ? `降思考档/去重耗约省 ${fmtCny(tieredSaveUSD)}` : '模型档位已较合理',
+        best: saveCnyTiered >= 0.5
       },
       {
-        lbl: '同周期 Carbon (含优惠)',
-        val: fmtCny(ifAllCarbonUSD),
-        meta: carbonSaveUSD > 0.01 ? `比实花省 ${fmtCny(carbonSaveUSD)}` : `比 Hydrogen 贵 ${fmtCny(Math.max(0, ifAllCarbonUSD - ifAllHydroUSD))}`,
+        lbl: '掉缓存额外损耗(20×)',
+        val: fmtCny(cacheLossUSD),
+        meta: `当前命中 ${hitPctAll}% vs 90% 直连基准`,
         best: false
       },
       {
-        lbl: '掉缓存额外损耗',
-        val: fmtCny(cacheLossUSD),
-        meta: `当前平均命中 ${hitPctAll}%（vs 85% 基准）`,
+        lbl: '轻量全直连 Hydrogen',
+        val: fmtCny(ifAllHydroUSD),
+        meta: `小改动理论下限(省${fmtCny(hydroSaveUSD)} · 难Bug易试错)`,
         best: false
       }
     ];
@@ -70714,7 +70783,7 @@ if (typeof dismissNextPromptSuggestion === 'function') dismissNextPromptSuggesti
   }
 
   globalThis.__AGContextMeter = {
-    buildId: '7d1cda910c56dbf8',
+    buildId: '8ce36aff5bac128b',
     version: METER_RENDERER_VERSION,
     ensureAlive: () => {
       if (state.disposed) return false;

@@ -921,13 +921,14 @@
     const fx = typeof getEffectiveUsdToCnyRate === 'function' ? getEffectiveUsdToCnyRate() : 6.67;
 
     let actualUSD = 0;
+    let tieredOptUSD = 0;
     let ifAllHydroUSD = 0;
-    let ifAllCarbonUSD = 0;
     let cacheLossUSD = 0;
+    let carbonActualUSD = 0;
+    let neonHighOutSaveUSD = 0;
     let totalTokens = 0;
     let uncachedTokens = 0;
     let cacheTokens = 0;
-    let highPriceTokens = 0;
     const byModelFamily = new Map();
 
     const todayStr = formatLocalYmd(new Date());
@@ -971,22 +972,38 @@
           byModelFamily.set(mk, prev);
 
           const cHydro = core.calculateReferenceModelCost(usage, 'gemini-4-hydrogen', { pricingDate: dKey, mode: 'all' });
-          const cCarbon = core.calculateReferenceModelCost(usage, 'gemini-4-carbon', { pricingDate: dKey, mode: 'all' });
           const hydroUsd = Number(cHydro?.totalCostUSD || actUsd);
-          const carbonUsd = Number(cCarbon?.totalCostUSD || actUsd);
-
           const isCheaperThanHydro = (mk === 'gemini-3.8-flash' || mk === 'gemini-3.5-flash-lite');
           ifAllHydroUSD += isCheaperThanHydro ? actUsd : Math.min(actUsd, hydroUsd);
-          ifAllCarbonUSD += isCheaperThanHydro ? actUsd : carbonUsd;
 
-          if (!isCheaperThanHydro && actUsd > hydroUsd * 1.15) {
-            highPriceTokens += tot;
+          // 分层现实优化估算（不把复杂 Neon 任务盲目等量换算成 Hydrogen）：
+          // 1) Neon High/XHigh -> 降为 Neon Medium（输出约减少 33%，保留高缓存）
+          // 2) Carbon -> 考虑 ~1.65x 思考输出膨胀与 12/1 翻倍，换算为等效 Neon Medium 成本
+          // 3) Opus -> 改用直连 Neon Medium
+          // 4) Hydrogen / Flash -> 保持原低价
+          const rawLower = String(rawKey || '').toLowerCase();
+          if (mk === 'gemini-4-neon' && (rawLower.includes(':high') || rawLower.includes(':xhigh'))) {
+            const medUsage = { inputTokens: inp, cacheTokens: ca, outputTokens: Math.round(out * 0.67), totalTokens: inp + ca + Math.round(out * 0.67) };
+            const medUsd = Number(core.calculateReferenceModelCost(medUsage, 'gemini-4-neon', { pricingDate: dKey, mode: 'all' })?.totalCostUSD || actUsd);
+            tieredOptUSD += Math.min(actUsd, medUsd);
+            neonHighOutSaveUSD += Math.max(0, actUsd - medUsd);
+          } else if (mk === 'gemini-4-carbon') {
+            carbonActualUSD += actUsd;
+            const eqNeonOut = Math.round(out / 1.65);
+            const eqNeonUsage = { inputTokens: inp, cacheTokens: ca, outputTokens: eqNeonOut, totalTokens: inp + ca + eqNeonOut };
+            const eqNeonUsd = Number(core.calculateReferenceModelCost(eqNeonUsage, 'gemini-4-neon', { pricingDate: dKey, mode: 'all' })?.totalCostUSD || actUsd);
+            tieredOptUSD += Math.min(actUsd, eqNeonUsd);
+          } else if (mk === 'claude-opus-5-5') {
+            const eqNeonUsd = Number(core.calculateReferenceModelCost(usage, 'gemini-4-neon', { pricingDate: dKey, mode: 'all' })?.totalCostUSD || actUsd);
+            tieredOptUSD += Math.min(actUsd, eqNeonUsd);
+          } else {
+            tieredOptUSD += actUsd;
           }
 
-          // 若能保持 85% 命中率，本可从缓存读取节省的费用
+          // 以直连单模型 90% 理想缓存命中为基准，核算因跨模/乒乓/超时导致的 20 倍冷输入额外损耗
           const tier = cAct?.matchedTier;
           if (tier && inp + ca > 0) {
-            const targetUncached = (inp + ca) * 0.15;
+            const targetUncached = (inp + ca) * 0.10;
             if (inp > targetUncached) {
               const extraUncached = inp - targetUncached;
               const diffPerM = Math.max(0, Number(tier.inputPerMillion || 0) - Number(tier.cacheReadPerMillion || 0));
@@ -1004,8 +1021,8 @@
         const cAct = core.calculateReferenceModelCost(usage, 'gemini-3.8-flash', { pricingDate: dKey, mode: 'all' });
         const actUsd = Number(cAct?.totalCostUSD || 0);
         actualUSD += actUsd;
+        tieredOptUSD += actUsd;
         ifAllHydroUSD += actUsd;
-        ifAllCarbonUSD += actUsd;
         totalTokens += tot;
         uncachedTokens += inp;
         cacheTokens += ca;
@@ -1017,14 +1034,14 @@
       return;
     }
 
-    // 月度视图如对齐了本月后端权威混合总价则同步差额锚点
+    // 月度视图对齐当月后端权威混合总价锚点
     if (viewType === 'monthly' && heatMonthOffset === 0) {
       const authMonthUsd = Number(ANTIGRAVITY_TOKEN_DATA?.referenceCost?.currentMonthHybrid?.hybrid?.combinedTotalUSD || 0);
       if (authMonthUsd > 0 && Math.abs(authMonthUsd - actualUSD) > 0.01) {
         const scale = authMonthUsd / Math.max(0.0001, actualUSD);
         actualUSD = authMonthUsd;
+        tieredOptUSD = tieredOptUSD * scale;
         ifAllHydroUSD = ifAllHydroUSD * scale;
-        ifAllCarbonUSD = ifAllCarbonUSD * scale;
       }
     }
 
@@ -1047,8 +1064,8 @@
       return cny < 0.01 ? '<¥0.01' : `¥${cny.toFixed(2)}`;
     };
 
+    const tieredSaveUSD = Math.max(0, actualUSD - tieredOptUSD);
     const hydroSaveUSD = Math.max(0, actualUSD - ifAllHydroUSD);
-    const carbonSaveUSD = Math.max(0, actualUSD - ifAllCarbonUSD);
     const topFamilies = Array.from(byModelFamily.entries())
       .sort((a, b) => b[1].usd - a[1].usd)
       .slice(0, 3)
@@ -1056,26 +1073,27 @@
       .join(' · ');
     const hitPctAll = (uncachedTokens + cacheTokens) > 0 ? ((cacheTokens / (uncachedTokens + cacheTokens)) * 100).toFixed(1) : '0.0';
 
-    const saveCnyHydro = hydroSaveUSD * fx;
+    const saveCnyTiered = tieredSaveUSD * fx;
     const cacheLossCny = cacheLossUSD * fx;
-    if (saveCnyHydro >= 1 || cacheLossCny >= 1) {
-      const totalPotentialCny = saveCnyHydro + cacheLossCny;
+    const totalActionableSaveCny = saveCnyTiered + cacheLossCny;
+    if (totalActionableSaveCny >= 1) {
       badgeEl.setAttribute('data-tone', 'save');
-      badgeEl.textContent = `优化潜力约省 ¥${totalPotentialCny.toFixed(2)}`;
+      badgeEl.textContent = `保缓存+降档约省 ¥${totalActionableSaveCny.toFixed(2)}`;
     } else {
       badgeEl.setAttribute('data-tone', 'good');
       badgeEl.textContent = '当前周期路由与缓存健康';
     }
 
     if (reasonEl) {
-      const parts = [`本周期实花 ${fmtCny(actualUSD)}（命中率 ${hitPctAll}%${topFamilies ? ` · 支出占比 ${topFamilies}` : ''}）。`];
-      if (saveCnyHydro >= 0.5) {
-        parts.push(`将高价模型（Neon/Opus/Carbon）改用直连 Hydrogen 约可省 ${fmtCny(hydroSaveUSD)}；`);
+      const parts = [`本周期实花 ${fmtCny(actualUSD)}（平均命中 ${hitPctAll}%${topFamilies ? ` · 支出占比 ${topFamilies}` : ''}）。`];
+      if (cacheLossCny >= 1) {
+        parts.push(`冷输入为缓存价 20 倍，因跨模切换/Orchestrator 乒乓或断档低于 90% 命中多付约 ${fmtCny(cacheLossUSD)}；`);
       }
-      if (cacheLossCny >= 0.5) {
-        parts.push(`未命中缓存输入额外多付约 ${fmtCny(cacheLossUSD)}，建议减少跨模型切换与长停顿冷重算。`);
-      } else {
-        parts.push('缓存保持良好，无明显掉缓存额外损失。');
+      if (saveCnyTiered >= 0.5) {
+        parts.push(`将 Neon High 降为 Medium 及替换超高耗模型可再省约 ${fmtCny(tieredSaveUSD)}。`);
+      }
+      if (carbonActualUSD > 0 && todayStr <= '2026-11-30') {
+        parts.push('提示：Carbon 5折于 11/30 截止，12/1 起翻倍至 $4/$20，日常主力建议用直连 Neon Medium。');
       }
       reasonEl.textContent = parts.join('');
     }
@@ -1085,24 +1103,24 @@
         lbl: '本周期实际花费',
         val: fmtCny(actualUSD),
         meta: `${fmtYi(totalTokens)} Token · ${topFamilies || '混合计价'}`,
-        best: saveCnyHydro < 0.5 && cacheLossCny < 0.5
+        best: totalActionableSaveCny < 1
       },
       {
-        lbl: '高耗改用 Hydrogen',
-        val: fmtCny(ifAllHydroUSD),
-        meta: saveCnyHydro >= 0.01 ? `比实花省 ${fmtCny(hydroSaveUSD)}` : '已接近最低模型档',
-        best: saveCnyHydro >= 0.5 && ifAllHydroUSD <= ifAllCarbonUSD
+        lbl: '直连 Neon Med 分层优化',
+        val: fmtCny(tieredOptUSD),
+        meta: saveCnyTiered >= 0.01 ? `降思考档/去重耗约省 ${fmtCny(tieredSaveUSD)}` : '模型档位已较合理',
+        best: saveCnyTiered >= 0.5
       },
       {
-        lbl: '同周期 Carbon (含优惠)',
-        val: fmtCny(ifAllCarbonUSD),
-        meta: carbonSaveUSD > 0.01 ? `比实花省 ${fmtCny(carbonSaveUSD)}` : `比 Hydrogen 贵 ${fmtCny(Math.max(0, ifAllCarbonUSD - ifAllHydroUSD))}`,
+        lbl: '掉缓存额外损耗(20×)',
+        val: fmtCny(cacheLossUSD),
+        meta: `当前命中 ${hitPctAll}% vs 90% 直连基准`,
         best: false
       },
       {
-        lbl: '掉缓存额外损耗',
-        val: fmtCny(cacheLossUSD),
-        meta: `当前平均命中 ${hitPctAll}%（vs 85% 基准）`,
+        lbl: '轻量全直连 Hydrogen',
+        val: fmtCny(ifAllHydroUSD),
+        meta: `小改动理论下限(省${fmtCny(hydroSaveUSD)} · 难Bug易试错)`,
         best: false
       }
     ];
