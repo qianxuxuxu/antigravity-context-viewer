@@ -29518,8 +29518,76 @@ try {
 
   let sessionCostCalls = null;
   let sessionCostSubSig = '';
-  let sessionHybridCost = null;
-  let sessionSubagentHybridCost = null;
+  let sessionRealMainUsd = 0;
+  let sessionRealSubUsd = 0;
+
+  function summarizeCallsRealModelCostUsd(calls = []) {
+    if (!Array.isArray(calls) || calls.length === 0) return 0;
+    const core = typeof __AGContextMeterCore !== 'undefined' ? __AGContextMeterCore : null;
+    const todayYmd = getTodayLocalYmd();
+    let totalUsd = 0;
+    for (const c of calls) {
+      if (!c || typeof c !== 'object') continue;
+      if (c.isPriced && Number.isFinite(Number(c.costUSD)) && Number(c.costUSD) >= 0) {
+        totalUsd += Number(c.costUSD);
+        continue;
+      }
+      const inp = Math.max(0, Number(c.inputTokens || 0) + Number(c.cacheCreationInputTokens || 0));
+      const cr = Math.max(0, Number(c.cacheReadTokens ?? c.cacheTokens ?? 0));
+      const out = Math.max(0, Number(c.outputTokens || 0));
+      const tot = inp + cr + out;
+      if (tot <= 0) continue;
+      const usage = { inputTokens: inp, cacheTokens: cr, outputTokens: out, totalTokens: tot };
+      const rawM = String(c.modelId || c.modelRaw || c.model || c.attributedModelLabel || c.modelLabel || '').trim();
+      let dStr = todayYmd;
+      if (c.date && /^\d{4}-\d{2}-\d{2}/.test(String(c.date))) {
+        dStr = String(c.date).slice(0, 10);
+      } else if (c.timestamp) {
+        const dt = new Date(c.timestamp);
+        if (!Number.isNaN(dt.getTime())) {
+          dStr = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+        }
+      }
+      let calc = (core && typeof core.calculateReferenceModelCost === 'function' && rawM)
+        ? core.calculateReferenceModelCost(usage, rawM, { pricingDate: dStr, mode: 'all' })
+        : null;
+      if (!calc || !Number.isFinite(Number(calc.totalCostUSD)) || Number(calc.totalCostUSD) <= 0) {
+        calc = (core && typeof core.calculateReferenceModelCost === 'function')
+          ? core.calculateReferenceModelCost(usage, 'gemini-3.8-flash', { pricingDate: dStr, mode: 'all' })
+          : null;
+      }
+      totalUsd += Number(calc?.totalCostUSD || 0);
+    }
+    return totalUsd;
+  }
+
+  function attachSubagentsToTurns(turns = []) {
+    if (!Array.isArray(turns) || turns.length === 0) return turns;
+    const allMain = turns.flatMap(t => Array.isArray(t?.calls) ? t.calls : []);
+    const extraSubs = collectDeduplicatedSessionSubagentCalls(allMain);
+    for (const tr of turns) {
+      if (tr) tr.subagentCalls = [];
+    }
+    if (extraSubs.length === 0) return turns;
+    const turnStarts = turns.map(tr => {
+      const tsList = (tr?.calls || []).map(c => Number(c?.timestamp || 0)).filter(v => v > 0);
+      return tsList.length ? Math.min(...tsList) : 0;
+    });
+    for (const sc of extraSubs) {
+      const sTs = Number(sc?.timestamp || 0);
+      let targetIdx = turns.length - 1;
+      if (sTs > 0 && turnStarts.some(v => v > 0)) {
+        for (let i = turns.length - 1; i >= 0; i--) {
+          if (turnStarts[i] > 0 && turnStarts[i] <= sTs) {
+            targetIdx = i;
+            break;
+          }
+        }
+      }
+      turns[targetIdx].subagentCalls.push(sc);
+    }
+    return turns;
+  }
 
   function collectDeduplicatedSessionSubagentCalls(mainCalls = []) {
     const tl = state.sessionTimeline;
@@ -29585,40 +29653,37 @@ try {
     if (sessionCostCalls !== activeCalls || sessionCostSubSig !== nextSubSig) {
       sessionCostCalls = activeCalls;
       sessionCostSubSig = nextSubSig;
-      sessionHybridCost = __AGContextMeterCore.summarizeSessionHybridCost(activeCalls);
-      sessionSubagentHybridCost = subagentCalls.length > 0
-        ? __AGContextMeterCore.summarizeSessionHybridCost(subagentCalls)
-        : null;
+      sessionRealMainUsd = summarizeCallsRealModelCostUsd(activeCalls);
+      sessionRealSubUsd = subagentCalls.length > 0 ? summarizeCallsRealModelCostUsd(subagentCalls) : 0;
     }
-    const mainTotal = Number(sessionHybridCost?.combinedTotalUSD || 0);
-    const subTotal = Number(sessionSubagentHybridCost?.combinedTotalUSD || 0);
+    const mainTotal = sessionRealMainUsd;
+    const subTotal = sessionRealSubUsd;
     const sessTotal = mainTotal + subTotal;
-    if (latestCall?.isPriced && Number.isFinite(latestCall.costUSD)) {
-      const roundCost = latestCall.costUSD || 0;
-      const roundCostStr = roundCost < 0.01 ? '<$0.01' : `≈$${roundCost.toFixed(4)}`;
-      const estLabel = latestCall.status === 'streaming' ? t('cost.streamingEst') : t('cost.returnedEst');
+
+    // 「本轮」按完整最新一轮（含该轮所有工具调用 + 归属子代理）真实模型费率合计，避免仅显示最后 1 跳的 0.几元
+    const authTurns = typeof buildAuthoritativeMainTurns === 'function' ? attachSubagentsToTurns(buildAuthoritativeMainTurns()?.turns || []) : [];
+    const latestTurn = authTurns.length > 0 ? authTurns[authTurns.length - 1] : null;
+    const latestTurnMainUsd = latestTurn ? summarizeCallsRealModelCostUsd(latestTurn.calls || []) : (latestCall ? summarizeCallsRealModelCostUsd([latestCall]) : 0);
+    const latestTurnSubUsd = latestTurn && Array.isArray(latestTurn.subagentCalls) && latestTurn.subagentCalls.length > 0
+      ? summarizeCallsRealModelCostUsd(latestTurn.subagentCalls)
+      : 0;
+    const roundTotalUsd = latestTurnMainUsd + latestTurnSubUsd;
+
+    if (roundTotalUsd > 0) {
+      const roundCostStr = roundTotalUsd < 0.01 ? '<$0.01' : `≈$${roundTotalUsd.toFixed(4)}`;
+      const estLabel = latestCall?.status === 'streaming' ? t('cost.streamingEst') : t('cost.returnedEst');
       roundCostText.textContent = t('cost.latestTurn', { val: roundCostStr, label: estLabel });
       if (currentPanelLanguage === 'zh-CN') {
-        roundCostText.setAttribute('data-cny-display', `本轮：${formatCnyFromUsd(roundCost)}`);
+        const subPart = latestTurnSubUsd > 0 ? `（含子代理 ${formatCnyFromUsd(latestTurnSubUsd, { prefix: '' })}）` : '';
+        roundCostText.setAttribute('data-cny-display', `本轮：${formatCnyFromUsd(roundTotalUsd)}${subPart}`);
       } else {
         roundCostText.removeAttribute('data-cny-display');
       }
-      roundCostText.title = t('cost.modelTip', {
-        model: latestCall.model,
-        input: fmt(latestCall.inputTokens),
-        cache: fmt(latestCall.cacheTokens),
-        output: fmt(latestCall.outputTokens),
-        cost: roundCost.toFixed(6)
-      });
-    } else if (sessionHybridCost.latestEstimateUSD !== null) {
-      const roundCost = sessionHybridCost.latestEstimateUSD;
-      roundCostText.textContent = t('cost.latestTurn', { val: roundCost < 0.01 ? '<$0.01' : `≈$${roundCost.toFixed(4)}`, label: t('cost.hybridBadge') });
-      if (currentPanelLanguage === 'zh-CN') {
-        roundCostText.setAttribute('data-cny-display', `本轮：${formatCnyFromUsd(roundCost)}`);
-      } else {
-        roundCostText.removeAttribute('data-cny-display');
-      }
-      roundCostText.title = t('cost.sessionReferenceTip');
+      const turnCallCnt = latestTurn ? (latestTurn.calls?.length || 0) : (latestCall ? 1 : 0);
+      const turnSubCnt = latestTurn?.subagentCalls?.length || 0;
+      roundCostText.title = turnSubCnt > 0
+        ? `本轮主对话 ${turnCallCnt} 次 (${formatCnyFromUsd(latestTurnMainUsd)}) + 子代理 ${turnSubCnt} 次 (${formatCnyFromUsd(latestTurnSubUsd)}，订阅额度约按 4× 权重扣减)`
+        : `本轮共 ${turnCallCnt} 次调用 · 合计 ${formatCnyFromUsd(roundTotalUsd)}`;
     } else if (latestCall) {
       roundCostText.textContent = t('cost.unpriced');
       roundCostText.removeAttribute('data-cny-display');
@@ -29635,13 +29700,9 @@ try {
     } else {
       sessionCostText.removeAttribute('data-cny-display');
     }
-    const subTipLine = subTotal > 0
+    sessionCostText.title = subTotal > 0
       ? `主对话 ${formatCnyFromUsd(mainTotal)} + 子代理 ${formatCnyFromUsd(subTotal)}（${subagentCalls.length}次调用，订阅额度约按 4× 权重扣减）`
       : '';
-    const baseTip = sessionHybridCost.unpricedResidualTokens > 0
-      ? `${t('cost.hybridSub', { known: sessionHybridCost.knownCostUSD.toFixed(4), res: sessionHybridCost.unpricedResidualCostUSD.toFixed(4) })} · ${t('cost.sessionReferenceTip')}`
-      : '';
-    sessionCostText.title = [subTipLine, baseTip].filter(Boolean).join('\n');
     if (typeof renderRouteAdvisorCard === 'function') renderRouteAdvisorCard();
   }
 
@@ -36724,7 +36785,8 @@ let activeCnyTimerId = null;
         return;
       }
 
-      const { source, turns } = buildAuthoritativeMainTurns();
+      const { source, turns: rawTurns } = buildAuthoritativeMainTurns();
+      const turns = typeof attachSubagentsToTurns === 'function' ? attachSubagentsToTurns(rawTurns) : rawTurns;
       // 若主区回复条数多于已分段轮次数（或尚无时间线），后台静默拉取时间线做精确归属，绝不把 turns[0] 复制到每条回复
       if (mainToolbars.length > turns.length && source !== 'timeline' && state.route && !state.timelineLoading && !state.timelineError && typeof fetchSessionTimeline === 'function') {
         void fetchSessionTimeline(state.route, { force: false });
@@ -36853,14 +36915,14 @@ let activeCnyTimerId = null;
         // 脏检查幂等写入：数值不变时不重复改写 textContent 与 aria-label，避免唤醒 MutationObserver
         const curText = badge.getAttribute('data-ag-text') || '';
         const nextLang = typeof currentPanelLanguage === 'string' ? currentPanelLanguage : 'zh-CN';
-        const turnCostSummary = (typeof __AGContextMeterCore !== 'undefined' && typeof __AGContextMeterCore.summarizeSessionHybridCost === 'function')
-          ? __AGContextMeterCore.summarizeSessionHybridCost(activeCalls)
-          : null;
-        const turnCostUsd = Number(turnCostSummary?.combinedTotalUSD || activeCalls.reduce((s, c) => s + (Number(c?.costUSD) || 0), 0));
+        const turnSubCalls = (isTurnAggregate && Array.isArray(turnObj.subagentCalls)) ? turnObj.subagentCalls : [];
+        const mainTurnCostUsd = summarizeCallsRealModelCostUsd(activeCalls);
+        const subTurnCostUsd = turnSubCalls.length > 0 ? summarizeCallsRealModelCostUsd(turnSubCalls) : 0;
+        const turnCostUsd = mainTurnCostUsd + subTurnCostUsd;
         const priceDisplayLabel = (hasCalcUsage && turnCostUsd > 0)
           ? (nextLang === 'en'
-            ? ` · ~$${turnCostUsd < 0.01 ? '<0.01' : turnCostUsd.toFixed(2)}`
-            : ` · ${formatCnyFromUsd(turnCostUsd)}`)
+            ? ` · ~$${turnCostUsd < 0.01 ? '<0.01' : turnCostUsd.toFixed(2)}${subTurnCostUsd > 0 ? ` · sub ~$${subTurnCostUsd.toFixed(2)}` : ''}`
+            : ` · ${formatCnyFromUsd(turnCostUsd)}${subTurnCostUsd > 0 ? ` · 含子代理 ${formatCnyFromUsd(subTurnCostUsd, { prefix: '' })}` : ''}`)
           : '';
         if (curText !== text || badge.getAttribute('data-ag-lang') !== nextLang || (badge.getAttribute('data-ag-price') || '') !== priceDisplayLabel) {
           badge.setAttribute('data-ag-text', text);
@@ -36917,24 +36979,27 @@ let activeCnyTimerId = null;
           if (!modelGroups.has(mk)) modelGroups.set(mk, []);
           modelGroups.get(mk).push(c);
         }
+        for (const sc of turnSubCalls) {
+          const sk = `子代理·${String(sc?.subagentType || sc?.attributedModelLabel || sc?.modelLabel || sc?.model || 'Subagent')}`;
+          if (!modelGroups.has(sk)) modelGroups.set(sk, []);
+          modelGroups.get(sk).push(sc);
+        }
         const perModelLines = [];
         if (modelGroups.size > 0 && hasCalcUsage) {
           for (const [mk, mCalls] of modelGroups.entries()) {
             const mIn = mCalls.reduce((a, c) => a + Math.max(0, Number(c?.inputTokens || 0)) + Math.max(0, Number(c?.cacheCreationInputTokens ?? 0)) + Math.max(0, Number(c?.cacheReadTokens ?? c?.cacheTokens ?? 0)), 0);
             const mOut = mCalls.reduce((a, c) => a + Math.max(0, Number(c?.outputTokens || 0)), 0);
-            const mCostSum = (typeof __AGContextMeterCore !== 'undefined' && typeof __AGContextMeterCore.summarizeSessionHybridCost === 'function')
-              ? __AGContextMeterCore.summarizeSessionHybridCost(mCalls)
-              : null;
-            const mUsd = Number(mCostSum?.combinedTotalUSD || mCalls.reduce((s, c) => s + (Number(c?.costUSD) || 0), 0));
+            const mUsd = summarizeCallsRealModelCostUsd(mCalls);
             const mPriceStr = mUsd > 0 ? (nextLang === 'en' ? `$${mUsd.toFixed(4)}` : formatCnyFromUsd(mUsd)) : '—';
             perModelLines.push(`  · ${mk} · ${mCalls.length}次: 输入 ${formatReqCompactTokens(mIn)} / 输出 ${formatReqCompactTokens(mOut)} · ${mPriceStr}`);
           }
         }
         const titleLines = [
-          `${scopeLabel}${isTurnAggregate ? ` · ${turnCalls.length} 次请求` : ''} · 模型: ${mName || '未知'}${priceDisplayLabel}`,
+          `${scopeLabel}${isTurnAggregate ? ` · ${turnCalls.length} 次请求${turnSubCalls.length > 0 ? ` + ${turnSubCalls.length} 次子代理` : ''}` : ''} · 模型: ${mName || '未知'}${priceDisplayLabel}`,
           `请求 ID: ${safeCallId} · 时间: ${reqTimeStr}`,
           `未缓存输入: ${cs.uncachedInput.toLocaleString()} · 缓存读取: ${cs.cacheRead.toLocaleString()} · 总输入: ${cs.totalInput.toLocaleString()} · 命中 ${hitStr}`,
           `输出: ${cs.output.toLocaleString()}${tpsStr ? ` · 速度: ${tpsStr}` : ''}`,
+          ...(subTurnCostUsd > 0 ? [`子代理订阅额度权重提示: 子代理 ${formatCnyFromUsd(subTurnCostUsd)} 在订阅池约按 4× 权重扣减`] : []),
           ...(perModelLines.length > 1 || (perModelLines.length === 1 && turnCostUsd > 0) ? ['分模型明细:', ...perModelLines] : []),
           tipAction
         ];
@@ -70853,7 +70918,7 @@ if (typeof dismissNextPromptSuggestion === 'function') dismissNextPromptSuggesti
   }
 
   globalThis.__AGContextMeter = {
-    buildId: '435ef1fb1a8ccf98',
+    buildId: 'e5d0b202efabb464',
     version: METER_RENDERER_VERSION,
     ensureAlive: () => {
       if (state.disposed) return false;
