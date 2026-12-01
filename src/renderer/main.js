@@ -3761,18 +3761,82 @@
   }
 
   let sessionCostCalls = null;
+  let sessionCostSubSig = '';
   let sessionHybridCost = null;
+  let sessionSubagentHybridCost = null;
+
+  function collectDeduplicatedSessionSubagentCalls(mainCalls = []) {
+    const tl = state.sessionTimeline;
+    if (!tl || typeof tl !== 'object') return [];
+    const routeLower = state.route ? String(state.route).toLowerCase() : '';
+    if (routeLower && tl.cascadeId && String(tl.cascadeId).toLowerCase() !== routeLower) return [];
+
+    const getCallKeys = (c) => {
+      if (!c) return [];
+      const keys = [];
+      if (c.callId && String(c.callId).trim() && String(c.callId).trim() !== 'unknown') {
+        keys.push(`id:${String(c.callId).trim()}`);
+      }
+      const cr = Number(c.cacheReadTokens ?? c.cacheTokens ?? 0);
+      const inp = Number(c.inputTokens || 0);
+      const out = Number(c.outputTokens || 0);
+      const ts = c.timestamp ?? '';
+      const cid = String(c.cascadeId || '').toLowerCase();
+      if (cid && c.stepIndex != null) keys.push(`cs:${cid}#${c.stepIndex}`);
+      if (ts !== '' && (inp > 0 || cr > 0 || out > 0)) keys.push(`fp:${ts}:${inp}:${cr}:${out}`);
+      return keys;
+    };
+
+    const mainSeen = new Set();
+    for (const mc of (Array.isArray(mainCalls) ? mainCalls : [])) {
+      for (const k of getCallKeys(mc)) mainSeen.add(k);
+    }
+
+    const extraSubs = [];
+    const subSeen = new Set();
+    const tryAdd = (c) => {
+      if (!c || typeof c !== 'object') return;
+      const cKeys = getCallKeys(c);
+      if (cKeys.some(k => mainSeen.has(k) || subSeen.has(k))) return;
+      for (const k of cKeys) subSeen.add(k);
+      extraSubs.push(c);
+    };
+
+    if (Array.isArray(tl.turns)) {
+      for (const tr of tl.turns) {
+        if (!Array.isArray(tr?.calls)) continue;
+        for (const c of tr.calls) {
+          if (c && c.agentRole === 'subagent') tryAdd(c);
+        }
+      }
+    }
+    if (Array.isArray(tl.unlinkedSubagentCalls)) {
+      for (const c of tl.unlinkedSubagentCalls) {
+        tryAdd(c);
+      }
+    }
+    return extraSubs;
+  }
+
   function renderSessionCost() {
     const roundCostText = el('round-cost-text');
     const sessionCostText = el('session-cost-text');
     if (!roundCostText || !sessionCostText) return;
     const activeCalls = state.sessionCalls || [];
     const latestCall = activeCalls[activeCalls.length - 1];
-    if (sessionCostCalls !== activeCalls) {
+    const subagentCalls = collectDeduplicatedSessionSubagentCalls(activeCalls);
+    const nextSubSig = `${state.route || ''}:${subagentCalls.length}:${state.lastTimelineFetchAt || 0}`;
+    if (sessionCostCalls !== activeCalls || sessionCostSubSig !== nextSubSig) {
       sessionCostCalls = activeCalls;
+      sessionCostSubSig = nextSubSig;
       sessionHybridCost = __AGContextMeterCore.summarizeSessionHybridCost(activeCalls);
+      sessionSubagentHybridCost = subagentCalls.length > 0
+        ? __AGContextMeterCore.summarizeSessionHybridCost(subagentCalls)
+        : null;
     }
-    const sessTotal = sessionHybridCost.combinedTotalUSD;
+    const mainTotal = Number(sessionHybridCost?.combinedTotalUSD || 0);
+    const subTotal = Number(sessionSubagentHybridCost?.combinedTotalUSD || 0);
+    const sessTotal = mainTotal + subTotal;
     if (latestCall?.isPriced && Number.isFinite(latestCall.costUSD)) {
       const roundCost = latestCall.costUSD || 0;
       const roundCostStr = roundCost < 0.01 ? '<$0.01' : `≈$${roundCost.toFixed(4)}`;
@@ -3810,13 +3874,18 @@
     }
     sessionCostText.textContent = sessTotal > 0 ? t('cost.sessionTotal', { val: sessTotal.toFixed(4) }) : t('session.sessionCost.dash');
     if (sessTotal > 0 && currentPanelLanguage === 'zh-CN') {
-      sessionCostText.setAttribute('data-cny-display', `当前会话合计：${formatCnyFromUsd(sessTotal)}`);
+      const subSuffix = subTotal > 0 ? `（含子代理 ${formatCnyFromUsd(subTotal, { prefix: '' })}）` : '';
+      sessionCostText.setAttribute('data-cny-display', `当前会话合计：${formatCnyFromUsd(sessTotal)}${subSuffix}`);
     } else {
       sessionCostText.removeAttribute('data-cny-display');
     }
-    sessionCostText.title = sessionHybridCost.unpricedResidualTokens > 0
+    const subTipLine = subTotal > 0
+      ? `主对话 ${formatCnyFromUsd(mainTotal)} + 子代理 ${formatCnyFromUsd(subTotal)}（${subagentCalls.length}次调用，订阅额度约按 4× 权重扣减）`
+      : '';
+    const baseTip = sessionHybridCost.unpricedResidualTokens > 0
       ? `${t('cost.hybridSub', { known: sessionHybridCost.knownCostUSD.toFixed(4), res: sessionHybridCost.unpricedResidualCostUSD.toFixed(4) })} · ${t('cost.sessionReferenceTip')}`
       : '';
+    sessionCostText.title = [subTipLine, baseTip].filter(Boolean).join('\n');
     if (typeof renderRouteAdvisorCard === 'function') renderRouteAdvisorCard();
   }
 
@@ -25563,6 +25632,7 @@ speedPkSelection = speedPkSelection.filter(v => v !== id);
         state.timelineLoading = false;
         if (typeof renderContextTrendCard === 'function') renderContextTrendCard();
         if (typeof renderSessionBentoSections === 'function') renderSessionBentoSections();
+        if (typeof renderSessionCost === 'function') renderSessionCost();
         if (state.historyDrawerOpen) renderSessionTimeline();
         renderComposerStatusBar();
         renderTurnFooterStats();
