@@ -108,6 +108,9 @@ const {
   setDynamicPricingCatalog,
   setCustomPricingCatalog,
   getDynamicPricingCatalog,
+  registerDynamicModelAliases,
+  loadDynamicModelAliases,
+  getDynamicModelAliases,
   parseModelsDevPricingCatalog,
   parseLiteLlmPricingCatalog,
   mergePricingCatalogs,
@@ -124,6 +127,7 @@ const PRICING_AUTO_RETRY_COOLDOWN_MS = 10 * 60 * 1000;
 
 let _lastPricingCacheSig = '';
 let _lastCustomPricingSig = '';
+let _lastDynamicAliasesSig = '';
 let _lastPricingAutoAttemptMs = 0;
 let _activePricingSyncPromise = null;
 
@@ -141,6 +145,40 @@ function getPricingCatalogCachePath(stateDir = null) {
 
 function getCustomPricingPath(stateDir = null) {
   return path.join(stateDir || resolvePricingStateDir(), 'custom_pricing.json');
+}
+
+function getDynamicModelAliasesPath(stateDir = null) {
+  return path.join(stateDir || resolvePricingStateDir(), 'dynamic_model_aliases.json');
+}
+
+function persistDynamicModelAliases(cascadeModelConfigs = [], availableModels = null, options = {}) {
+  const isIsolatedWithoutState = Boolean(
+    !options?.stateDir && (
+      options?.agDir ||
+      options?.fs ||
+      options?.hostFetcher ||
+      process.env.NODE_TEST_CONTEXT
+    )
+  );
+  const res = registerDynamicModelAliases(cascadeModelConfigs, availableModels);
+  if (isIsolatedWithoutState || !res.changed) return res;
+  try {
+    const stateDir = resolvePricingStateDir(options);
+    const aliasPath = getDynamicModelAliasesPath(stateDir);
+    const snap = getDynamicModelAliases();
+    fs.mkdirSync(stateDir, { recursive: true });
+    safeWriteJsonSync(aliasPath, {
+      schemaVersion: 1,
+      updatedAt: new Date().toISOString(),
+      aliases: snap.aliases,
+      lineage: snap.lineage
+    });
+    if (origFsMethods.existsSync(aliasPath)) {
+      const st = origFsMethods.statSync(aliasPath);
+      _lastDynamicAliasesSig = `${aliasPath}:${st.size}:${st.mtimeMs}`;
+    }
+  } catch { }
+  return res;
 }
 
 function loadPersistedPricingCatalog(options = {}) {
@@ -192,6 +230,23 @@ function loadPersistedPricingCatalog(options = {}) {
         }
       } else {
         setCustomPricingCatalog({});
+      }
+    }
+
+    const aliasPath = getDynamicModelAliasesPath(stateDir);
+    let aliasSig = `${aliasPath}:missing`;
+    if (origFsMethods.existsSync(aliasPath)) {
+      const st = origFsMethods.statSync(aliasPath);
+      aliasSig = `${aliasPath}:${st.size}:${st.mtimeMs}`;
+    }
+    if (aliasSig !== _lastDynamicAliasesSig) {
+      _lastDynamicAliasesSig = aliasSig;
+      if (origFsMethods.existsSync(aliasPath)) {
+        const readAliases = safeReadJsonSync(aliasPath, null);
+        const parsedAliases = readAliases && readAliases.ok ? readAliases.data : null;
+        if (parsedAliases && typeof parsedAliases === 'object') {
+          loadDynamicModelAliases(parsedAliases);
+        }
       }
     }
   } catch { }
@@ -5065,6 +5120,8 @@ async function fetchQuotaSnapshotFromHost(options = {}) {
       fetchedAtMs: doneAtMs,
       accountScopeKey: nextScopeKey
     };
+
+    try { persistDynamicModelAliases(sanitizedConfigs, null, options); } catch { }
 
     const snapshot = buildModelQuotaSnapshot({
       cascadeModelConfigs: sanitizedConfigs,

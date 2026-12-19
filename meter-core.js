@@ -56,15 +56,37 @@
     'model_placeholder_m535': 'Gemini 4 Neon (XHigh)',
     'placeholder-m535': 'Gemini 4 Neon (XHigh)',
     'm535': 'Gemini 4 Neon (XHigh)',
+    'model_placeholder_m536': 'Gemini 4 Neon',
+    'placeholder-m536': 'Gemini 4 Neon',
+    'm536': 'Gemini 4 Neon',
     'model_placeholder_m537': 'Orchestrator (Neon)',
     'placeholder-m537': 'Orchestrator (Neon)',
     'm537': 'Orchestrator (Neon)',
+    'gemini-helium': 'Gemini Helium',
+    'gemini-helium-high': 'Gemini Helium (High)',
+    'model_placeholder_m556': 'Gemini Helium (High)',
+    'placeholder-m556': 'Gemini Helium (High)',
+    'm556': 'Gemini Helium (High)',
+    'gemini-helium-medium': 'Gemini Helium (Medium)',
+    'model_placeholder_m557': 'Gemini Helium (Medium)',
+    'placeholder-m557': 'Gemini Helium (Medium)',
+    'm557': 'Gemini Helium (Medium)',
+    'gemini-helium-low': 'Gemini Helium (Low)',
+    'model_placeholder_m558': 'Gemini Helium (Low)',
+    'placeholder-m558': 'Gemini Helium (Low)',
+    'm558': 'Gemini Helium (Low)',
+    'gemini-helium-xhigh': 'Gemini Helium (XHigh)',
+    'model_placeholder_m559': 'Gemini Helium (XHigh)',
+    'placeholder-m559': 'Gemini Helium (XHigh)',
+    'm559': 'Gemini Helium (XHigh)',
     'model_placeholder_m417': 'Gemini 4 Argon (High)',
     'm417': 'Gemini 4 Argon (High)',
     'model_placeholder_m418': 'Gemini 4 Argon (Medium)',
     'm418': 'Gemini 4 Argon (Medium)',
     'model_placeholder_m419': 'Gemini 4 Argon (Low)',
     'm419': 'Gemini 4 Argon (Low)',
+    'model_placeholder_m421': 'Gemini 4 Argon',
+    'm421': 'Gemini 4 Argon',
     'model_placeholder_m427': 'Gemini 4 Carbon (High)',
     'm427': 'Gemini 4 Carbon (High)',
     'model_placeholder_m437': 'Gemini 4 Carbon (Medium)',
@@ -86,12 +108,16 @@
     'm401': 'Claude Opus 5.5 (Medium)',
     'model_placeholder_m402': 'Claude Opus 5.5 (High)',
     'm402': 'Claude Opus 5.5 (High)',
+    'model_placeholder_m538': 'Claude Opus 5.5',
+    'm538': 'Claude Opus 5.5',
     'model_placeholder_m403': 'Claude Sonnet 5.5 (Low)',
     'm403': 'Claude Sonnet 5.5 (Low)',
     'model_placeholder_m404': 'Claude Sonnet 5.5 (Medium)',
     'm404': 'Claude Sonnet 5.5 (Medium)',
     'model_placeholder_m405': 'Claude Sonnet 5.5 (High)',
     'm405': 'Claude Sonnet 5.5 (High)',
+    'model_placeholder_m539': 'Claude Sonnet 5.5',
+    'm539': 'Claude Sonnet 5.5',
     'model_placeholder_m198': 'Gemini 3.5 Flash-Lite',
     'm198': 'Gemini 3.5 Flash-Lite',
     'gemini-3.1-flash-lite': 'Gemini 3.1 Flash-Lite',
@@ -101,6 +127,180 @@
     'model_placeholder_m18': 'Gemini 3 Flash',
     'm18': 'Gemini 3 Flash'
   };
+
+  // 运行时动态模型别名与代际血缘自动学习表（从宿主实时 cascadeModelConfigs / availableModels / noticeText 自动同步并持久化）
+  let DYNAMIC_MODEL_ALIAS_LABELS = Object.create(null);
+  let DYNAMIC_MODEL_LINEAGE = Object.create(null);
+
+  function extractCodenameSlug(rawName) {
+    const s = String(rawName || '').trim().toLowerCase()
+      .replace(/\s*\((?:low|medium|high|xhigh|minimal|thinking|extended|preview|orchestrator)\)\s*/gi, ' ')
+      .replace(/^(?:gemini(?:[-_\s]*\d+(?:\.\d+)?)?|claude(?:[-_\s]*\d+(?:\.\d+)?)?|orchestrator)[-_\s]+/i, '')
+      .replace(/[-_\s]+(?:low|medium|high|xhigh|minimal|thinking|extended|preview|disabled|tiered|sonar|eap|trial)$/i, '')
+      .replace(/[^a-z0-9.]+/g, ' ')
+      .trim();
+    if (!s) return '';
+    const first = s.split(/\s+/)[0] || '';
+    return /^[a-z][a-z0-9.-]{1,24}$/.test(first) ? first : '';
+  }
+
+  function registerLineageFromNotice(sourceName, noticeText) {
+    const txt = String(noticeText || '').trim();
+    if (!txt) return false;
+    let changed = false;
+    const srcCodename = extractCodenameSlug(sourceName);
+    // 例："The precursor to Helium for speed and efficiency" -> Helium 继承 Hydrogen (fast/executor)
+    const mPrecursor = txt.match(/\b(?:precursor|predecessor)\s+to\s+([A-Z][A-Za-z0-9.-]{1,24})\b/i);
+    if (mPrecursor && srcCodename) {
+      const succ = mPrecursor[1].toLowerCase();
+      if (succ !== srcCodename) {
+        const prev = DYNAMIC_MODEL_LINEAGE[succ] || {};
+        if (prev.precursor !== srcCodename) {
+          DYNAMIC_MODEL_LINEAGE[succ] = { ...prev, precursor: srcCodename, updatedAt: Date.now() };
+          changed = true;
+        }
+      }
+    }
+    // 例："The successor to Neon..." / "replaces Argon" -> 当前模型继承目标前代
+    const mSuccessor = txt.match(/\b(?:successor\s+to|replaces|upgrade\s+from)\s+([A-Z][A-Za-z0-9.-]{1,24})\b/i);
+    if (mSuccessor && srcCodename) {
+      const pre = mSuccessor[1].toLowerCase();
+      if (pre !== srcCodename) {
+        const prev = DYNAMIC_MODEL_LINEAGE[srcCodename] || {};
+        if (prev.precursor !== pre) {
+          DYNAMIC_MODEL_LINEAGE[srcCodename] = { ...prev, precursor: pre, updatedAt: Date.now() };
+          changed = true;
+        }
+      }
+    }
+    // 例："Neon that may offload routine steps to Helium." -> Helium 为 Orchestrator 默认执行器 (fast)
+    const mOffload = txt.match(/\boffload\b[\s\S]{0,40}\bto\s+([A-Z][A-Za-z0-9.-]{1,24})\b/i);
+    if (mOffload) {
+      const execName = mOffload[1].toLowerCase();
+      const prev = DYNAMIC_MODEL_LINEAGE[execName] || {};
+      if (prev.role !== 'fast' || prev.isOrchestratorExecutor !== true) {
+        DYNAMIC_MODEL_LINEAGE[execName] = {
+          ...prev,
+          role: 'fast',
+          isOrchestratorExecutor: true,
+          precursor: prev.precursor || 'hydrogen',
+          updatedAt: Date.now()
+        };
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  function registerDynamicModelAliases(cascadeModelConfigs = [], availableModels = null) {
+    let addedOrChanged = 0;
+    const putAlias = (rawKey, entry) => {
+      if (!rawKey || !entry || (!entry.label && !entry.modelId)) return;
+      for (const k of buildLookupKeysForModel(rawKey)) {
+        if (!k) continue;
+        const prev = DYNAMIC_MODEL_ALIAS_LABELS[k];
+        if (!prev || prev.label !== entry.label || prev.modelId !== entry.modelId) {
+          DYNAMIC_MODEL_ALIAS_LABELS[k] = {
+            label: entry.label || prev?.label || '',
+            modelId: entry.modelId || prev?.modelId || '',
+            noticeText: entry.noticeText || prev?.noticeText || ''
+          };
+          addedOrChanged++;
+        }
+      }
+    };
+
+    if (Array.isArray(cascadeModelConfigs)) {
+      for (const cfg of cascadeModelConfigs) {
+        if (!cfg || typeof cfg !== 'object') continue;
+        const lbl = String(cfg.label || cfg.displayName || '').trim();
+        const mId = String(cfg.modelId || '').trim();
+        const alias = String(cfg.modelOrAlias?.model || cfg.alias || '').trim();
+        const noticeText = String(cfg.noticeText || cfg.notice?.text || cfg.badgeText || cfg.description || '').trim();
+        const hasCleanLabel = lbl && !/^model_placeholder_/i.test(lbl) && !/^placeholder[-_]/i.test(lbl);
+        const hasCleanId = mId && !/^model_placeholder_/i.test(mId) && !/^placeholder[-_]/i.test(mId);
+        if (hasCleanLabel || hasCleanId) {
+          const entry = {
+            label: hasCleanLabel ? lbl : '',
+            modelId: hasCleanId ? mId : '',
+            noticeText
+          };
+          if (alias) putAlias(alias, entry);
+          if (mId && alias && mId !== alias) putAlias(mId, entry);
+          if (cfg.model && cfg.model !== alias) putAlias(cfg.model, entry);
+        }
+        if (noticeText && (hasCleanLabel || hasCleanId)) {
+          if (registerLineageFromNotice(hasCleanLabel ? lbl : mId, noticeText)) {
+            addedOrChanged++;
+          }
+        }
+      }
+    }
+
+    if (availableModels && typeof availableModels === 'object') {
+      for (const [k, v] of Object.entries(availableModels)) {
+        if (!v || typeof v !== 'object') continue;
+        const lbl = String(v.displayName || v.label || '').trim();
+        const mId = String(v.modelId || v.normalizedId || k || '').trim();
+        const alias = String(v.model || '').trim();
+        const noticeText = String(v.noticeText || v.description || '').trim();
+        const hasCleanLabel = lbl && !/^model_placeholder_/i.test(lbl);
+        const hasCleanId = mId && !/^model_placeholder_/i.test(mId);
+        if (hasCleanLabel || hasCleanId) {
+          const entry = { label: hasCleanLabel ? lbl : '', modelId: hasCleanId ? mId : '', noticeText };
+          if (alias) putAlias(alias, entry);
+          if (k) putAlias(k, entry);
+        }
+        if (noticeText && (hasCleanLabel || hasCleanId)) {
+          if (registerLineageFromNotice(hasCleanLabel ? lbl : mId, noticeText)) {
+            addedOrChanged++;
+          }
+        }
+      }
+    }
+    return { changed: addedOrChanged > 0, count: Object.keys(DYNAMIC_MODEL_ALIAS_LABELS).length };
+  }
+
+  function loadDynamicModelAliases(snapshot) {
+    if (!snapshot || typeof snapshot !== 'object') return false;
+    let loaded = false;
+    if (snapshot.aliases && typeof snapshot.aliases === 'object') {
+      for (const [k, v] of Object.entries(snapshot.aliases)) {
+        if (!k || !v || typeof v !== 'object') continue;
+        DYNAMIC_MODEL_ALIAS_LABELS[String(k).toLowerCase()] = {
+          label: String(v.label || ''),
+          modelId: String(v.modelId || ''),
+          noticeText: String(v.noticeText || '')
+        };
+        loaded = true;
+      }
+    }
+    if (snapshot.lineage && typeof snapshot.lineage === 'object') {
+      for (const [k, v] of Object.entries(snapshot.lineage)) {
+        if (!k || !v || typeof v !== 'object') continue;
+        DYNAMIC_MODEL_LINEAGE[String(k).toLowerCase()] = { ...v };
+        loaded = true;
+      }
+    }
+    return loaded;
+  }
+
+  function getDynamicModelAliases() {
+    const aliases = {};
+    for (const [k, v] of Object.entries(DYNAMIC_MODEL_ALIAS_LABELS)) {
+      aliases[k] = { ...v };
+    }
+    const lineage = {};
+    for (const [k, v] of Object.entries(DYNAMIC_MODEL_LINEAGE)) {
+      lineage[k] = { ...v };
+    }
+    return { aliases, lineage };
+  }
+
+  function resetDynamicModelAliases() {
+    DYNAMIC_MODEL_ALIAS_LABELS = Object.create(null);
+    DYNAMIC_MODEL_LINEAGE = Object.create(null);
+  }
 
   function buildLookupKeysForModel(val) {
     const clean = String(val || '').trim().toLowerCase();
@@ -122,6 +322,12 @@
     const expanded = [...tokens];
     for (const tok of tokens) {
       for (const lk of buildLookupKeysForModel(tok)) {
+        const dyn = DYNAMIC_MODEL_ALIAS_LABELS[lk];
+        if (dyn && (dyn.label || dyn.modelId)) {
+          if (dyn.label) expanded.push(dyn.label);
+          if (dyn.modelId) expanded.push(dyn.modelId);
+          break;
+        }
         const mapped = MODEL_USAGE_ID_FALLBACK_LABELS[lk];
         if (mapped) {
           expanded.push(mapped);
@@ -141,6 +347,9 @@
     if (s.includes('neon') || s.includes('gemini-4-neon')) {
       return 'gemini-4-neon';
     }
+    if (s.includes('helium') || s.includes('gemini-helium') || /\bgemini[-_ ]?(?:4[-_ ]?)?he\b/.test(s)) {
+      return 'gemini-helium';
+    }
     if (s.includes('hydrogen') || s.includes('gemini-4-hydrogen')) {
       return 'gemini-4-hydrogen';
     }
@@ -154,12 +363,16 @@
     if (s.includes('sonnet') || s.includes('claude-sonnet')) return 'claude-sonnet-5-5';
     if (s.includes('claude')) return 'claude-sonnet-5-5';
     if (s.includes('gpt-oss') || s.includes('gpt')) return 'gpt-oss-120b';
-    return s.replace(/[^a-z0-9_-]/g, '') || 'unknown';
+    const cleanedUnknown = s
+      .replace(/\b(?:model_)?placeholder[_-]?m\d+\b/gi, ' ')
+      .replace(/\b(?:low|medium|high|xhigh|minimal|thinking|disabled)\b/gi, ' ')
+      .replace(/[^a-z0-9_-]/g, '');
+    return cleanedUnknown || s.replace(/[^a-z0-9_-]/g, '') || 'unknown';
   }
 
   function getSharedQuotaGroupKey(raw, extraHint = '') {
     const pk = getModelPoolKey(raw, extraHint);
-    if (pk === 'gemini-4-neon' || pk === 'gemini-4-hydrogen' || pk === 'gemini-3.8-flash') return 'shared_gemini_main';
+    if (pk === 'gemini-4-neon' || pk === 'gemini-helium' || pk === 'gemini-4-hydrogen' || pk === 'gemini-3.8-flash') return 'shared_gemini_main';
     if (pk === 'claude-opus-5-5' || pk === 'claude-sonnet-5-5' || pk === 'gpt-oss-120b') return 'shared_3p_pool';
     if (pk === 'gemini-4-argon') return 'shared_gemini_argon';
     if (pk === 'gemini-4-carbon') return 'shared_gemini_carbon';
@@ -482,7 +695,8 @@
     const parsed = parseQuotaFraction(qi, { unavailable: avail.noPermission, schemaKind: 'codeium_quota_info' });
     const poolNames = {
       'gemini-4-argon': 'Gemini 4 Argon 配额池（周限额）',
-      'gemini-4-neon': 'Gemini 4 Neon / Hydrogen / 3.8 Flash 共享池',
+      'gemini-4-neon': 'Gemini 4 Neon / Helium / Hydrogen / 3.8 Flash 共享池',
+      'gemini-helium': 'Gemini Helium / Neon / Hydrogen 共享池',
       'gemini-4-hydrogen': 'Gemini 4 Hydrogen / 3.8 Flash 共享池',
       'gemini-3.8-flash': 'Gemini 3.8 Flash / Hydrogen 共享池',
       'gemini-4-carbon': 'Gemini 4 Carbon 配额池',
@@ -2354,6 +2568,14 @@
         cacheReadPerMillion: 0.075
       }
     ],
+    // Gemini Helium 官方定价（Hydrogen 继任者：$1.50 / $7.50 / $0.075 per 1M tokens，与 models.dev / LiteLLM 一致）
+    'gemini-helium': [
+      {
+        inputPerMillion: 1.50,
+        outputPerMillion: 7.50,
+        cacheReadPerMillion: 0.075
+      }
+    ],
     // Gemini 4 Neon 参考定价（来源：Google Gemini API 官方定价表，2026-11-18 生效：$3.00 / $15.00 / $0.15 per 1M tokens；保持内置表优先级高于单点动态价格）
     'gemini-4-neon': [
       {
@@ -3124,18 +3346,38 @@
     const hasCustom = Object.keys(CUSTOM_PRICING_TABLE).length > 0;
     const hasDynamic = Object.keys(DYNAMIC_PRICING_TABLE).length > 0;
     if (!hasCustom && !hasDynamic) return null;
-    const base = sanitizeDynamicCatalogKey(raw);
+    // 若入参是运行时自动学习到的新占位符 ID，先展开为真实模型名/ID 再查动态目录
+    let expandedRaw = raw;
+    if (typeof raw === 'string' && /^(?:model_)?placeholder[_-]?m\d+$/i.test(raw.trim())) {
+      for (const lk of buildLookupKeysForModel(raw)) {
+        const dyn = DYNAMIC_MODEL_ALIAS_LABELS[lk];
+        if (dyn && (dyn.modelId || dyn.label)) {
+          expandedRaw = dyn.modelId || dyn.label;
+          break;
+        }
+      }
+    }
+    const base = sanitizeDynamicCatalogKey(expandedRaw);
     if (!base) return null;
     const candidates = [base];
     const pushUnique = (v) => { if (v && !candidates.includes(v)) candidates.push(v); };
     // 尝试点号与连字符互换（如 claude-sonnet-4.6 <-> claude-sonnet-4-6）
     if (base.includes('.')) pushUnique(base.replace(/\./g, '-'));
     if (/(?:^|-)(\d+)-(\d+)(?=-|$)/.test(base)) pushUnique(base.replace(/(\d+)-(\d+)/g, '$1.$2'));
-    // 尝试剥离尾部档位词或 8 位日期后缀 / -latest / -preview（绝不剥离独立补丁版本号如 -5-5-1）
+    // 尝试剥离尾部档位词、实验后缀或 8 位日期后缀 / -latest / -preview（绝不剥离独立补丁版本号如 -5-5-1）
     for (const c of [...candidates]) {
-      pushUnique(c.replace(/-(?:low|medium|high|xhigh|minimal|thinking)$/i, ''));
+      const strippedTier = c.replace(/-(?:low|medium|high|xhigh|minimal|thinking|eap|trial|disabled|tiered|sonar|cyber|permissive)$/i, '');
+      pushUnique(strippedTier);
+      pushUnique(strippedTier.replace(/-(?:low|medium|high|xhigh|minimal|thinking|eap|trial|disabled|tiered|sonar|cyber|permissive)$/i, ''));
       pushUnique(c.replace(/-\d{8}$/, ''));
       pushUnique(c.replace(/-(?:latest|preview)$/i, ''));
+    }
+    // 兼容命名代际省略/补全（如 gemini-4-helium <-> gemini-helium、gemini-neon <-> gemini-4-neon）
+    for (const c of [...candidates]) {
+      const mNoGen = c.match(/^gemini-(?:\d+(?:\.\d+)?)-([a-z][a-z0-9-]+)$/);
+      if (mNoGen) pushUnique(`gemini-${mNoGen[1]}`);
+      const mBareGem = c.match(/^gemini-([a-z][a-z-]+)$/);
+      if (mBareGem) pushUnique(`gemini-4-${mBareGem[1]}`);
     }
     for (const cand of candidates) {
       if (CUSTOM_PRICING_TABLE[cand]) return cand;
@@ -3175,25 +3417,192 @@
 
   function normalizeModelId(raw) {
     if (!raw || typeof raw !== 'string') return null;
-    const str = raw.trim().toLowerCase();
+    let effectiveRaw = raw.trim();
+    // 若为运行时自动发现的新占位符 ID，先展开为真实 modelId / label
+    if (/^(?:model_)?placeholder[_-]?m\d+$/i.test(effectiveRaw)) {
+      for (const lk of buildLookupKeysForModel(effectiveRaw)) {
+        const dyn = DYNAMIC_MODEL_ALIAS_LABELS[lk];
+        if (dyn && (dyn.modelId || dyn.label)) {
+          effectiveRaw = dyn.modelId || dyn.label;
+          break;
+        }
+      }
+    }
+    const str = effectiveRaw.toLowerCase();
     // 优先命中自定义覆写表中的精确模型名
     const customHit = Object.keys(CUSTOM_PRICING_TABLE).length > 0 ? (() => {
-      const cleaned = sanitizeDynamicCatalogKey(raw);
+      const cleaned = sanitizeDynamicCatalogKey(effectiveRaw);
       return cleaned && CUSTOM_PRICING_TABLE[cleaned] ? cleaned : null;
     })() : null;
     if (customHit) return customHit;
     if (str.includes('3.8-flash') || str.includes('3.8 flash') || str.includes('flash-n') || /(?:^|[^a-z0-9])(?:(?:model_)?placeholder[_-]?)?m(?:318|319|320|322)(?=$|[^a-z0-9])/.test(str)) return 'gemini-3.8-flash';
+    if (str.includes('helium') || /\bgemini[-_ ]?(?:4[-_ ]?)?he\b/.test(str) || /(?:^|[^a-z0-9])(?:(?:model_)?placeholder[_-]?)?m(?:556|557|558|559)(?=$|[^a-z0-9])/.test(str)) return 'gemini-helium';
     if (str.includes('4-hydrogen') || str.includes('4 hydrogen') || str.includes('hydrogen') || str.includes('worker-agy') || /(?:^|[^a-z0-9])(?:(?:model_)?placeholder[_-]?)?m(?:525|526|527|528|530|531|578|669)(?=$|[^a-z0-9])/.test(str)) return 'gemini-4-hydrogen';
-    if (str.includes('4-neon') || str.includes('4 neon') || /\bneon\b/.test(str) || /(?:^|[^a-z0-9])(?:(?:model_)?placeholder[_-]?)?m(?:532|533|534|535|537)(?=$|[^a-z0-9])/.test(str)) return 'gemini-4-neon';
+    if (str.includes('4-neon') || str.includes('4 neon') || /\bneon\b/.test(str) || /(?:^|[^a-z0-9])(?:(?:model_)?placeholder[_-]?)?m(?:532|533|534|535|536|537)(?=$|[^a-z0-9])/.test(str)) return 'gemini-4-neon';
     // 注：2.32.1 客户端已将裸 gemini-pro-orchestrator 明确归为 Orchestrator (Argon)，而 M667/M670/carbon 归为 gemini-4-carbon；未知 orchestrator 后缀保持未计价
     if (str.includes('4-carbon') || str.includes('4 carbon') || str.includes('carbon') || /(?:^|[^a-z0-9])(?:(?:model_)?placeholder[_-]?)?m(?:427|437|438|667|670)(?=$|[^a-z0-9])/.test(str)) return 'gemini-4-carbon';
-    if (str.includes('4-argon') || str.includes('4 argon') || str.includes('argon') || /\bgemini-pro-orchestrator(?:-(?:argon|g1(?:-pro)?))?$/.test(str) || /(?:^|[^a-z0-9])(?:(?:model_)?placeholder[_-]?)?m(?:417|418|419|668|681)(?=$|[^a-z0-9])/.test(str)) return 'gemini-4-argon';
+    if (str.includes('4-argon') || str.includes('4 argon') || str.includes('argon') || /\bgemini-pro-orchestrator(?:-(?:argon|g1(?:-pro)?))?$/.test(str) || /(?:^|[^a-z0-9])(?:(?:model_)?placeholder[_-]?)?m(?:417|418|419|421|668|681)(?=$|[^a-z0-9])/.test(str)) return 'gemini-4-argon';
     if (str.includes('3.1-pro') || str.includes('3.1 pro')) return 'gemini-3.1-pro-preview';
     if (str.includes('3.5-flash-lite') || str.includes('3.5 flash-lite') || str.includes('flash-lite')) return 'gemini-3.5-flash-lite';
     if (str.includes('2.5-pro') || str.includes('2.5 pro')) return 'gemini-2.5-pro';
-    if (/(?:opus[-_ ]5[._-]5(?![0-9]|\.[0-9]|[-_](?!20\d{6}(?![0-9]))[0-9])|5[._-]5(?![0-9]|\.[0-9]|[-_](?!20\d{6}(?![0-9]))[0-9])[-_ ]opus)/.test(str) || /(?:^|[^a-z0-9])(?:(?:model_)?placeholder[_-]?)?m(?:400|401|402)(?=$|[^a-z0-9])/.test(str)) return 'claude-opus-5-5';
-    if (/(?:sonnet[-_ ]5[._-]5(?![0-9]|\.[0-9]|[-_](?!20\d{6}(?![0-9]))[0-9])|5[._-]5(?![0-9]|\.[0-9]|[-_](?!20\d{6}(?![0-9]))[0-9])[-_ ]sonnet)/.test(str) || /(?:^|[^a-z0-9])(?:(?:model_)?placeholder[_-]?)?m(?:403|404|405)(?=$|[^a-z0-9])/.test(str)) return 'claude-sonnet-5-5';
-    return lookupDynamicModelKey(raw);
+    if (/(?:opus[-_ ]5[._-]5(?![0-9]|\.[0-9]|[-_](?!20\d{6}(?![0-9]))[0-9])|5[._-]5(?![0-9]|\.[0-9]|[-_](?!20\d{6}(?![0-9]))[0-9])[-_ ]opus)/.test(str) || /(?:^|[^a-z0-9])(?:(?:model_)?placeholder[_-]?)?m(?:400|401|402|538)(?=$|[^a-z0-9])/.test(str)) return 'claude-opus-5-5';
+    if (/(?:sonnet[-_ ]5[._-]5(?![0-9]|\.[0-9]|[-_](?!20\d{6}(?![0-9]))[0-9])|5[._-]5(?![0-9]|\.[0-9]|[-_](?!20\d{6}(?![0-9]))[0-9])[-_ ]sonnet)/.test(str) || /(?:^|[^a-z0-9])(?:(?:model_)?placeholder[_-]?)?m(?:403|404|405|539)(?=$|[^a-z0-9])/.test(str)) return 'claude-sonnet-5-5';
+    return lookupDynamicModelKey(effectiveRaw);
+  }
+
+  /**
+   * 未来新模型自动同档/代际匹配兜底（在线价目 models.dev/LiteLLM 尚未收录首发新模型时使用）：
+   * - 优先依据宿主 noticeText 自动解析出的血缘链（如 "precursor to Helium" / "offload to X"）
+   * - 其次按元素/家族同档规则自动对齐：如 He/Helium/Lithium ↔ Hydrogen、Neon ↔ Argon / Krypton / Xenon、Carbon ↔ Ultra
+   */
+  const PEER_FAMILY_EQUIVALENCE = {
+    // 轻量高速 / 执行器同档（对标 Hydrogen / Helium: $1.50 / $7.50 / $0.075）
+    helium: 'gemini-helium',
+    he: 'gemini-helium',
+    hydrogen: 'gemini-4-hydrogen',
+    lithium: 'gemini-helium',
+    beryllium: 'gemini-helium',
+    boron: 'gemini-helium',
+    // 主力规划 / 推理同档（对标 Neon ↔ Argon: $3.00 / $15.00 / $0.15）
+    neon: 'gemini-4-neon',
+    ne: 'gemini-4-neon',
+    argon: 'gemini-4-argon',
+    ar: 'gemini-4-argon',
+    krypton: 'gemini-4-neon',
+    kr: 'gemini-4-neon',
+    xenon: 'gemini-4-neon',
+    xe: 'gemini-4-neon',
+    radon: 'gemini-4-neon',
+    nitrogen: 'gemini-4-neon',
+    oxygen: 'gemini-4-neon',
+    silicon: 'gemini-4-neon',
+    // 超重型思考同档（对标 Carbon: $4.00 / $20.00 / $0.20）
+    carbon: 'gemini-4-carbon',
+    diamond: 'gemini-4-carbon',
+    titanium: 'gemini-4-carbon'
+  };
+
+  function inferModelPeerFallback(raw) {
+    if (!raw || typeof raw !== 'string') return null;
+    let effectiveRaw = raw.trim();
+    if (/^(?:model_)?placeholder[_-]?m\d+$/i.test(effectiveRaw)) {
+      for (const lk of buildLookupKeysForModel(effectiveRaw)) {
+        const dyn = DYNAMIC_MODEL_ALIAS_LABELS[lk];
+        if (dyn && (dyn.modelId || dyn.label)) {
+          effectiveRaw = dyn.modelId || dyn.label;
+          break;
+        }
+      }
+    }
+    const str = effectiveRaw.toLowerCase();
+    if (!str || /^unknown$|^unattributed$/i.test(str)) return null;
+
+    // 1. 先查从宿主 noticeText 自动学到的血缘链（最多追溯 3 跳）
+    const codename = extractCodenameSlug(effectiveRaw);
+    if (codename && DYNAMIC_MODEL_LINEAGE[codename]) {
+      let cur = codename;
+      for (let hop = 0; hop < 3; hop++) {
+        const info = DYNAMIC_MODEL_LINEAGE[cur];
+        if (!info) break;
+        if (info.precursor) {
+          const direct = normalizeModelId(info.precursor) || PEER_FAMILY_EQUIVALENCE[info.precursor];
+          if (direct) return direct;
+          cur = info.precursor;
+        } else if (info.role === 'fast') {
+          return 'gemini-helium';
+        } else {
+          break;
+        }
+      }
+    }
+
+    // 2. 查元素/同档映射表（如 gemini-krypton -> gemini-4-neon，gemini-lithium -> gemini-helium）
+    if (codename && PEER_FAMILY_EQUIVALENCE[codename]) {
+      return PEER_FAMILY_EQUIVALENCE[codename];
+    }
+    for (const [token, peerKey] of Object.entries(PEER_FAMILY_EQUIVALENCE)) {
+      if (token.length <= 2) {
+        if (new RegExp(`\\bgemini[-_ ]?(?:\\d+[-_ ]?)?${token}\\b`).test(str)) return peerKey;
+      } else if (new RegExp(`\\b${token}\\b`).test(str)) {
+        return peerKey;
+      }
+    }
+
+    // 3. 通用家族后缀启发式兜底
+    if (str.includes('gemini')) {
+      if (str.includes('flash-lite') || str.includes('flash lite') || str.includes('nano')) return 'gemini-3.5-flash-lite';
+      if (str.includes('flash') || str.includes('worker') || str.includes('mini') || str.includes('fast')) return 'gemini-3.8-flash';
+      if (str.includes('ultra') || str.includes('deep')) return 'gemini-4-carbon';
+      return 'gemini-4-neon';
+    }
+    if (str.includes('claude')) {
+      if (str.includes('opus')) return 'claude-opus-5-5';
+      if (str.includes('haiku')) return getEffectivePricingRules('claude-haiku-5-5') ? 'claude-haiku-5-5' : 'claude-sonnet-5-5';
+      return 'claude-sonnet-5-5';
+    }
+    return null;
+  }
+
+  /**
+   * 根据宿主实时模型清单 + 自动学到的血缘关系，自动选出当前账号最新一代各定位模型（轻量执行器 / 主力主力 / 重型模型），
+   * 供省钱路由顾问与周期分析自动跟着新模型升级（如 Hydrogen -> Helium -> 未来继任者）。
+   */
+  function resolveAutoRouteRoles(cascadeModelConfigs = [], calls = []) {
+    const configs = Array.isArray(cascadeModelConfigs) ? cascadeModelConfigs : [];
+    if (configs.length > 0) {
+      registerDynamicModelAliases(configs, null);
+    }
+    const availableConfigs = configs.filter(c => c && !c.unavailable && !/disabled$/i.test(String(c.modelId || '')));
+    const recentCallModels = (Array.isArray(calls) ? calls : [])
+      .map(c => String(c?.attributedModelLabel || c?.modelLabel || c?.model || c?.modelExactId || '').trim())
+      .filter(Boolean);
+
+    const hasModelHint = (re) => (
+      availableConfigs.some(c => re.test(`${c.label || ''} ${c.modelId || ''} ${c.modelOrAlias?.model || ''}`)) ||
+      recentCallModels.some(m => re.test(m))
+    );
+
+    // 1. 自动寻找最新轻量/执行器模型（优先查 Orchestrator noticeText 指定的 offload 目标，其次 Helium，再回退 Hydrogen）
+    let fastKey = 'gemini-4-hydrogen';
+    let fastLabel = 'Hydrogen';
+    let fastMatchRe = /hydrogen|worker/i;
+    const dynamicExecEntry = Object.entries(DYNAMIC_MODEL_LINEAGE).find(([, v]) => v && v.isOrchestratorExecutor);
+    if (dynamicExecEntry) {
+      const execSlug = dynamicExecEntry[0];
+      const execNorm = normalizeModelId(`gemini-${execSlug}`) || inferModelPeerFallback(`gemini-${execSlug}`) || 'gemini-helium';
+      fastKey = execNorm;
+      fastLabel = execSlug.charAt(0).toUpperCase() + execSlug.slice(1);
+      fastMatchRe = new RegExp(`${execSlug}|helium|hydrogen|worker`, 'i');
+    } else if (hasModelHint(/helium/i)) {
+      fastKey = 'gemini-helium';
+      fastLabel = 'Helium';
+      fastMatchRe = /helium|hydrogen|worker/i;
+    }
+
+    // 2. 自动寻找主力模型（Neon 优先，若账号仅有 Argon 则自动对齐 Argon）
+    let mainKey = 'gemini-4-neon';
+    let mainLabel = 'Neon';
+    let mainMatchRe = /\bneon\b/i;
+    if (!hasModelHint(/\bneon\b/i) && hasModelHint(/\bargon\b/i)) {
+      mainKey = 'gemini-4-argon';
+      mainLabel = 'Argon';
+      mainMatchRe = /\b(?:argon|neon)\b/i;
+    }
+
+    // 3. 重型思考模型
+    const heavyKey = 'gemini-4-carbon';
+    const heavyLabel = 'Carbon';
+
+    return {
+      fastKey,
+      fastLabel,
+      fastMatchRe,
+      mainKey,
+      mainLabel,
+      mainMatchRe,
+      heavyKey,
+      heavyLabel
+    };
   }
 
   /**
@@ -4601,7 +5010,10 @@
     const total = Number(tokenTotals.totalTokens ?? tokenTotals.total ?? tokenTotals.grandTotalTokens ?? (input + cache + output));
     const hasBreakdown = (input + cache + output) > 0;
 
-    const normKey = normalizeModelId(modelKey) || 'gemini-3.8-flash';
+    const exactNormKey = normalizeModelId(modelKey);
+    const peerFallbackKey = (!exactNormKey && options.allowPeerFallback !== false) ? inferModelPeerFallback(modelKey) : null;
+    const normKey = exactNormKey || peerFallbackKey || 'gemini-3.8-flash';
+    const isPeerFallback = Boolean(!exactNormKey && peerFallbackKey);
     const tierRules = getEffectivePricingRules(normKey) || GEMINI_PRICING_TABLE['gemini-3.8-flash'];
     const reqDate = options.pricingDate ? String(options.pricingDate).slice(0, 10) : '2026-11-08';
     let matchedTier = tierRules[0];
@@ -4674,7 +5086,9 @@
 
     const modelNameMap = {
       'gemini-3.8-flash': 'Gemini 3.8 Flash Standard',
+      'gemini-helium': 'Gemini Helium',
       'gemini-4-hydrogen': 'Gemini 4 Hydrogen',
+      'gemini-4-neon': 'Gemini 4 Neon',
       'gemini-4-carbon': 'Gemini 4 Carbon',
       'gemini-4-argon': 'Gemini 4 Argon',
       'gemini-3.1-pro-preview': 'Gemini 3.1 Pro Preview',
@@ -4687,6 +5101,8 @@
     return {
       modelKey: normKey,
       modelDisplayName: modelNameMap[normKey] || normKey,
+      isPeerFallback,
+      peerFallbackKey: isPeerFallback ? peerFallbackKey : null,
       pricingDate: reqDate,
       matchedTier,
       hasBreakdown,
@@ -7056,7 +7472,7 @@
       const joinedHints = [g.groupId, title, desc, ...explicitModelNames].filter(Boolean).join(' ').toLowerCase();
       if (joinedHints.includes('3p') || joinedHints.includes('claude') || joinedHints.includes('gpt-oss')) {
         sharedKey = 'shared_3p_pool';
-      } else if (joinedHints.includes('hydrogen') || joinedHints.includes('neon') || joinedHints.includes('flash')) {
+      } else if (joinedHints.includes('helium') || joinedHints.includes('hydrogen') || joinedHints.includes('neon') || joinedHints.includes('flash') || joinedHints.includes('gemini models')) {
         sharedKey = 'shared_gemini_main';
       } else if (joinedHints.includes('argon')) {
         sharedKey = 'shared_gemini_argon';
@@ -7080,7 +7496,7 @@
     // 2. 将 clientModelConfigs 按产品折叠多挡位（如 Low/Medium/High/XHigh）
     const productMap = new Map();
     const fallbackGroupNames = {
-      shared_gemini_main: 'Gemini 4 Neon / Hydrogen / Gemini 3.8 Flash',
+      shared_gemini_main: 'Gemini Neon / Helium / Hydrogen / 3.8 Flash',
       shared_3p_pool: 'Claude Opus/Sonnet 5.5 / GPT-OSS 120B (第三方共享池)',
       shared_gemini_argon: 'Gemini 4 Argon / Orchestrator',
       shared_gemini_carbon: 'Gemini 4 Carbon'
@@ -7720,11 +8136,12 @@
 
       let entry = baseProductMap.get(pKey);
       if (!entry) {
+        const matchedPoolFromSummary = pools.find(p => Array.isArray(p.models) && p.models.some(pm => pm.productKey === pKey || pm.productLabel === gInfo.productLabel)) || null;
         entry = {
           productKey: pKey,
           productLabel: gInfo.productLabel,
           vendor: gInfo.vendor,
-          poolKey: getSharedQuotaGroupKey(cfg),
+          poolKey: matchedPoolFromSummary?.poolKey || getSharedQuotaGroupKey(cfg),
           variants: [],
           _seqIdx: seqIdx++,
           _sortRank: sortRank
@@ -8774,6 +9191,7 @@
     }
 
     for (const ck of candKeySet) {
+      if (DYNAMIC_MODEL_ALIAS_LABELS[ck]?.label) return DYNAMIC_MODEL_ALIAS_LABELS[ck].label;
       if (MODEL_USAGE_ID_FALLBACK_LABELS[ck]) return MODEL_USAGE_ID_FALLBACK_LABELS[ck];
     }
     return '';
@@ -8807,6 +9225,16 @@
     // Orchestrator 与 Worker 子模型专用归属：
     // - gemini-flash-worker-agy / M669 / Gemini 4 Hydrogen (Orchestrator) 归入 Gemini 4 Hydrogen，档位标为 (Orchestrator)
     // - Orchestrator (Carbon / Argon / Neon) 归入独立 Orchestrator 模型家族，按档位展开 Carbon / Argon / Neon
+    if (probeLower.includes('helium') && probeLower.includes('orchestrator')) {
+      return {
+        modelKey: 'gemini-helium',
+        modelLabel: 'Gemini Helium',
+        variantKey: 'gemini-helium:orchestrator',
+        variantLabel: 'Gemini Helium (Orchestrator)',
+        isAttributed: true
+      };
+    }
+
     if (
       probeLower.includes('worker-agy') ||
       /\bm669\b/.test(probeLower) ||
@@ -8942,6 +9370,7 @@
     if (baseKey.includes('argon')) return fixedTable['gemini-4-argon'];
     if (baseKey.includes('carbon')) return fixedTable['gemini-4-carbon'];
     if (baseKey.includes('orchestrator')) return fixedTable['orchestrator'];
+    if (baseKey.includes('helium')) return isLight ? '#0284c7' : '#38bdf8';
     if (baseKey.includes('hydrogen')) return accentHex || fixedTable['gemini-4-hydrogen'];
     let hash = 0;
     for (let i = 0; i < baseKey.length; i++) {
@@ -12267,6 +12696,12 @@
     summarizeSessionHybridCost,
     summarizeApiCost,
     calculateReferenceModelCost,
+    registerDynamicModelAliases,
+    loadDynamicModelAliases,
+    getDynamicModelAliases,
+    resetDynamicModelAliases,
+    inferModelPeerFallback,
+    resolveAutoRouteRoles,
     resolveEffectivePlanStatus,
     parseUserPlanStatus,
     extractCallId,

@@ -932,13 +932,23 @@
     const byModelFamily = new Map();
 
     const todayStr = formatLocalYmd(new Date());
+    const liveConfigs = (typeof state !== 'undefined' && Array.isArray(state?.lastData?.cascadeModelConfigs) && state.lastData.cascadeModelConfigs.length)
+      ? state.lastData.cascadeModelConfigs
+      : (typeof state !== 'undefined' && Array.isArray(state?.quotaData?.cascadeModelConfigs) ? state.quotaData.cascadeModelConfigs : []);
+    const autoRoles = typeof core.resolveAutoRouteRoles === 'function'
+      ? core.resolveAutoRouteRoles(liveConfigs, [])
+      : { fastKey: 'gemini-helium', fastLabel: 'Helium', mainKey: 'gemini-4-neon', mainLabel: 'Neon' };
     const resolveKey = (rawKey) => {
       if (typeof resolveDailyModelKeyForPricing === 'function') {
         return resolveDailyModelKeyForPricing(rawKey, metaMap, 'gemini-3.8-flash');
       }
       const raw = String(rawKey || '').trim();
       if (!raw || raw === '__unattributed__') return 'gemini-3.8-flash';
-      if (raw.startsWith('orchestrator:')) return `gemini-4-${raw.slice('orchestrator:'.length).split(':')[0].trim()}`;
+      if (raw.startsWith('orchestrator:')) {
+        const sub = raw.slice('orchestrator:'.length).split(':')[0].trim().toLowerCase();
+        if (sub === 'helium') return 'gemini-helium';
+        return `gemini-4-${sub}`;
+      }
       return raw.split(':')[0].trim() || 'gemini-3.8-flash';
     };
 
@@ -971,9 +981,9 @@
           prev.usd += actUsd;
           byModelFamily.set(mk, prev);
 
-          const cHydro = core.calculateReferenceModelCost(usage, 'gemini-4-hydrogen', { pricingDate: dKey, mode: 'all' });
+          const cHydro = core.calculateReferenceModelCost(usage, autoRoles.fastKey || 'gemini-helium', { pricingDate: dKey, mode: 'all' });
           const hydroUsd = Number(cHydro?.totalCostUSD || actUsd);
-          const isCheaperThanHydro = (mk === 'gemini-3.8-flash' || mk === 'gemini-3.5-flash-lite');
+          const isCheaperThanHydro = (mk === 'gemini-3.8-flash' || mk === 'gemini-3.5-flash-lite' || mk === 'gemini-helium' || mk === 'gemini-4-hydrogen');
           ifAllHydroUSD += isCheaperThanHydro ? actUsd : Math.min(actUsd, hydroUsd);
 
           // 分层现实优化估算（不把复杂 Neon 任务盲目等量换算成 Hydrogen）：
@@ -1069,7 +1079,7 @@
     const topFamilies = Array.from(byModelFamily.entries())
       .sort((a, b) => b[1].usd - a[1].usd)
       .slice(0, 3)
-      .map(([k, v]) => `${k.replace('gemini-4-', '').replace('gemini-3.8-', '3.8-')} ${Math.round((v.usd / Math.max(0.0001, actualUSD)) * 100)}%`)
+      .map(([k, v]) => `${k.replace(/^gemini-4-/, '').replace(/^gemini-3\.8-/, '3.8-').replace(/^gemini-/, '')} ${Math.round((v.usd / Math.max(0.0001, actualUSD)) * 100)}%`)
       .join(' · ');
     const hitPctAll = (uncachedTokens + cacheTokens) > 0 ? ((cacheTokens / (uncachedTokens + cacheTokens)) * 100).toFixed(1) : '0.0';
 
@@ -1118,7 +1128,7 @@
         best: false
       },
       {
-        lbl: '轻量全直连 Hydrogen',
+        lbl: `轻量全直连 ${autoRoles.fastLabel || 'Helium'}`,
         val: fmtCny(ifAllHydroUSD),
         meta: `小改动理论下限(省${fmtCny(hydroSaveUSD)} · 难Bug易试错)`,
         best: false

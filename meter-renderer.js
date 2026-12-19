@@ -25674,11 +25674,17 @@ function formatPeriodCalendarLabel(currentPeriod) {
   function resolveDailyModelKeyForPricing(rawKey, metaMap = {}, fallbackModelKey = 'gemini-3.8-flash') {
     const raw = String(rawKey || '').trim();
     if (!raw || raw === '__unattributed__') return fallbackModelKey;
+    const core = typeof __AGContextMeterCore !== 'undefined' ? __AGContextMeterCore : null;
     const metaKey = metaMap?.[raw]?.modelKey;
     if (metaKey && !/^__/.test(metaKey) && metaKey !== 'orchestrator') return metaKey;
     if (raw.startsWith('orchestrator:')) {
       const sub = raw.slice('orchestrator:'.length).split(':')[0].trim().toLowerCase();
+      if (sub === 'helium') return 'gemini-helium';
       if (sub === 'neon' || sub === 'carbon' || sub === 'argon' || sub === 'hydrogen') return `gemini-4-${sub}`;
+      if (core && typeof core.normalizeModelId === 'function') {
+        const dynKey = core.normalizeModelId(`gemini-${sub}`) || (typeof core.inferModelPeerFallback === 'function' ? core.inferModelPeerFallback(`gemini-${sub}`) : null);
+        if (dynKey) return dynKey;
+      }
     }
     const base = raw.split(':')[0].trim();
     if (!base || base === 'orchestrator' || base === 'unknown') return fallbackModelKey;
@@ -29732,7 +29738,9 @@ try {
           cacheReadPerMillion: Number(tTier.cacheReadPerMillion ?? 0),
           outputPerMillion: Number(tTier.outputPerMillion),
           isPromo: Boolean(tTier.effectiveTo && todayYmd <= tTier.effectiveTo),
-          effectiveTo: tTier.effectiveTo || null
+          effectiveTo: tTier.effectiveTo || null,
+          isPeerFallback: Boolean(res.isPeerFallback),
+          peerFallbackKey: res.peerFallbackKey || null
         };
       }
     }
@@ -29775,24 +29783,43 @@ try {
       avgOut * rates.outputPerMillion
     ) / 1e6;
 
-    const hydroRates = resolveLiveModelRates('gemini-4-hydrogen', todayYmd, ctxTokens) || {
-      displayName: 'Gemini 4 Hydrogen', inputPerMillion: 1.50, cacheReadPerMillion: 0.075, outputPerMillion: 7.50, isPromo: false
+    const core = typeof __AGContextMeterCore !== 'undefined' ? __AGContextMeterCore : null;
+    const liveCascadeConfigs = Array.isArray(state.lastData?.cascadeModelConfigs) && state.lastData.cascadeModelConfigs.length
+      ? state.lastData.cascadeModelConfigs
+      : (Array.isArray(state.quotaData?.cascadeModelConfigs) ? state.quotaData.cascadeModelConfigs : []);
+    const autoRoles = (core && typeof core.resolveAutoRouteRoles === 'function')
+      ? core.resolveAutoRouteRoles(liveCascadeConfigs, calls)
+      : {
+          fastKey: 'gemini-helium',
+          fastLabel: 'Helium',
+          fastMatchRe: /helium|hydrogen|worker/i,
+          mainKey: 'gemini-4-neon',
+          mainLabel: 'Neon',
+          mainMatchRe: /\b(?:neon|argon)\b/i,
+          heavyKey: 'gemini-4-carbon',
+          heavyLabel: 'Carbon'
+        };
+
+    const hydroRates = resolveLiveModelRates(autoRoles.fastKey, todayYmd, ctxTokens) || {
+      displayName: `Gemini ${autoRoles.fastLabel}`, inputPerMillion: 1.50, cacheReadPerMillion: 0.075, outputPerMillion: 7.50, isPromo: false
     };
-    const neonRates = resolveLiveModelRates('gemini-4-neon', todayYmd, ctxTokens) || {
-      displayName: 'Gemini 4 Neon', inputPerMillion: 3.00, cacheReadPerMillion: 0.15, outputPerMillion: 15.00, isPromo: false
+    const neonRates = resolveLiveModelRates(autoRoles.mainKey, todayYmd, ctxTokens) || {
+      displayName: `Gemini ${autoRoles.mainLabel}`, inputPerMillion: 3.00, cacheReadPerMillion: 0.15, outputPerMillion: 15.00, isPromo: false
     };
-    const carbonRates = resolveLiveModelRates('gemini-4-carbon', todayYmd, ctxTokens) || {
-      displayName: 'Gemini 4 Carbon', inputPerMillion: 4.00, cacheReadPerMillion: 0.20, outputPerMillion: 20.00, isPromo: false
+    const carbonRates = resolveLiveModelRates(autoRoles.heavyKey, todayYmd, ctxTokens) || {
+      displayName: `Gemini ${autoRoles.heavyLabel}`, inputPerMillion: 4.00, cacheReadPerMillion: 0.20, outputPerMillion: 20.00, isPromo: false
     };
 
     const activeRawModel = String(lastCall?.model || state.lastData?.model || '').trim();
     const activeNorm = activeRawModel.toLowerCase();
     const isUsingOrch = /orchestrator|worker/.test(activeNorm);
     const isUsingOrchCarbon = isUsingOrch && /carbon/.test(activeNorm);
-    const isUsingHydro = !isUsingOrch && /hydrogen/.test(activeNorm);
-    const isUsingNeon = !isUsingOrch && /neon/.test(activeNorm);
+    const isUsingHydro = !isUsingOrch && (autoRoles.fastMatchRe.test(activeNorm) || /helium|hydrogen/.test(activeNorm));
+    const isUsingNeon = !isUsingOrch && (autoRoles.mainMatchRe.test(activeNorm) || /\b(?:neon|argon)\b/.test(activeNorm));
     const isUsingCarbon = !isUsingOrch && /carbon/.test(activeNorm);
     const isNeonHighTier = isUsingNeon && /(high|xhigh)/i.test(activeRawModel);
+    const fastDisplayName = /helium/i.test(activeNorm) ? 'Helium' : (/hydrogen/i.test(activeNorm) && autoRoles.fastLabel === 'Hydrogen' ? 'Hydrogen' : autoRoles.fastLabel);
+    const mainDisplayName = /argon/i.test(activeNorm) ? 'Argon' : autoRoles.mainLabel;
 
     // 按当前对话实测逐轮数据校准（结合 20x 缓存价差、Carbon ~1.65x 思考输出膨胀与系统前缀保底 ~27.5K）
     const authTurns = typeof buildAuthoritativeMainTurns === 'function' ? (buildAuthoritativeMainTurns()?.turns || []) : [];
@@ -29800,7 +29827,7 @@ try {
       const tCalls = Array.isArray(tr?.calls) ? tr.calls : [];
       if (tCalls.length < 2) return false;
       const hasPlanner = tCalls.some(c => /neon|carbon|argon|orchestrator/i.test(String(c?.attributedModelLabel || c?.modelLabel || c?.model || '')));
-      const hasExec = tCalls.some(c => /hydrogen|worker/i.test(String(c?.attributedModelLabel || c?.modelLabel || c?.model || '')));
+      const hasExec = tCalls.some(c => autoRoles.fastMatchRe.test(String(c?.attributedModelLabel || c?.modelLabel || c?.model || '')));
       return hasPlanner && hasExec;
     });
 
@@ -29840,7 +29867,7 @@ try {
         for (let i = 1; i < tCalls.length; i++) {
           const prevM = String(tCalls[i - 1]?.attributedModelLabel || tCalls[i - 1]?.modelLabel || tCalls[i - 1]?.model || '').toLowerCase();
           const curM = String(tCalls[i]?.attributedModelLabel || tCalls[i]?.modelLabel || tCalls[i]?.model || '').toLowerCase();
-          const isHandoff = (prevM.includes('neon') || prevM.includes('carbon') || prevM.includes('argon')) && (curM.includes('hydrogen') || curM.includes('worker'));
+          const isHandoff = (prevM.includes('neon') || prevM.includes('carbon') || prevM.includes('argon')) && (autoRoles.fastMatchRe.test(curM) || curM.includes('helium') || curM.includes('hydrogen') || curM.includes('worker'));
           if (isHandoff) {
             const cIn = Number(tCalls[i]?.inputTokens || 0) + Number(tCalls[i]?.cacheCreationInputTokens || 0);
             const cCr = Number(tCalls[i]?.cacheReadTokens ?? tCalls[i]?.cacheTokens ?? 0);
@@ -29907,7 +29934,7 @@ try {
     const routes = [
       {
         id: 'neon',
-        label: isNeonHighTier ? '直连 Neon (降Med更省)' : '直连 Neon',
+        label: isNeonHighTier ? `直连 ${mainDisplayName} (降Med更省)` : `直连 ${mainDisplayName}`,
         usd: isNeonHighTier ? neonMedDirectUsd : neonDirectUsd,
         rawUsd: neonDirectUsd,
         meta: isNeonHighTier
@@ -29918,10 +29945,10 @@ try {
       },
       {
         id: 'hydrogen',
-        label: '直连 Hydrogen',
+        label: `直连 ${fastDisplayName}`,
         usd: hydroDirectUsd,
         meta: isComplexDebugSession
-          ? `单轮低价 · 疑难排错易多轮试错反超Neon`
+          ? `单轮低价 · 疑难排错易多轮试错反超${mainDisplayName}`
           : `小改动/单文件最省 · 保缓存 ${Math.round(hitRate * 100)}%`,
         promo: hydroRates.isPromo ? '限时优惠' : '',
         isCurrent: isUsingHydro
@@ -29932,34 +29959,36 @@ try {
         usd: carbonEffectiveUsd,
         meta: carbonPromoActive
           ? `含~1.65×思考膨胀(${formatReqCompactTokens(effectiveCarbonOut)}) · 12/1起翻倍$4/$20`
-          : `正价$4/$20 + ~1.65×思考膨胀 · 贵于Neon`,
+          : `正价$4/$20 + ~1.65×思考膨胀 · 贵于${mainDisplayName}`,
         promo: carbonPromoActive ? '5折至11/30' : '',
         isCurrent: isUsingCarbon
       },
       {
         id: 'orch',
-        label: isUsingOrchCarbon ? 'Orchestrator (Carbon)' : 'Orchestrator (Neon)',
+        label: isUsingOrchCarbon ? 'Orchestrator (Carbon)' : `Orchestrator (${mainDisplayName})`,
         usd: isUsingOrchCarbon ? (orchCompareUsd + (carbonEffectiveUsd - neonDirectUsd)) : orchCompareUsd,
         meta: isUsingOrchCarbon
           ? `高危避坑：思考膨胀+掉缓存双重消耗`
           : (orchHandoffSampleCount > 0
             ? `本对话实测交接(${orchHandoffSampleCount}次) · 仅保${formatReqCompactTokens(orchHandoffCacheTokens)}前缀`
-            : `切模改工具前缀掉缓存 · 仅大工程并行子代理划算`),
+            : `切模至${fastDisplayName}易掉缓存 · 仅大工程并行子代理划算`),
         promo: '',
         isCurrent: isUsingOrch
       }
     ];
 
-    // 自动发现其他新模型（如 Argon / Claude / 未来模型）
-    const isAlreadyListed = !activeNorm || /(neon|carbon|hydrogen|orchestrator|worker)/i.test(activeNorm);
+    // 自动发现其他新模型（如 Claude / 未来元素代号新模型；在线价目未收录时自动按同档估算）
+    const isAlreadyListed = !activeNorm || /(neon|argon|carbon|helium|hydrogen|orchestrator|worker)/i.test(activeNorm) || autoRoles.fastMatchRe.test(activeNorm);
     if (!isAlreadyListed) {
       const activeRates = resolveLiveModelRates(activeRawModel, todayYmd, ctxTokens);
       if (activeRates) {
         routes.push({
           id: 'active',
-          label: `直连 ${activeRates.displayName || activeRawModel}`,
+          label: `直连 ${activeRawModel}`,
           usd: calcDirectTurnUsd(activeRates, hitRate, baseNeonOut),
-          meta: `自动识别 · 缓存 $${activeRates.cacheReadPerMillion}/M`,
+          meta: activeRates.isPeerFallback
+            ? `新模型同档匹配(${activeRates.displayName}) · 缓存 $${activeRates.cacheReadPerMillion}/M`
+            : `自动识别 · 缓存 $${activeRates.cacheReadPerMillion}/M`,
           promo: activeRates.isPromo ? '限时优惠' : '',
           isCurrent: true
         });
@@ -30009,8 +30038,8 @@ try {
 
     if (ctxTokens < 1000 && calls.length === 0) {
       badgeEl.setAttribute('data-winner', 'neon');
-      badgeEl.textContent = '新会话：主力用直连 Neon Medium';
-      if (reasonEl) reasonEl.textContent = '小改动用直连 Hydrogen；疑难排错/架构用直连 Neon (Medium/High) 保 ~95% 缓存；仅“短规划+多子代理并行大工程”才用 Orchestrator (Neon)。';
+      badgeEl.textContent = `新会话：主力用直连 ${mainDisplayName} Medium`;
+      if (reasonEl) reasonEl.textContent = `小改动用直连 ${fastDisplayName}；疑难排错/架构用直连 ${mainDisplayName} (Medium/High) 保 ~95% 缓存；仅“短规划+多子代理并行大工程”才用 Orchestrator (${mainDisplayName})。`;
     } else if (isUsingOrchCarbon) {
       badgeEl.setAttribute('data-winner', 'neon');
       badgeEl.textContent = '避坑：建议退出 Orchestrator (Carbon)';
@@ -30037,14 +30066,14 @@ try {
         : `推荐 ${winner.label} · 省 ¥${saveCny.toFixed(2)}/轮`;
       if (reasonEl) {
         if (isComplexDebugSession && winner.id === 'neon') {
-          reasonEl.textContent = `本对话已进入长上下文/多步排错（${formatReqCompactTokens(ctxTokens)}），直连 Neon 保缓存 ${Math.round(hitRate * 100)}% 一步到位，避免 Orchestrator 乒乓掉缓存（约 ${fmtCny(orchCompareUsd)}/轮）与 Hydrogen 反复试错。`;
+          reasonEl.textContent = `本对话已进入长上下文/多步排错（${formatReqCompactTokens(ctxTokens)}），直连 ${mainDisplayName} 保缓存 ${Math.round(hitRate * 100)}% 一步到位，避免 Orchestrator 乒乓掉缓存（约 ${fmtCny(orchCompareUsd)}/轮）与 ${fastDisplayName} 反复试错。`;
         } else {
           reasonEl.textContent = `基于本对话当前上下文 ${formatReqCompactTokens(ctxTokens)} 与 ${Math.round(hitRate * 100)}% 命中率，${winner.label} 综合成本最低（切 Orchestrator 约 ${fmtCny(orchCompareUsd)}/轮）。`;
         }
       }
     }
     if (ruleEl) {
-      ruleEl.textContent = `按今日 ${todayYmd} 生效费率（含限时优惠）与昨日汇率 ${fx.toFixed(2)} 计算 · 每日自动同步新模型与优惠价`;
+      ruleEl.textContent = `按今日 ${todayYmd} 生效费率（含限时优惠）与昨日汇率 ${fx.toFixed(2)} 计算 · 每日自动同步新模型并支持同档/代际自动匹配`;
     }
   }
 
@@ -50237,13 +50266,23 @@ var cumLockedKey = null;
     const byModelFamily = new Map();
 
     const todayStr = formatLocalYmd(new Date());
+    const liveConfigs = (typeof state !== 'undefined' && Array.isArray(state?.lastData?.cascadeModelConfigs) && state.lastData.cascadeModelConfigs.length)
+      ? state.lastData.cascadeModelConfigs
+      : (typeof state !== 'undefined' && Array.isArray(state?.quotaData?.cascadeModelConfigs) ? state.quotaData.cascadeModelConfigs : []);
+    const autoRoles = typeof core.resolveAutoRouteRoles === 'function'
+      ? core.resolveAutoRouteRoles(liveConfigs, [])
+      : { fastKey: 'gemini-helium', fastLabel: 'Helium', mainKey: 'gemini-4-neon', mainLabel: 'Neon' };
     const resolveKey = (rawKey) => {
       if (typeof resolveDailyModelKeyForPricing === 'function') {
         return resolveDailyModelKeyForPricing(rawKey, metaMap, 'gemini-3.8-flash');
       }
       const raw = String(rawKey || '').trim();
       if (!raw || raw === '__unattributed__') return 'gemini-3.8-flash';
-      if (raw.startsWith('orchestrator:')) return `gemini-4-${raw.slice('orchestrator:'.length).split(':')[0].trim()}`;
+      if (raw.startsWith('orchestrator:')) {
+        const sub = raw.slice('orchestrator:'.length).split(':')[0].trim().toLowerCase();
+        if (sub === 'helium') return 'gemini-helium';
+        return `gemini-4-${sub}`;
+      }
       return raw.split(':')[0].trim() || 'gemini-3.8-flash';
     };
 
@@ -50276,9 +50315,9 @@ var cumLockedKey = null;
           prev.usd += actUsd;
           byModelFamily.set(mk, prev);
 
-          const cHydro = core.calculateReferenceModelCost(usage, 'gemini-4-hydrogen', { pricingDate: dKey, mode: 'all' });
+          const cHydro = core.calculateReferenceModelCost(usage, autoRoles.fastKey || 'gemini-helium', { pricingDate: dKey, mode: 'all' });
           const hydroUsd = Number(cHydro?.totalCostUSD || actUsd);
-          const isCheaperThanHydro = (mk === 'gemini-3.8-flash' || mk === 'gemini-3.5-flash-lite');
+          const isCheaperThanHydro = (mk === 'gemini-3.8-flash' || mk === 'gemini-3.5-flash-lite' || mk === 'gemini-helium' || mk === 'gemini-4-hydrogen');
           ifAllHydroUSD += isCheaperThanHydro ? actUsd : Math.min(actUsd, hydroUsd);
 
           // 分层现实优化估算（不把复杂 Neon 任务盲目等量换算成 Hydrogen）：
@@ -50374,7 +50413,7 @@ var cumLockedKey = null;
     const topFamilies = Array.from(byModelFamily.entries())
       .sort((a, b) => b[1].usd - a[1].usd)
       .slice(0, 3)
-      .map(([k, v]) => `${k.replace('gemini-4-', '').replace('gemini-3.8-', '3.8-')} ${Math.round((v.usd / Math.max(0.0001, actualUSD)) * 100)}%`)
+      .map(([k, v]) => `${k.replace(/^gemini-4-/, '').replace(/^gemini-3\.8-/, '3.8-').replace(/^gemini-/, '')} ${Math.round((v.usd / Math.max(0.0001, actualUSD)) * 100)}%`)
       .join(' · ');
     const hitPctAll = (uncachedTokens + cacheTokens) > 0 ? ((cacheTokens / (uncachedTokens + cacheTokens)) * 100).toFixed(1) : '0.0';
 
@@ -50423,7 +50462,7 @@ var cumLockedKey = null;
         best: false
       },
       {
-        lbl: '轻量全直连 Hydrogen',
+        lbl: `轻量全直连 ${autoRoles.fastLabel || 'Helium'}`,
         val: fmtCny(ifAllHydroUSD),
         meta: `小改动理论下限(省${fmtCny(hydroSaveUSD)} · 难Bug易试错)`,
         best: false
@@ -70918,7 +70957,7 @@ if (typeof dismissNextPromptSuggestion === 'function') dismissNextPromptSuggesti
   }
 
   globalThis.__AGContextMeter = {
-    buildId: 'e5d0b202efabb464',
+    buildId: '89316ff5927e7cf2',
     version: METER_RENDERER_VERSION,
     ensureAlive: () => {
       if (state.disposed) return false;
