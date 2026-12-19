@@ -101,4 +101,18 @@ test('同档自动匹配：Neon ↔ Argon 与未来元素新模型 (Krypton) 自
   assert.equal(rolesArgonHelium.mainLabel, 'Argon');
   assert.equal(rolesArgonHelium.fastKey, 'gemini-helium');
   assert.equal(rolesArgonHelium.fastLabel, 'Helium');
+
+  // 无配置未就绪时默认展示最新一代 Helium，且若后续 Neon/Carbon 出现新继任者也会自动滚到最新
+  const defaultRoles = core.resolveAutoRouteRoles([], []);
+  assert.equal(defaultRoles.fastLabel, 'Helium');
+  assert.equal(defaultRoles.mainLabel, 'Neon');
+
+  const futureMainRoles = core.resolveAutoRouteRoles([], [], {
+    baseModels: [
+      { variants: [{ modelId: 'gemini-4-neon-high', label: 'Gemini Neon (High)', noticeText: 'The precursor to Krypton for reasoning' }] },
+      { variants: [{ modelId: 'gemini-krypton-high', label: 'Gemini Krypton (High)' }] }
+    ]
+  });
+  assert.equal(futureMainRoles.mainLabel, 'Krypton');
+  core.resetDynamicModelAliases();
 });

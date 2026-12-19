@@ -3544,11 +3544,26 @@
   }
 
   /**
-   * 根据宿主实时模型清单 + 自动学到的血缘关系，自动选出当前账号最新一代各定位模型（轻量执行器 / 主力主力 / 重型模型），
-   * 供省钱路由顾问与周期分析自动跟着新模型升级（如 Hydrogen -> Helium -> 未来继任者）。
+   * 根据宿主实时模型清单 + groupedModels + 自动学到的血缘关系，自动选出当前账号最新一代各定位模型（轻量执行器 / 主力 / 重型模型），
+   * 供省钱路由顾问与周期分析自动跟着新模型升级（如 Hydrogen -> Helium -> 未来继任者、Argon -> Neon -> 未来继任者）。
    */
-  function resolveAutoRouteRoles(cascadeModelConfigs = [], calls = []) {
-    const configs = Array.isArray(cascadeModelConfigs) ? cascadeModelConfigs : [];
+  function resolveAutoRouteRoles(cascadeModelConfigs = [], calls = [], groupedModels = null) {
+    const configs = [];
+    if (Array.isArray(cascadeModelConfigs)) {
+      for (const c of cascadeModelConfigs) {
+        if (c && typeof c === 'object') configs.push(c);
+      }
+    }
+    if (groupedModels && typeof groupedModels === 'object') {
+      for (const bm of (Array.isArray(groupedModels.baseModels) ? groupedModels.baseModels : [])) {
+        for (const v of (Array.isArray(bm?.variants) ? bm.variants : [])) {
+          if (v && typeof v === 'object') configs.push(v);
+        }
+      }
+      for (const pr of (Array.isArray(groupedModels.orchestrator?.presets) ? groupedModels.orchestrator.presets : [])) {
+        if (pr && typeof pr === 'object') configs.push(pr);
+      }
+    }
     if (configs.length > 0) {
       registerDynamicModelAliases(configs, null);
     }
@@ -3558,40 +3573,70 @@
       .filter(Boolean);
 
     const hasModelHint = (re) => (
-      availableConfigs.some(c => re.test(`${c.label || ''} ${c.modelId || ''} ${c.modelOrAlias?.model || ''}`)) ||
+      availableConfigs.some(c => re.test(`${c.label || ''} ${c.modelId || ''} ${c.modelOrAlias?.model || ''} ${c.alias || ''}`)) ||
       recentCallModels.some(m => re.test(m))
     );
+    const titleCase = (slug) => slug ? slug.charAt(0).toUpperCase() + slug.slice(1) : '';
+    const findLatestSuccessor = (seedSlugs) => {
+      let current = null;
+      const visited = new Set();
+      for (const seed of seedSlugs) {
+        let cur = seed;
+        for (let hop = 0; hop < 4; hop++) {
+          if (visited.has(cur)) break;
+          visited.add(cur);
+          const nextEntry = Object.entries(DYNAMIC_MODEL_LINEAGE).find(([k, v]) => v && v.precursor === cur && !visited.has(k));
+          if (nextEntry) {
+            cur = nextEntry[0];
+            current = cur;
+          } else {
+            break;
+          }
+        }
+      }
+      return current;
+    };
 
-    // 1. 自动寻找最新轻量/执行器模型（优先查 Orchestrator noticeText 指定的 offload 目标，其次 Helium，再回退 Hydrogen）
-    let fastKey = 'gemini-4-hydrogen';
-    let fastLabel = 'Hydrogen';
-    let fastMatchRe = /hydrogen|worker/i;
+    // 1. 自动寻找最新轻量/执行器模型（优先查血缘/Orchestrator offload 目标 -> Helium -> 仅在宿主明示无 Helium 只有 Hydrogen 时回退 Hydrogen）
+    let fastKey = 'gemini-helium';
+    let fastLabel = 'Helium';
+    let fastMatchRe = /helium|hydrogen|worker/i;
     const dynamicExecEntry = Object.entries(DYNAMIC_MODEL_LINEAGE).find(([, v]) => v && v.isOrchestratorExecutor);
-    if (dynamicExecEntry) {
-      const execSlug = dynamicExecEntry[0];
-      const execNorm = normalizeModelId(`gemini-${execSlug}`) || inferModelPeerFallback(`gemini-${execSlug}`) || 'gemini-helium';
-      fastKey = execNorm;
-      fastLabel = execSlug.charAt(0).toUpperCase() + execSlug.slice(1);
-      fastMatchRe = new RegExp(`${execSlug}|helium|hydrogen|worker`, 'i');
-    } else if (hasModelHint(/helium/i)) {
-      fastKey = 'gemini-helium';
-      fastLabel = 'Helium';
-      fastMatchRe = /helium|hydrogen|worker/i;
+    const dynamicFastSucc = findLatestSuccessor(['helium', 'hydrogen']);
+    const chosenFastSlug = dynamicExecEntry ? dynamicExecEntry[0] : dynamicFastSucc;
+    if (chosenFastSlug && chosenFastSlug !== 'hydrogen') {
+      fastKey = normalizeModelId(`gemini-${chosenFastSlug}`) || inferModelPeerFallback(`gemini-${chosenFastSlug}`) || 'gemini-helium';
+      fastLabel = titleCase(chosenFastSlug);
+      fastMatchRe = new RegExp(`${chosenFastSlug}|helium|hydrogen|worker`, 'i');
+    } else if (availableConfigs.length > 0 && !hasModelHint(/helium/i) && hasModelHint(/hydrogen/i)) {
+      fastKey = 'gemini-4-hydrogen';
+      fastLabel = 'Hydrogen';
+      fastMatchRe = /hydrogen|worker/i;
     }
 
-    // 2. 自动寻找主力模型（Neon 优先，若账号仅有 Argon 则自动对齐 Argon）
+    // 2. 自动寻找最新主力模型（追随 Neon/Argon 血缘继任者 -> Neon -> 若仅含 Argon 则对齐 Argon）
     let mainKey = 'gemini-4-neon';
     let mainLabel = 'Neon';
-    let mainMatchRe = /\bneon\b/i;
-    if (!hasModelHint(/\bneon\b/i) && hasModelHint(/\bargon\b/i)) {
+    let mainMatchRe = /\b(?:neon|argon)\b/i;
+    const dynamicMainSucc = findLatestSuccessor(['neon', 'argon']);
+    if (dynamicMainSucc && dynamicMainSucc !== 'argon' && dynamicMainSucc !== 'neon') {
+      mainKey = normalizeModelId(`gemini-${dynamicMainSucc}`) || inferModelPeerFallback(`gemini-${dynamicMainSucc}`) || 'gemini-4-neon';
+      mainLabel = titleCase(dynamicMainSucc);
+      mainMatchRe = new RegExp(`\\b(?:${dynamicMainSucc}|neon|argon)\\b`, 'i');
+    } else if (availableConfigs.length > 0 && !hasModelHint(/\bneon\b/i) && hasModelHint(/\bargon\b/i)) {
       mainKey = 'gemini-4-argon';
       mainLabel = 'Argon';
       mainMatchRe = /\b(?:argon|neon)\b/i;
     }
 
-    // 3. 重型思考模型
-    const heavyKey = 'gemini-4-carbon';
-    const heavyLabel = 'Carbon';
+    // 3. 自动寻找最新重型思考模型（追随 Carbon 血缘继任者 -> Carbon）
+    let heavyKey = 'gemini-4-carbon';
+    let heavyLabel = 'Carbon';
+    const dynamicHeavySucc = findLatestSuccessor(['carbon']);
+    if (dynamicHeavySucc && dynamicHeavySucc !== 'carbon') {
+      heavyKey = normalizeModelId(`gemini-${dynamicHeavySucc}`) || inferModelPeerFallback(`gemini-${dynamicHeavySucc}`) || 'gemini-4-carbon';
+      heavyLabel = titleCase(dynamicHeavySucc);
+    }
 
     return {
       fastKey,

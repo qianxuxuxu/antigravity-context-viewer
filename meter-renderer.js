@@ -29784,11 +29784,13 @@ try {
     ) / 1e6;
 
     const core = typeof __AGContextMeterCore !== 'undefined' ? __AGContextMeterCore : null;
-    const liveCascadeConfigs = Array.isArray(state.lastData?.cascadeModelConfigs) && state.lastData.cascadeModelConfigs.length
-      ? state.lastData.cascadeModelConfigs
-      : (Array.isArray(state.quotaData?.cascadeModelConfigs) ? state.quotaData.cascadeModelConfigs : []);
+    const liveCascadeConfigs = (Array.isArray(state.cascadeModelConfigs) && state.cascadeModelConfigs.length)
+      ? state.cascadeModelConfigs
+      : (Array.isArray(state.scan?.cascadeModelConfigs) ? state.scan.cascadeModelConfigs : []);
+    let liveGroupedModels = null;
+    try { liveGroupedModels = quotaState?.snapshot?.groupedModels || null; } catch { }
     const autoRoles = (core && typeof core.resolveAutoRouteRoles === 'function')
-      ? core.resolveAutoRouteRoles(liveCascadeConfigs, calls)
+      ? core.resolveAutoRouteRoles(liveCascadeConfigs, calls, liveGroupedModels)
       : {
           fastKey: 'gemini-helium',
           fastLabel: 'Helium',
@@ -47758,7 +47760,11 @@ speedPkSelection = speedPkSelection.filter(v => v !== id);
       const existingHasCaps = hasExisting && state.cascadeModelConfigs.some(c => Number.isFinite(c?.maxTokens) && c.maxTokens > 0);
       if (!hasExisting || (incomingHasCaps && !existingHasCaps)) {
         state.cascadeModelConfigs = payload.cascadeModelConfigs;
+        if (typeof __AGContextMeterCore !== 'undefined' && typeof __AGContextMeterCore.registerDynamicModelAliases === 'function') {
+          __AGContextMeterCore.registerDynamicModelAliases(state.cascadeModelConfigs, null);
+        }
         renderHeaderModelDropdown();
+        renderRouteAdvisorCard();
         if (!isContextSettingsView && activeContextTab === 'models') renderModelSettingsTab();
       }
     }
@@ -50266,11 +50272,13 @@ var cumLockedKey = null;
     const byModelFamily = new Map();
 
     const todayStr = formatLocalYmd(new Date());
-    const liveConfigs = (typeof state !== 'undefined' && Array.isArray(state?.lastData?.cascadeModelConfigs) && state.lastData.cascadeModelConfigs.length)
-      ? state.lastData.cascadeModelConfigs
-      : (typeof state !== 'undefined' && Array.isArray(state?.quotaData?.cascadeModelConfigs) ? state.quotaData.cascadeModelConfigs : []);
+    const liveConfigs = (typeof state !== 'undefined' && Array.isArray(state?.cascadeModelConfigs) && state.cascadeModelConfigs.length)
+      ? state.cascadeModelConfigs
+      : (typeof state !== 'undefined' && Array.isArray(state?.scan?.cascadeModelConfigs) ? state.scan.cascadeModelConfigs : []);
+    let liveGroupedModels = null;
+    try { liveGroupedModels = quotaState?.snapshot?.groupedModels || null; } catch { }
     const autoRoles = typeof core.resolveAutoRouteRoles === 'function'
-      ? core.resolveAutoRouteRoles(liveConfigs, [])
+      ? core.resolveAutoRouteRoles(liveConfigs, [], liveGroupedModels)
       : { fastKey: 'gemini-helium', fastLabel: 'Helium', mainKey: 'gemini-4-neon', mainLabel: 'Neon' };
     const resolveKey = (rawKey) => {
       if (typeof resolveDailyModelKeyForPricing === 'function') {
@@ -50434,10 +50442,10 @@ var cumLockedKey = null;
         parts.push(`冷输入为缓存价 20 倍，因跨模切换/Orchestrator 乒乓或断档低于 90% 命中多付约 ${fmtCny(cacheLossUSD)}；`);
       }
       if (saveCnyTiered >= 0.5) {
-        parts.push(`将 Neon High 降为 Medium 及替换超高耗模型可再省约 ${fmtCny(tieredSaveUSD)}。`);
+        parts.push(`将 ${autoRoles.mainLabel || 'Neon'} High 降为 Medium 及替换超高耗模型可再省约 ${fmtCny(tieredSaveUSD)}。`);
       }
       if (carbonActualUSD > 0 && todayStr <= '2026-11-30') {
-        parts.push('提示：Carbon 5折于 11/30 截止，12/1 起翻倍至 $4/$20，日常主力建议用直连 Neon Medium。');
+        parts.push(`提示：Carbon 5折于 11/30 截止，12/1 起翻倍至 $4/$20，日常主力建议用直连 ${autoRoles.mainLabel || 'Neon'} Medium。`);
       }
       reasonEl.textContent = parts.join('');
     }
@@ -50450,7 +50458,7 @@ var cumLockedKey = null;
         best: totalActionableSaveCny < 1
       },
       {
-        lbl: '直连 Neon Med 分层优化',
+        lbl: `直连 ${autoRoles.mainLabel || 'Neon'} Med 分层优化`,
         val: fmtCny(tieredOptUSD),
         meta: saveCnyTiered >= 0.01 ? `降思考档/去重耗约省 ${fmtCny(tieredSaveUSD)}` : '模型档位已较合理',
         best: saveCnyTiered >= 0.5
@@ -68723,8 +68731,12 @@ function initCrossSessionInsightsControls() {
               payload.accountSwitched ? [] : state.cascadeModelConfigs,
               payload.cascadeModelConfigs
             );
+            if (typeof __AGContextMeterCore !== 'undefined' && typeof __AGContextMeterCore.registerDynamicModelAliases === 'function') {
+              __AGContextMeterCore.registerDynamicModelAliases(state.cascadeModelConfigs, null);
+            }
             renderHeaderModelDropdown();
             syncContextModelSelectionFromState();
+            renderRouteAdvisorCard();
             if (!isContextSettingsView && activeContextTab === 'models') {
               renderModelSettingsTab();
             }
@@ -70957,7 +70969,7 @@ if (typeof dismissNextPromptSuggestion === 'function') dismissNextPromptSuggesti
   }
 
   globalThis.__AGContextMeter = {
-    buildId: '89316ff5927e7cf2',
+    buildId: '987d50a57df26cc0',
     version: METER_RENDERER_VERSION,
     ensureAlive: () => {
       if (state.disposed) return false;

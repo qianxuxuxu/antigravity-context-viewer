@@ -4028,11 +4028,13 @@
     ) / 1e6;
 
     const core = typeof __AGContextMeterCore !== 'undefined' ? __AGContextMeterCore : null;
-    const liveCascadeConfigs = Array.isArray(state.lastData?.cascadeModelConfigs) && state.lastData.cascadeModelConfigs.length
-      ? state.lastData.cascadeModelConfigs
-      : (Array.isArray(state.quotaData?.cascadeModelConfigs) ? state.quotaData.cascadeModelConfigs : []);
+    const liveCascadeConfigs = (Array.isArray(state.cascadeModelConfigs) && state.cascadeModelConfigs.length)
+      ? state.cascadeModelConfigs
+      : (Array.isArray(state.scan?.cascadeModelConfigs) ? state.scan.cascadeModelConfigs : []);
+    let liveGroupedModels = null;
+    try { liveGroupedModels = quotaState?.snapshot?.groupedModels || null; } catch { }
     const autoRoles = (core && typeof core.resolveAutoRouteRoles === 'function')
-      ? core.resolveAutoRouteRoles(liveCascadeConfigs, calls)
+      ? core.resolveAutoRouteRoles(liveCascadeConfigs, calls, liveGroupedModels)
       : {
           fastKey: 'gemini-helium',
           fastLabel: 'Helium',
@@ -20011,7 +20013,11 @@ speedPkSelection = speedPkSelection.filter(v => v !== id);
       const existingHasCaps = hasExisting && state.cascadeModelConfigs.some(c => Number.isFinite(c?.maxTokens) && c.maxTokens > 0);
       if (!hasExisting || (incomingHasCaps && !existingHasCaps)) {
         state.cascadeModelConfigs = payload.cascadeModelConfigs;
+        if (typeof __AGContextMeterCore !== 'undefined' && typeof __AGContextMeterCore.registerDynamicModelAliases === 'function') {
+          __AGContextMeterCore.registerDynamicModelAliases(state.cascadeModelConfigs, null);
+        }
         renderHeaderModelDropdown();
+        renderRouteAdvisorCard();
         if (!isContextSettingsView && activeContextTab === 'models') renderModelSettingsTab();
       }
     }
@@ -30029,8 +30035,12 @@ speedPkSelection = speedPkSelection.filter(v => v !== id);
               payload.accountSwitched ? [] : state.cascadeModelConfigs,
               payload.cascadeModelConfigs
             );
+            if (typeof __AGContextMeterCore !== 'undefined' && typeof __AGContextMeterCore.registerDynamicModelAliases === 'function') {
+              __AGContextMeterCore.registerDynamicModelAliases(state.cascadeModelConfigs, null);
+            }
             renderHeaderModelDropdown();
             syncContextModelSelectionFromState();
+            renderRouteAdvisorCard();
             if (!isContextSettingsView && activeContextTab === 'models') {
               renderModelSettingsTab();
             }
