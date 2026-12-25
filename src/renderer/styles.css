@@ -894,6 +894,16 @@
       padding: 0 5px;
     }
 
+    #badge-speed[data-runtime-phase="suspected_stall"] {
+      color: #f59e0b !important;
+      box-shadow: inset 0 0 0 1px rgba(245, 158, 11, 0.42);
+    }
+
+    :host([data-theme="light"]) #badge-speed[data-runtime-phase="suspected_stall"] {
+      color: #d97706 !important;
+      box-shadow: inset 0 0 0 1px rgba(217, 119, 6, 0.36);
+    }
+
     #badge-speed[data-speed-phase="waiting"] #badge-speed-icon,
     #badge-speed[data-speed-phase="waiting"] #speed-amount {
       display: none !important;
@@ -7711,6 +7721,19 @@
       background: #ef4444
     }
 
+    .req-status-cell.is-warn {
+      color: #fbbf24;
+      font-weight: 500
+    }
+
+    :host([data-theme="light"]) .req-status-cell.is-warn {
+      color: #d97706
+    }
+
+    .req-status-cell.is-warn .req-status-dot {
+      background: #f59e0b
+    }
+
     .req-live-empty {
       padding: 28px 16px;
       text-align: center;
@@ -9862,6 +9885,59 @@
       display: flex;
       flex-direction: column;
       gap: 8px;
+    }
+    .ctx-runtime-diag-bar {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 8px 10px;
+      border-radius: 9px;
+      border: 1px solid var(--ag-border-card);
+      background: var(--ag-bg-card);
+      font-size: 11px;
+      line-height: 1.45;
+    }
+    .ctx-runtime-diag-bar[hidden] {
+      display: none !important;
+    }
+    .ctx-runtime-diag-bar[data-diag-tone="warn"] {
+      border-color: rgba(245, 158, 11, 0.42);
+      background: rgba(245, 158, 11, 0.08);
+    }
+    .ctx-runtime-diag-bar[data-diag-tone="danger"] {
+      border-color: rgba(239, 68, 68, 0.42);
+      background: rgba(239, 68, 68, 0.08);
+    }
+    .ctx-runtime-diag-bar[data-diag-tone="info"] {
+      border-color: rgba(59, 130, 246, 0.35);
+      background: rgba(59, 130, 246, 0.07);
+    }
+    .ctx-runtime-diag-hdr {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .ctx-runtime-diag-title {
+      font-weight: 600;
+      color: var(--ag-text-primary);
+      flex: 1;
+      min-width: 0;
+    }
+    .ctx-runtime-diag-retry {
+      font-size: 10.5px;
+      font-variant-numeric: tabular-nums;
+      color: var(--ag-text-secondary);
+      white-space: nowrap;
+    }
+    .ctx-runtime-diag-detail {
+      color: var(--ag-text-secondary);
+      word-break: break-word;
+    }
+    .ctx-runtime-diag-hint {
+      font-size: 10.5px;
+      color: var(--ag-text-muted);
+      word-break: break-word;
     }
     .ctx-static-card {
       background: var(--ag-bg-card);

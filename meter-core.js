@@ -741,170 +741,536 @@
     };
   }
 
-  function classifyRequestError(input, options = {}) {
-    const error = typeof input === 'string' ? input : String(input?.error || input?.message || '');
-    const currentModel = options.currentModel || '';
-    const cascadeConfigs = options.cascadeModelConfigs || [];
-    const modelQuota = resolveModelQuota(currentModel, cascadeConfigs);
+  const ERROR_CLASSIFICATION_KINDS = Object.freeze({
+    NONE: 'none',
+    QUOTA_EXHAUSTED: 'quota_exhausted',
+    RATE_LIMITED_TEMP: 'rate_limited_temp',
+    UPSTREAM_STALL_TIMEOUT: 'upstream_stall_timeout',
+    CONTEXT_OVERFLOW: 'context_overflow',
+    AUTH_ERROR: 'auth_error',
+    NETWORK_OR_UNKNOWN: 'network_or_unknown',
+    CANCELED: 'canceled'
+  });
 
-    if (!error) {
+  const RUNTIME_STALL_THRESHOLDS = Object.freeze({
+    firstTokenSec: 90,
+    streamIdleSec: 60
+  });
+
+  function sanitizeErrorDiagnostic(raw, maxLen = 120) {
+    let text = String(raw || '')
+      .replace(/https?:\/\/[^\s"'<>]+/g, '<API>')
+      .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer <REDACTED>')
+      .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,})\b/g, '<REDACTED>')
+      .replace(/\b(api[_-]?key|access[_-]?token|csrf[_-]?token|authorization)\s*[:=]\s*["']?[^\s"',;}{]+["']?/gi, '$1=<REDACTED>')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (text.length > maxLen) text = text.slice(0, Math.max(0, maxLen - 3)) + '...';
+    return text;
+  }
+
+  function extractHttpStatusCode(input, options, errorText) {
+    const cands = [
+      typeof input === 'object' && input ? input.httpStatus : null,
+      typeof input === 'object' && input ? input.statusCode : null,
+      typeof input === 'object' && input ? input.status : null,
+      options?.httpStatus,
+      options?.statusCode
+    ];
+    for (const c of cands) {
+      if (c === null || c === undefined || c === '') continue;
+      const n = Number(c);
+      if (Number.isInteger(n) && n >= 100 && n <= 599) return n;
+    }
+    const err = String(errorText || '');
+    const explicitMatch = err.match(/(?:HTTP(?:\/[\d.]+)?\s+|status(?:\s*code)?\s*[:=]?\s*|code\s*[:=(]?\s*|\(code\s+)(401|403|429|500|502|503|504)\b/i);
+    if (explicitMatch) return Number(explicitMatch[1]);
+    const phraseMatch = err.match(/\b(401|403|429|500|502|503|504)\s+(?:unauthorized|forbidden|too\s+many\s+requests|resource_exhausted|internal\s+server\s+error|bad\s+gateway|service\s+unavailable|gateway\s+time-?out)\b/i);
+    if (phraseMatch) return Number(phraseMatch[1]);
+    const bareStatusMatch = err.match(/^\s*(401|403|429|500|502|503|504)\s*$/);
+    if (bareStatusMatch) return Number(bareStatusMatch[1]);
+    return null;
+  }
+
+  function parseCompoundDurationTextSec(rawText) {
+    if (!rawText || typeof rawText !== 'string') return null;
+    const s = rawText.trim();
+    if (!s) return null;
+    const compound = s.match(/^(?:(\d+(?:\.\d+)?)\s*h(?:ours?|rs?)?(?![a-z])\s*)?(?:(\d+(?:\.\d+)?)\s*m(?:in(?:s|utes?)?)?(?![a-z])\s*)?(?:(\d+(?:\.\d+)?)\s*(ms|s|secs?|seconds)?(?![a-z]))?$/i);
+    if (compound && (compound[1] || compound[2] || compound[3])) {
+      let total = 0;
+      if (compound[1]) total += Number(compound[1]) * 3600;
+      if (compound[2]) total += Number(compound[2]) * 60;
+      if (compound[3]) {
+        const val = Number(compound[3]);
+        const unit = (compound[4] || 's').toLowerCase();
+        total += unit === 'ms' ? (val / 1000) : val;
+      }
+      if (Number.isFinite(total) && total >= 0) return Number(total.toFixed(2));
+    }
+    return null;
+  }
+
+  function parseRetryAfterValue(raw, nowMs) {
+    if (raw === null || raw === undefined || raw === '') return null;
+    if (typeof raw === 'number') {
+      return Number.isFinite(raw) && raw >= 0 ? Number(raw.toFixed(2)) : null;
+    }
+    const str = String(raw).trim();
+    if (!str) return null;
+    if (/^\d+(?:\.\d+)?$/.test(str)) {
+      const n = Number(str);
+      return Number.isFinite(n) && n >= 0 ? Number(n.toFixed(2)) : null;
+    }
+    const dur = parseCompoundDurationTextSec(str);
+    if (dur !== null) return dur;
+    const parsedDate = Date.parse(str);
+    if (Number.isFinite(parsedDate)) {
+      return Math.max(0, Math.ceil((parsedDate - nowMs) / 1000));
+    }
+    return null;
+  }
+
+  function extractRetryAfterAndReset(input, options, errorText, nowMs) {
+    let retryAfterSec = null;
+    const headerSources = [
+      typeof input === 'object' && input ? input.headers : null,
+      options?.headers
+    ];
+    const directRetryCands = [
+      typeof input === 'object' && input ? input.retryAfterSec : null,
+      options?.retryAfterSec,
+      typeof input === 'object' && input ? input.retryAfter : null,
+      options?.retryAfter
+    ];
+    for (const hdr of headerSources) {
+      if (hdr && typeof hdr === 'object') {
+        for (const [k, v] of Object.entries(hdr)) {
+          if (String(k).toLowerCase() === 'retry-after') directRetryCands.push(v);
+        }
+      }
+    }
+    for (const cand of directRetryCands) {
+      const parsed = parseRetryAfterValue(cand, nowMs);
+      if (parsed !== null) {
+        retryAfterSec = parsed;
+        break;
+      }
+    }
+
+    const err = String(errorText || '');
+    if (retryAfterSec === null) {
+      const retryPhrase = err.match(/(?:retry[- ]?after|retry\s+in|try\s+again\s+in|please\s+wait|wait)\s*[:=]?\s*(?=\d)((?:\d+(?:\.\d+)?\s*h(?:ours?|rs?)?(?![a-z])\s*)?(?:\d+(?:\.\d+)?\s*m(?:in(?:s|utes?)?)?(?![a-z])\s*)?(?:\d+(?:\.\d+)?\s*(?:ms|s|secs?|seconds)?(?![a-z]))?)/i);
+      if (retryPhrase && retryPhrase[1]) {
+        const parsed = parseCompoundDurationTextSec(retryPhrase[1]);
+        if (parsed !== null) retryAfterSec = parsed;
+      }
+    }
+    if (retryAfterSec === null) {
+      const retryIsoMatch = err.match(/(?:retry[- ]?after|retry\s+at)\s*[:=]?\s*(20\d{2}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2}))/i);
+      if (retryIsoMatch && retryIsoMatch[1]) {
+        const parsed = parseRetryAfterValue(retryIsoMatch[1], nowMs);
+        if (parsed !== null) retryAfterSec = parsed;
+      }
+    }
+
+    let errorResetDurationSec = null;
+    const resetDurMatch = err.match(/reset(?:s)?\s+(?:after|in)\s*[:=]?\s*(?=\d)((?:\d+(?:\.\d+)?\s*h(?:ours?|rs?)?(?![a-z])\s*)?(?:\d+(?:\.\d+)?\s*m(?:in(?:s|utes?)?)?(?![a-z])\s*)?(?:\d+(?:\.\d+)?\s*(?:ms|s|secs?|seconds)?(?![a-z]))?)/i);
+    if (resetDurMatch && resetDurMatch[1]) {
+      const parsed = parseCompoundDurationTextSec(resetDurMatch[1]);
+      if (parsed !== null) errorResetDurationSec = parsed;
+    }
+
+    let errorResetIso = null;
+    const resetIsoMatch = err.match(/(?:reset(?:s)?\s+(?:at|on|time)?\s*[:=]?\s*)(20\d{2}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2}))/i);
+    if (resetIsoMatch && resetIsoMatch[1] && Number.isFinite(Date.parse(resetIsoMatch[1]))) {
+      const isoDiffSec = (Date.parse(resetIsoMatch[1]) - nowMs) / 1000;
+      if (isoDiffSec > 0 && isoDiffSec <= 300) {
+        if (retryAfterSec === null) retryAfterSec = Math.ceil(isoDiffSec);
+      } else {
+        errorResetIso = resetIsoMatch[1];
+      }
+    }
+
+    if (retryAfterSec === null && errorResetDurationSec !== null && errorResetDurationSec <= 300) {
+      retryAfterSec = errorResetDurationSec;
+    }
+
+    return { retryAfterSec, errorResetDurationSec, errorResetIso };
+  }
+
+  function formatNextRetryMeta(retryAfterSec, nowMs) {
+    if (retryAfterSec === null || retryAfterSec === undefined || !Number.isFinite(Number(retryAfterSec)) || Number(retryAfterSec) <= 0) {
+      return { retryAfterSec: retryAfterSec === 0 ? 0 : null, nextRetryAt: null, nextRetryText: null };
+    }
+    const sec = Number(retryAfterSec);
+    const targetMs = nowMs + Math.round(sec * 1000);
+    const d = new Date(targetMs);
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mi = String(d.getMinutes()).padStart(2, '0');
+    const ss = String(d.getSeconds()).padStart(2, '0');
+    return {
+      retryAfterSec: sec,
+      nextRetryAt: d.toISOString(),
+      nextRetryText: `${hh}:${mi}:${ss}`
+    };
+  }
+
+  function resolveEffectiveQuotaSnapshot(input, options, modelQuota) {
+    const sources = [
+      options?.quotaSnapshot,
+      options?.quota,
+      typeof input === 'object' && input ? input.quotaSnapshot : null,
+      typeof input === 'object' && input ? input.quota : null,
+      options,
+      typeof input === 'object' && input ? input : null,
+      modelQuota
+    ];
+    let remainingFraction = null;
+    for (const src of sources) {
+      if (!src || typeof src !== 'object') continue;
+      if (src.remainingFraction !== undefined && src.remainingFraction !== null && src.remainingFraction !== '' && Number.isFinite(Number(src.remainingFraction))) {
+        remainingFraction = Math.max(0, Math.min(1, Number(src.remainingFraction)));
+        break;
+      }
+      if (src.remainingPct !== undefined && src.remainingPct !== null && src.remainingPct !== '' && Number.isFinite(Number(src.remainingPct))) {
+        remainingFraction = Math.max(0, Math.min(1, Number(src.remainingPct) / 100));
+        break;
+      }
+    }
+    let resetTime = null;
+    for (const src of sources) {
+      if (!src || typeof src !== 'object') continue;
+      if (typeof src.resetTime === 'string' && src.resetTime.trim()) {
+        resetTime = src.resetTime.trim();
+        break;
+      }
+    }
+    const poolName = (typeof options?.poolName === 'string' && options.poolName.trim())
+      || (typeof options?.quotaSnapshot?.poolName === 'string' && options.quotaSnapshot.poolName.trim())
+      || modelQuota?.poolName
+      || null;
+    return { remainingFraction, resetTime, poolName };
+  }
+
+  function extractTimeoutDurationText(errorText) {
+    const err = String(errorText || '');
+    const m = err.match(/\b(\d+m\d+s|\d+(?:\.\d+)?\s*(?:s|sec|seconds|m|min|minutes))\b/i);
+    if (!m) return null;
+    const sec = parseCompoundDurationTextSec(m[1]);
+    if (sec === null || sec <= 0) return m[1];
+    return sec >= 60 ? `${Math.round(sec)}s` : `${sec}s`;
+  }
+
+  function classifyRequestError(input, options = {}) {
+    const rawObj = (input && typeof input === 'object') ? input : null;
+    const error = typeof input === 'string'
+      ? input
+      : String(rawObj?.error || rawObj?.message || rawObj?.modelErrorMessage || rawObj?.shortError || rawObj?.fullError || '');
+    const currentModel = options.currentModel || options.model || rawObj?.currentModel || rawObj?.model || '';
+    const cascadeConfigs = Array.isArray(options.cascadeModelConfigs) && options.cascadeModelConfigs.length
+      ? options.cascadeModelConfigs
+      : (Array.isArray(options.userStatus?.cascadeModelConfigs) ? options.userStatus.cascadeModelConfigs : []);
+    const modelQuota = resolveModelQuota(currentModel, cascadeConfigs, { planStatus: options.planStatus || null });
+    const quotaSnap = resolveEffectiveQuotaSnapshot(rawObj, options, modelQuota);
+    const nowMs = Number.isFinite(Number(options.nowMs ?? rawObj?.nowMs)) ? Number(options.nowMs ?? rawObj?.nowMs) : Date.now();
+    const httpStatus = extractHttpStatusCode(rawObj, options, error);
+
+    if (!error && httpStatus === null) {
       return {
         kind: 'none',
+        subKind: null,
         title: '正常',
         badgeText: '正常',
         detail: '',
+        suggestion: null,
+        httpStatus: null,
         serviceLimit: null,
         retryAfterSec: null,
+        nextRetryAt: null,
+        nextRetryText: null,
         resetTime: null,
-        modelOrPool: modelQuota?.poolName || currentModel || null,
+        resetTimeZh: null,
+        remainingFraction: quotaSnap.remainingFraction,
+        modelOrPool: quotaSnap.poolName || currentModel || null,
         diagnostic: ''
       };
     }
 
-    // 脱敏清洗诊断摘要（去除非必要的完整 URL 和堆栈冗余）
-    let diagnostic = error.replace(/https?:\/\/[^\s"']+/g, '<API>').trim();
-    if (diagnostic.length > 120) diagnostic = diagnostic.slice(0, 117) + '...';
+    // 脱敏清洗诊断摘要（去除完整 URL 与凭据令牌冗余）
+    const diagnostic = sanitizeErrorDiagnostic(error || (httpStatus ? `HTTP ${httpStatus}` : ''), 120);
+    const { retryAfterSec, errorResetDurationSec, errorResetIso } = extractRetryAfterAndReset(rawObj, options, error, nowMs);
+    const retryMeta = formatNextRetryMeta(retryAfterSec, nowMs);
 
-    // 1. 上下文容量超限 (Context Overflow)
-    // 明确排除 Go context.DeadlineExceeded 网络超时
-    const isDeadlineTimeout = /context deadline exceeded|deadline exceeded|stream idle timeout/i.test(error);
-    const overflowMatch = !isDeadlineTimeout && error.match(/input token count exceeds|context\s*(?:window|length|tokens?|limit|size|capacity)?.{0,35}(?:exceed|too long)|maximum context length|prompt exceeds maximum context length|max_tokens exceeded/i);
+    // 1. 上下文容量超限 (context_overflow)
+    // 明确排除 Go context.DeadlineExceeded / stream idle timeout 超时错误
+    const isDeadlineOrIdleTimeout = /stream\s+idle\s+timeout|context\s+deadline\s+exceeded|\bdeadline\s+exceeded\b|\bDeadlineExceeded\b|first\s*byte\s*timeout|no\s+first\s+byte|ttft\s+timeout|response\s+header\s+timeout|awaiting\s+headers|upstream\s+(?:request\s+)?timeout|stream\s+timeout|\b300s\s*timeout\b/i.test(error)
+      || httpStatus === 504
+      || /\b504\b.*(?:gateway\s+time-?out|timeout)/i.test(error);
+    const overflowMatch = !isDeadlineOrIdleTimeout && error.match(/input token count exceeds|context\s*(?:window|length|tokens?|limit|size|capacity)?.{0,35}(?:exceed|too long)|maximum context length|prompt exceeds maximum context length|max_tokens exceeded|exceeds the maximum number of tokens/i);
     if (overflowMatch) {
       const serviceLimit = number(error.match(/(?:allowed|limit(?:\s+of)?|length(?:\s+is|\s+of)?)\s*[:=]?\s*([\d,]+)/i)?.[1]?.replaceAll(',', ''));
       return {
         kind: 'context_overflow',
+        subKind: 'context_limit',
         title: '超限告警',
         badgeText: '超限',
         detail: `输入超出模型容量上限${serviceLimit ? `（${serviceLimit} tokens）` : ''}，请精简上下文或新建会话`,
+        suggestion: '可先执行上下文压缩、清理冗余附件或新开会话后再继续。',
+        httpStatus,
         serviceLimit,
         retryAfterSec: null,
+        nextRetryAt: null,
+        nextRetryText: null,
         resetTime: null,
+        resetTimeZh: null,
+        remainingFraction: quotaSnap.remainingFraction,
+        modelOrPool: currentModel || null,
+        diagnostic
+      };
+    }
+
+    // 2. 身份认证与权限失效 (auth_error: 401/403)
+    const authMatch = httpStatus === 401
+      || httpStatus === 403
+      || /\b(?:UNAUTHENTICATED|Unauthenticated|PERMISSION_DENIED|PermissionDenied|invalid[_ ]api[_ ]key|api\s+key\s+(?:not\s+valid|invalid|expired)|credentials?\s+expired|token\s+expired|auth(?:entication)?\s+failed|permission\s+denied|access\s+denied|not\s+authorized|account\s+suspended)\b/i.test(error)
+      || /(?:^|[\s:(])(?:HTTP(?:\/[\d.]+)?\s+|status(?:\s*code)?\s*[:=]?\s*|code\s*[:=]?\s*)?(?:401|403)(?=\s*(?:Unauthorized|Forbidden|[:,\)\]]|$))/i.test(error);
+    if (authMatch) {
+      const codeHint = httpStatus === 401 ? '401' : (httpStatus === 403 ? '403' : (/\b401\b/.test(error) ? '401' : (/\b403\b/.test(error) ? '403' : '401/403')));
+      return {
+        kind: 'auth_error',
+        subKind: codeHint === '401' ? 'unauthenticated' : (codeHint === '403' ? 'forbidden' : 'auth'),
+        title: '认证异常',
+        badgeText: '认证',
+        detail: `身份认证失败或缺少访问权限（${codeHint}），请检查账号登录状态、凭据有效性或订阅权限`,
+        suggestion: '请确认当前账号登录态未过期，并核对当前套餐是否包含该模型访问权限。',
+        httpStatus: httpStatus || (codeHint === '401' ? 401 : (codeHint === '403' ? 403 : null)),
+        serviceLimit: null,
+        retryAfterSec: null,
+        nextRetryAt: null,
+        nextRetryText: null,
+        resetTime: null,
+        resetTimeZh: null,
+        remainingFraction: quotaSnap.remainingFraction,
         modelOrPool: currentModel || null,
         diagnostic
       };
     }
 
     // 取消只证明请求已中断，不证明由谁取消；普通 Go context 取消也属于此类。
-    const canceledMatch = /(?:\bcontext cancel(?:l)?ed\b|\buser cancel(?:l)?ed\b|request was aborted|AbortError)/i.test(error);
+    const canceledMatch = /(?:\bcontext cancel(?:l)?ed\b|\buser cancel(?:l)?ed\b|request was aborted|AbortError|\bcode\s*=\s*Canceled\b)/i.test(error);
 
-    // 2. 模型或额度池耗尽 (Quota Exhausted)
-    const explicitQuotaMatch = /(?:quota\s*(?:exceeded|reached|limit|exhausted)|out\s+of\s+quota|exhausted.*(?:capacity|quota)|resource_exhausted.*(?:quota|capacity|billing)|free\s+tier\s+quota|daily\s+quota|weekly\s+quota)/i.test(error);
-    const quotaZeroEvidence = !canceledMatch && Boolean(modelQuota && typeof modelQuota.remainingFraction === 'number' && modelQuota.remainingFraction <= 0.0001);
+    // 识别明确传输层连接错误（用于防止在 0% 快照下把本地断连误标为额度耗尽）
+    const clearTransportNetMatch = !isDeadlineOrIdleTimeout && /(?:\bEOF\b|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up|fetch failed|Failed to fetch|NetworkError|TLS\s+handshake|ERR_CONNECTION_)/i.test(error);
 
-    if (explicitQuotaMatch || quotaZeroEvidence) {
-      const resetTimeZh = modelQuota?.resetTime ? formatResetTimeZh(modelQuota.resetTime) : null;
-      const poolName = modelQuota?.poolName || (currentModel ? `${currentModel} 专属配额` : '模型配额');
+    // 识别 429 / RESOURCE_EXHAUSTED 与额度耗尽 vs 临时限流证据
+    const remainingFraction = quotaSnap.remainingFraction;
+    const hasQuotaRemaining = remainingFraction !== null && remainingFraction > 0.0001;
+    const isQuotaDepletedSnapshot = remainingFraction !== null && remainingFraction <= 0.0001;
+    const isPerMinuteOrConcurrencyQuota = /(?:per\s*minute|per\s*second|\brpm\b|\bqpm\b|\btpm\b|requests?\s*per\s*(?:min|sec)|concurrent|concurrency|burst|rate\s*limit|too\s*many\s*requests|throttl)/i.test(error);
+    const hasShortRetryAfter = retryMeta.retryAfterSec !== null && retryMeta.retryAfterSec >= 0 && retryMeta.retryAfterSec <= 300;
+    const hasOfficialLongResetInError = Boolean(
+      errorResetIso
+      || (errorResetDurationSec !== null && errorResetDurationSec >= 600)
+    );
+    const hasExplicitQuotaDepletionText = !isPerMinuteOrConcurrencyQuota && Boolean(
+      /\bout\s+of\s+quota\b/i.test(error)
+      || /\b(?:daily|weekly|monthly|free\s+tier|billing|plan)\s+quota\b/i.test(error)
+      || /\bexhausted\s+your\s+(?:current\s+)?quota\b/i.test(error)
+      || /\bquota\s+(?:exceeded|reached|limit|exhausted|depleted)\b.{0,80}(?:perweek|perday|permonth|\b(?:week|weekly|day|daily|month|monthly|pool|billing|plan|credits?)\b)/i.test(error)
+      || /\b(?:week|weekly|day|daily|month|monthly)\s+pool\b.{0,50}\b(?:quota|exhausted|exceeded)\b/i.test(error)
+      || (/\b(?:quota|capacity)\b.{0,50}\b(?:exhausted|exceeded|depleted|reset)\b|\b(?:exhausted|exceeded|depleted)\b.{0,50}\b(?:quota|capacity)\b/i.test(error) && hasOfficialLongResetInError)
+      || (/\b(?:RESOURCE_EXHAUSTED|ResourceExhausted)\b/i.test(error) && hasOfficialLongResetInError)
+    );
+    const is429OrResourceExhausted = httpStatus === 429
+      || /(?:RESOURCE_EXHAUSTED|ResourceExhausted|\b429\b|too\s*many\s*requests|rate\s*limit|RateLimitError|quota\s*(?:exceeded|reached|limit|exhausted|depleted)|out\s+of\s+quota|exhausted.*(?:capacity|quota)|throttl|concurrency\s*limit)/i.test(error);
+
+    const effectiveResetIso = errorResetIso
+      || (errorResetDurationSec !== null && errorResetDurationSec >= 600 ? new Date(nowMs + Math.round(errorResetDurationSec * 1000)).toISOString() : null)
+      || quotaSnap.resetTime
+      || null;
+
+    const buildQuotaExhaustedResult = (subKind) => {
+      const resetTimeZh = effectiveResetIso ? formatResetTimeZh(effectiveResetIso) : null;
+      const poolName = quotaSnap.poolName || (currentModel ? `${currentModel} 专属配额` : '模型配额');
       return {
         kind: 'quota_exhausted',
+        subKind,
         title: '额度耗尽',
         badgeText: '额度耗尽',
         detail: `${poolName}额度已用尽${resetTimeZh ? `，预计 ${resetTimeZh} 重置` : ''}。可手动切换其他可用模型`,
+        suggestion: '可前往模型额度看板核对重置时间，或由你手动切换到仍有余量的模型。',
+        httpStatus: httpStatus || (/\b429\b/.test(error) ? 429 : null),
         serviceLimit: null,
         retryAfterSec: null,
-        resetTime: modelQuota?.resetTime || null,
+        nextRetryAt: null,
+        nextRetryText: null,
+        resetTime: effectiveResetIso,
         resetTimeZh,
+        remainingFraction,
         modelOrPool: poolName,
         diagnostic
       };
+    };
+
+    // 组合重试日志中，若已出现明确官方长期额度耗尽文案：
+    // - 带官方重置时间（>=10m 或未来 ISO 时间戳）且非短 Retry-After -> 直接判定 quota_exhausted；
+    // - 不带官方重置时间（如周/月配额指标名）且快照无明确余量 -> 判定 quota_exhausted（优先于后续连接超时）。
+    if (hasExplicitQuotaDepletionText && !hasShortRetryAfter && (hasOfficialLongResetInError || !hasQuotaRemaining)) {
+      return buildQuotaExhaustedResult(hasOfficialLongResetInError ? 'quota_official_reset' : 'quota_explicit');
     }
 
-    // 3. 请求频率限制 (Rate Limited)
-    const rateLimitMatch = /(?:rate\s*limit|too\s*many\s*requests|\b429\b|RateLimitError|RESOURCE_EXHAUSTED.*rate)/i.test(error);
-    if (rateLimitMatch) {
-      const retryMatch = error.match(/(?:retry\s+in|retry-after|wait)\s*[:=]?\s*([\d.]+)\s*(?:s|sec|seconds)?/i);
-      const retryAfterSec = retryMatch ? parseFloat(retryMatch[1]) : null;
+    // 3. 上游响应/流空闲超时 (upstream_stall_timeout) —— 不再武断归咎本地代理
+    if (isDeadlineOrIdleTimeout) {
+      const timeoutText = extractTimeoutDurationText(error);
+      const isStreamIdle = /stream\s+idle\s+timeout/i.test(error);
+      const subKind = isStreamIdle ? 'stream_idle_timeout' : (httpStatus === 504 ? 'gateway_timeout' : 'deadline_exceeded');
       return {
-        kind: 'rate_limited',
-        title: '请求限流',
-        badgeText: '限流',
-        detail: `请求过于频繁，触发服务端频率限制（429）${retryAfterSec ? `，建议等待 ${retryAfterSec} 秒后重试` : '，请稍候重试'}`,
+        kind: 'upstream_stall_timeout',
+        subKind,
+        title: '上游响应超时',
+        badgeText: '上游超时',
+        detail: `上游流空闲或首响应超时${timeoutText ? `（${timeoutText}）` : ''}，多为服务端排队或长推理无输出导致，并非必然本地代理故障`,
+        suggestion: '建议先稍候观察或精简单轮上下文后再手动重发，无需第一时间反复切换本地代理。',
+        httpStatus,
         serviceLimit: null,
-        retryAfterSec,
+        retryAfterSec: retryMeta.retryAfterSec,
+        nextRetryAt: retryMeta.nextRetryAt,
+        nextRetryText: retryMeta.nextRetryText,
         resetTime: null,
+        resetTimeZh: null,
+        remainingFraction,
         modelOrPool: currentModel || null,
         diagnostic
       };
     }
 
-    // 4. 请求取消或中断 (Canceled)，不推断取消发起方或当前轮次状态。
+    // 4. 精准区分 quota_exhausted 与 rate_limited_temp (解决 G06 通用 429/RESOURCE_EXHAUSTED 误判)
+    if (!canceledMatch && isQuotaDepletedSnapshot && !clearTransportNetMatch) {
+      return buildQuotaExhaustedResult('quota_zero_snapshot');
+    }
+
+    if (is429OrResourceExhausted) {
+      // 只要快照明确显示仍有剩余额度，或带有短时间 Retry-After，或缺少 0%/官方额度重置证据，均判为临时限流而非额度耗尽
+      const remainingPctText = hasQuotaRemaining ? formatQuotaPercentText(remainingFraction) : null;
+      const retryNote = retryMeta.retryAfterSec !== null && retryMeta.retryAfterSec > 0
+        ? `，建议约 ${retryMeta.retryAfterSec} 秒后（${retryMeta.nextRetryText}）再试`
+        : '，请稍候手动重试';
+      const remainNote = remainingPctText ? `（当前额度快照仍余 ${remainingPctText}）` : '';
+      return {
+        kind: 'rate_limited_temp',
+        subKind: hasQuotaRemaining ? 'quota_remaining_429' : (hasShortRetryAfter ? 'retry_after_429' : 'concurrency_or_rpm'),
+        title: '临时限流',
+        badgeText: '临时限流',
+        detail: `临时限流/并发排队，非额度耗尽${remainNote}${retryNote}`,
+        suggestion: retryMeta.retryAfterSec > 0
+          ? `可等待至 ${retryMeta.nextRetryText} 后再手动发起，无需误判为配额用尽。`
+          : '通常为短时并发排队或每分钟频率限制，稍候数十秒手动重发即可。',
+        httpStatus: httpStatus || 429,
+        serviceLimit: null,
+        retryAfterSec: retryMeta.retryAfterSec,
+        nextRetryAt: retryMeta.nextRetryAt,
+        nextRetryText: retryMeta.nextRetryText,
+        resetTime: null,
+        resetTimeZh: null,
+        remainingFraction,
+        modelOrPool: quotaSnap.poolName || currentModel || null,
+        diagnostic
+      };
+    }
+
+    // 5. 请求取消或中断 (canceled)，不推断取消发起方或当前轮次状态
     if (canceledMatch) {
       return {
         kind: 'canceled',
+        subKind: 'canceled',
         title: '请求中断',
         badgeText: '已中断',
         detail: '最近一次生成请求已中断，无法仅凭此记录确定取消来源或当前请求状态',
+        suggestion: null,
+        httpStatus,
         serviceLimit: null,
         retryAfterSec: null,
+        nextRetryAt: null,
+        nextRetryText: null,
         resetTime: null,
+        resetTimeZh: null,
+        remainingFraction,
         modelOrPool: currentModel || null,
         diagnostic
       };
     }
 
-    // 5. 身份认证与权限错误 (Auth / Permission)
-    const authMatch = /(?:UNAUTHENTICATED|PERMISSION_DENIED|\b401\b|\b403\b|invalid api key|credentials expired|permission denied)/i.test(error);
-    if (authMatch) {
+    // 6. 网络或未知原因 (network_or_unknown) —— 明确证据不足时标为「原因待确认」而非臆断
+    if (clearTransportNetMatch) {
+      let cleanNet = '连接失败或中断';
+      if (/ECONNRESET|socket hang up/i.test(error)) cleanNet = '连接被对端重置';
+      else if (/ECONNREFUSED/i.test(error)) cleanNet = '连接被拒绝';
+      else if (/ETIMEDOUT/i.test(error)) cleanNet = 'TCP 建连超时';
+      else if (/ENOTFOUND|EAI_AGAIN/i.test(error)) cleanNet = 'DNS 域名解析失败';
+      else if (/\bEOF\b/i.test(error)) cleanNet = '服务端过早关闭连接 (EOF)';
+      else if (/TLS/i.test(error)) cleanNet = 'TLS 握手失败';
+
       return {
-        kind: 'auth_error',
-        title: '认证异常',
-        badgeText: '认证',
-        detail: '身份认证失败或缺少访问权限，请检查账号登录状态或订阅权限',
+        kind: 'network_or_unknown',
+        subKind: 'network',
+        title: '连接异常',
+        badgeText: '网络',
+        detail: `连接异常（${cleanNet}），请核查网络连接或上游可达性`,
+        suggestion: '请确认当前网络链路畅通后手动重试；单凭连接中断无法断定一定是本地代理问题。',
+        httpStatus,
         serviceLimit: null,
-        retryAfterSec: null,
+        retryAfterSec: retryMeta.retryAfterSec,
+        nextRetryAt: retryMeta.nextRetryAt,
+        nextRetryText: retryMeta.nextRetryText,
         resetTime: null,
+        resetTimeZh: null,
+        remainingFraction,
         modelOrPool: currentModel || null,
         diagnostic
       };
     }
 
-    // 6. 服务暂不可用 (Service Unavailable)
-    const unavailMatch = /(?:UNAVAILABLE|\b503\b|\b502\b|\b504\b|server overloaded|high demand|Bad Gateway|Service Unavailable)/i.test(error);
+    const unavailMatch = httpStatus === 502
+      || httpStatus === 503
+      || /(?:UNAVAILABLE|\b503\b|\b502\b|server overloaded|high demand|Bad Gateway|Service Unavailable)/i.test(error);
     if (unavailMatch) {
       return {
-        kind: 'service_unavailable',
+        kind: 'network_or_unknown',
+        subKind: 'service_unavailable',
         title: '服务受限',
         badgeText: '服务异常',
-        detail: '模型服务暂时过载或不可用，请稍后重试',
+        detail: `上游模型服务暂时过载或不可用${httpStatus ? `（HTTP ${httpStatus}）` : ''}，请稍候手动重试`,
+        suggestion: '服务端瞬时波动通常会在短暂等待后恢复，建议稍候再试。',
+        httpStatus: httpStatus || (/\b503\b/.test(error) ? 503 : (/\b502\b/.test(error) ? 502 : null)),
         serviceLimit: null,
-        retryAfterSec: null,
+        retryAfterSec: retryMeta.retryAfterSec,
+        nextRetryAt: retryMeta.nextRetryAt,
+        nextRetryText: retryMeta.nextRetryText,
         resetTime: null,
+        resetTimeZh: null,
+        remainingFraction,
         modelOrPool: currentModel || null,
         diagnostic
       };
     }
 
-    // 7. 明确网络连接失败或超时 (Network Error)
-    const netMatch = /(?:\bEOF\b|idle timeout|deadline exceeded|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|socket hang up|fetch failed|Failed to fetch|NetworkError)/i.test(error);
-    if (netMatch) {
-      let cleanNet = '连接失败或超时';
-      if (/deadline exceeded|timeout/i.test(error)) cleanNet = '连接或读取超时';
-      else if (/ECONNRESET|socket hang up/i.test(error)) cleanNet = '连接被对端重置';
-      else if (/ECONNREFUSED/i.test(error)) cleanNet = '连接被拒绝';
-      else if (/ENOTFOUND/i.test(error)) cleanNet = 'DNS 域名解析失败';
-      else if (/\bEOF\b/i.test(error)) cleanNet = '服务端过早关闭连接 (EOF)';
-
-      return {
-        kind: 'network_error',
-        title: '网络故障',
-        badgeText: '网络',
-        detail: `网络连接异常（${cleanNet}），请检查网络代理及本地连接`,
-        serviceLimit: null,
-        retryAfterSec: null,
-        resetTime: null,
-        modelOrPool: currentModel || null,
-        diagnostic
-      };
-    }
-
-    // 8. 兜底：原因待确认 (Unknown)
+    // 证据不足兜底：原因待确认
     return {
-      kind: 'unknown',
+      kind: 'network_or_unknown',
+      subKind: 'unknown',
       title: '原因待确认',
       badgeText: '待确认',
-      detail: `请求失败，当前无法确认具体原因（${diagnostic}）`,
+      detail: `请求失败，现有证据不足以确认具体原因（${diagnostic}）`,
+      suggestion: '可稍候手动重试或核对脱敏错误摘要，暂不归因于额度耗尽或本地代理。',
+      httpStatus,
       serviceLimit: null,
-      retryAfterSec: null,
+      retryAfterSec: retryMeta.retryAfterSec,
+      nextRetryAt: retryMeta.nextRetryAt,
+      nextRetryText: retryMeta.nextRetryText,
       resetTime: null,
+      resetTimeZh: null,
+      remainingFraction,
       modelOrPool: currentModel || null,
       diagnostic
     };
@@ -923,11 +1289,18 @@
     const classification = error ? classifyRequestError(error, {
       currentModel: model,
       cascadeModelConfigs: options.cascadeModelConfigs || [],
-      userStatus: options.userStatus || null
+      userStatus: options.userStatus || null,
+      quotaSnapshot: options.quotaSnapshot || null,
+      remainingFraction: options.remainingFraction,
+      resetTime: options.resetTime,
+      retryAfterSec: options.retryAfterSec,
+      httpStatus: options.httpStatus,
+      nowMs: options.nowMs
     }) : { kind: 'none' };
 
     const exceeded = classification.kind === 'context_overflow';
-    const network = classification.kind === 'network_error';
+    const network = classification.kind === 'network_or_unknown' && classification.subKind === 'network';
+    const upstreamTimeout = classification.kind === 'upstream_stall_timeout';
     const serviceLimit = classification.serviceLimit || null;
 
     const usage = lastRetry ? lastRetry.usage : m.usage;
@@ -1004,9 +1377,10 @@
     if (exceeded) status = 'exceeded';
     else if (network) status = 'network';
     else if (classification.kind === 'quota_exhausted') status = 'quota_exhausted';
-    else if (classification.kind === 'rate_limited') status = 'rate_limited';
+    else if (classification.kind === 'rate_limited_temp') status = 'rate_limited_temp';
+    else if (classification.kind === 'upstream_stall_timeout') status = 'upstream_stall_timeout';
     else if (classification.kind === 'auth_error') status = 'auth_error';
-    else if (classification.kind === 'service_unavailable') status = 'service_unavailable';
+    else if (classification.kind === 'network_or_unknown' && classification.subKind === 'service_unavailable') status = 'service_unavailable';
     else if (classification.kind === 'canceled') status = 'canceled';
     else if (error) status = 'failed';
     else if (actual !== null) status = 'reported';
@@ -1029,6 +1403,7 @@
       serviceLimit,
       exceeded,
       network,
+      upstreamTimeout,
       error,
       errorClassification: classification,
       estimated: actual === null,
@@ -3250,11 +3625,30 @@
     const toolIntervals = [];
     const completedToolIntervals = [];
     let activeToolStartMs = null;
+    let activeToolName = null;
+    let isWaitingApproval = Boolean(
+      cascadeStatus && /WAITING_FOR_USER|WAITING_APPROVAL|AWAITING_APPROVAL|PENDING_APPROVAL/i.test(cascadeStatus)
+    );
+    let approvalWaitStartMs = null;
     let toolCallCount = 0;
     for (const s of turnSteps) {
       const m = s?.metadata || {};
       const transitions = Array.isArray(m.internalMetadata?.statusTransitions) ? m.internalMetadata.statusTransitions : [];
       const lastTrStatus = transitions.length ? String(transitions[transitions.length - 1]?.updatedStatus || '') : String(s.status || '');
+      if (
+        !m.completedAt
+        && (
+          s.waitingForUser === true
+          || m.waitingForUser === true
+          || /WAITING_FOR_USER|WAITING_APPROVAL|AWAITING_APPROVAL|PENDING_APPROVAL/i.test(lastTrStatus)
+        )
+      ) {
+        isWaitingApproval = true;
+        const apMs = parseTimestampMs(transitions[transitions.length - 1]?.timestamp ?? m.createdAt);
+        if (apMs !== null && (approvalWaitStartMs === null || apMs < approvalWaitStartMs)) {
+          approvalWaitStartMs = apMs;
+        }
+      }
       const runningTr = transitions.find(tr => /RUNNING/i.test(String(tr?.updatedStatus || '')) && tr?.timestamp);
       const doneTr = [...transitions].reverse().find(tr => /DONE|COMPLETED|ERROR|CANCELED|FAILED/i.test(String(tr?.updatedStatus || '')) && tr?.timestamp);
       const isToolStep = Boolean(m.toolCall) || (!s.userInput && !s.plannerResponse && !s.checkpoint && !s.errorMessage && (m.startedAt || runningTr || m.toolSource));
@@ -3275,13 +3669,23 @@
           completedToolIntervals.push([stMs, completedMs]);
           toolIntervals.push([stMs, completedMs]);
         } else if (completedMs === null && isRunning && !isTerminal) {
-          activeToolStartMs = activeToolStartMs === null ? stMs : Math.min(activeToolStartMs, stMs);
+          if (activeToolStartMs === null || stMs < activeToolStartMs) {
+            activeToolStartMs = stMs;
+            const rawTool = m.toolCall?.name || m.toolName || m.toolSource || '';
+            if (typeof rawTool === 'string' && rawTool.trim()) activeToolName = rawTool.trim();
+          }
           if (nowMs > stMs) {
             toolIntervals.push([stMs, nowMs]);
           }
         }
       }
     }
+    const activeToolElapsedSec = (activeToolStartMs !== null && nowMs >= activeToolStartMs)
+      ? Number(((nowMs - activeToolStartMs) / 1000).toFixed(2))
+      : null;
+    const approvalWaitSec = (isWaitingApproval && approvalWaitStartMs !== null && nowMs >= approvalWaitStartMs)
+      ? Number(((nowMs - approvalWaitStartMs) / 1000).toFixed(2))
+      : null;
     const completedToolWallSec = mergeTimeIntervals(completedToolIntervals);
     const rawToolWallSec = mergeTimeIntervals(toolIntervals);
 
@@ -3342,6 +3746,10 @@
       turnStartMs,
       lastActivityMs,
       activeToolStartMs,
+      activeToolName,
+      activeToolElapsedSec,
+      isWaitingApproval,
+      approvalWaitSec,
       completedToolWallSec: Number(completedToolWallSec.toFixed(2)),
       inFlightTtftAnchorMs,
       inFlightTtftSec,
@@ -4659,9 +5067,9 @@
   }
 
   const FAILED_OUTCOME_STATUSES = new Set([
-    'failed', 'error', 'network', 'network_error', 'canceled', 'cancelled',
-    'timeout', 'timed_out', 'exceeded', 'context_overflow',
-    'rate_limited', 'quota_exhausted', 'auth_error', 'service_unavailable', 'aborted'
+    'failed', 'error', 'network', 'network_error', 'network_or_unknown', 'canceled', 'cancelled',
+    'timeout', 'timed_out', 'upstream_stall_timeout', 'exceeded', 'context_overflow',
+    'rate_limited', 'rate_limited_temp', 'quota_exhausted', 'auth_error', 'service_unavailable', 'aborted'
   ]);
 
   function isFailedOrCanceledCall(call) {
@@ -5204,7 +5612,11 @@
         ? errorClassification.kind
         : 'failed';
       if (outcomeStatus === 'context_overflow') outcomeStatus = 'exceeded';
-      else if (outcomeStatus === 'network_error') outcomeStatus = 'network';
+      else if (outcomeStatus === 'network_or_unknown') {
+        outcomeStatus = errorClassification?.subKind === 'network'
+          ? 'network'
+          : (errorClassification?.subKind === 'service_unavailable' ? 'service_unavailable' : 'failed');
+      } else if (outcomeStatus === 'network_error') outcomeStatus = 'network';
       else if (outcomeStatus === 'unknown') outcomeStatus = 'failed';
     }
 
@@ -10387,7 +10799,11 @@
     let outcomeStatus = raw.outcomeStatus || (raw.status === 'streaming' ? 'streaming' : 'success');
     if (rawError && (!raw.outcomeStatus || raw.outcomeStatus === 'success')) {
       const k = errorClassification?.kind || 'failed';
-      outcomeStatus = k === 'context_overflow' ? 'exceeded' : (k === 'network_error' ? 'network' : (k === 'unknown' || k === 'none' ? 'failed' : k));
+      outcomeStatus = k === 'context_overflow'
+        ? 'exceeded'
+        : (k === 'network_or_unknown'
+          ? (errorClassification?.subKind === 'network' ? 'network' : (errorClassification?.subKind === 'service_unavailable' ? 'service_unavailable' : 'failed'))
+          : (k === 'network_error' ? 'network' : (k === 'unknown' || k === 'none' ? 'failed' : k)));
     }
 
     const ttftSec = raw.ttftSec !== undefined && raw.ttftSec !== null && Number.isFinite(Number(raw.ttftSec))
@@ -11818,101 +12234,337 @@
   }
 
   /**
-   * 评估桌面会话实时 4 态运行状态 (idle / running / slow / error) 与等待原因
+   * 评估桌面会话实时运行状态：
+   * - 兼容既有 4 态 state (idle / running / slow / error)
+   * - 细分阶段 phase：waiting_first_token / streaming / tool_running / waiting_approval / suspected_stall（以及 idle / compacting / retrying / reconnecting / error）
+   * - 疑似卡死守卫：等待首 Token >= 90s 或流空闲 >= 60s 仅给出温和提示与脱敏诊断建议，绝不自动重试、不强杀、不切模型 (autoAction: 'none')
    */
-  function evaluateSessionRuntimeStatus(input = {}) {
-    const isOffline = Boolean(input.isOffline);
-    const isUserCanceled = Boolean(input.isUserCanceled);
-    const lastError = input.lastError ? String(input.lastError).trim() : '';
-    const disconnectedSec = Math.max(0, Number(input.disconnectedSec || 0) || 0);
-    const isGenerating = Boolean(input.isGenerating);
-    const waitSec = Math.max(0, Number(input.waitSec || 0) || 0);
-    const isCompacting = Boolean(input.isCompacting);
-    const compactCrossModel = Boolean(input.compactCrossModel);
-    const retryAttempt = Math.max(0, Number(input.retryAttempt || 0) || 0);
-    const retryCountdownSec = Math.max(0, Number(input.retryCountdownSec || 0) || 0);
+  function evaluateSessionRuntimeStatus(input = {}, langArg = null) {
+    const src = (input && typeof input === 'object') ? input : {};
+    const lang = langArg || src.lang || 'zh-CN';
+    const isEn = lang === 'en';
+    const isTw = lang === 'zh-TW';
+    const pick = (zh, tw, en) => (isEn ? en : (isTw ? tw : zh));
+
+    const isOffline = Boolean(src.isOffline);
+    const isUserCanceled = Boolean(src.isUserCanceled);
+    const lastError = src.lastError ? String(src.lastError).trim() : '';
+    const disconnectedSec = Math.max(0, Number(src.disconnectedSec || 0) || 0);
+    const isCompacting = Boolean(src.isCompacting);
+    const compactCrossModel = Boolean(src.compactCrossModel);
+    const retryAttempt = Math.max(0, Number(src.retryAttempt || 0) || 0);
+    const retryCountdownSec = Math.max(0, Number(src.retryCountdownSec || 0) || 0);
+
+    const turnTiming = (src.turnTiming && typeof src.turnTiming === 'object') ? src.turnTiming : null;
+    const cascadeStatus = typeof src.cascadeStatus === 'string' ? src.cascadeStatus.trim() : '';
+    const explicitPhase = typeof src.phase === 'string' ? src.phase.trim().toLowerCase() : '';
+
+    const rawFirstTokenWait = src.firstTokenWaitSec ?? src.waitingFirstTokenSec ?? src.waitSec ?? turnTiming?.inFlightTtftSec;
+    const firstTokenWaitSec = (rawFirstTokenWait !== undefined && rawFirstTokenWait !== null && Number.isFinite(Number(rawFirstTokenWait)))
+      ? Math.max(0, Number(rawFirstTokenWait))
+      : 0;
+    const rawStreamIdle = src.streamIdleSec;
+    const streamIdleSec = (rawStreamIdle !== undefined && rawStreamIdle !== null && Number.isFinite(Number(rawStreamIdle)))
+      ? Math.max(0, Number(rawStreamIdle))
+      : null;
+    const rawStreamElapsed = src.streamElapsedSec ?? src.streamingSec;
+    const streamElapsedSec = (rawStreamElapsed !== undefined && rawStreamElapsed !== null && Number.isFinite(Number(rawStreamElapsed)))
+      ? Math.max(0, Number(rawStreamElapsed))
+      : null;
+    const rawToolElapsed = src.toolElapsedSec ?? turnTiming?.activeToolElapsedSec;
+    const toolElapsedSec = (rawToolElapsed !== undefined && rawToolElapsed !== null && Number.isFinite(Number(rawToolElapsed)))
+      ? Math.max(0, Number(rawToolElapsed))
+      : null;
+    const rawApprovalWait = src.approvalWaitSec ?? turnTiming?.approvalWaitSec;
+    const approvalWaitSec = (rawApprovalWait !== undefined && rawApprovalWait !== null && Number.isFinite(Number(rawApprovalWait)))
+      ? Math.max(0, Number(rawApprovalWait))
+      : null;
+
+    const firstTokenStallSec = (Number.isFinite(Number(src.firstTokenStallThresholdSec)) && Number(src.firstTokenStallThresholdSec) > 0)
+      ? Number(src.firstTokenStallThresholdSec)
+      : RUNTIME_STALL_THRESHOLDS.firstTokenSec;
+    const streamIdleStallSec = (Number.isFinite(Number(src.streamIdleStallThresholdSec)) && Number(src.streamIdleStallThresholdSec) > 0)
+      ? Number(src.streamIdleStallThresholdSec)
+      : RUNTIME_STALL_THRESHOLDS.streamIdleSec;
+
+    const isWaitingApproval = Boolean(
+      src.isWaitingApproval
+      || src.waitingApproval
+      || explicitPhase === 'waiting_approval'
+      || turnTiming?.isWaitingApproval
+      || /WAITING_FOR_USER|WAITING_APPROVAL|AWAITING_APPROVAL|PENDING_APPROVAL/i.test(cascadeStatus)
+    );
+    const isToolRunning = Boolean(
+      src.isToolRunning
+      || src.toolRunning
+      || explicitPhase === 'tool_running'
+      || (turnTiming && turnTiming.activeToolStartMs != null && turnTiming.isRunning)
+    );
+    const isStreaming = Boolean(
+      src.isStreaming
+      || src.hasFirstToken
+      || explicitPhase === 'streaming'
+    );
+    const isWaitingFirstToken = Boolean(
+      src.isWaitingFirstToken
+      || explicitPhase === 'waiting_first_token'
+      || (!isStreaming && !isToolRunning && !isWaitingApproval && (Boolean(src.isGenerating) || Boolean(turnTiming?.isRunning && turnTiming?.inFlightTtftSec != null)))
+    );
+
+    const rawToolName = String(src.activeToolName || src.toolName || turnTiming?.activeToolName || '').trim();
+    const cleanToolName = rawToolName
+      ? rawToolName.replace(/[^\w.:/-]/g, '').slice(0, 40)
+      : '';
+
+    const makeResult = (fields) => ({
+      state: 'idle',
+      phase: 'idle',
+      reasonCode: 'ready',
+      label: pick('就绪', '就緒', 'Ready'),
+      shortLabel: pick('就绪', '就緒', 'Ready'),
+      detail: pick('当前会话就绪，等待下一次请求.', '目前工作階段就緒，等待下一次請求.', 'Session ready for the next request.'),
+      suggestion: null,
+      isSuspectedStall: false,
+      stallReason: null,
+      elapsedSec: null,
+      firstTokenWaitSec: null,
+      streamIdleSec: null,
+      toolElapsedSec: null,
+      retryAfterSec: null,
+      nextRetryAt: null,
+      nextRetryText: null,
+      autoAction: 'none',
+      errorClassification: null,
+      ...fields
+    });
 
     if (isOffline) {
-      return {
+      return makeResult({
         state: 'error',
+        phase: 'error',
         reasonCode: 'offline',
-        label: '网络离线',
-        detail: '当前网络离线，请求无法触达模型服务端.'
-      };
+        label: pick('网络离线', '網路離線', 'Offline'),
+        shortLabel: pick('离线', '離線', 'Offline'),
+        detail: pick('当前网络离线，请求无法触达模型服务端.', '目前網路離線，請求無法連到模型伺服器.', 'Network is offline; requests cannot reach the model service.')
+      });
     }
     if (lastError && !isUserCanceled) {
-      return {
+      const ec = (src.errorClassification && typeof src.errorClassification === 'object' && src.errorClassification.kind && src.errorClassification.kind !== 'none')
+        ? src.errorClassification
+        : classifyRequestError(lastError, {
+          currentModel: src.currentModel || src.model || '',
+          cascadeModelConfigs: src.cascadeModelConfigs || [],
+          userStatus: src.userStatus || null,
+          quotaSnapshot: src.quotaSnapshot || null,
+          remainingFraction: src.remainingFraction,
+          resetTime: src.resetTime,
+          retryAfterSec: src.retryAfterSec,
+          retryAfter: src.retryAfter,
+          httpStatus: src.httpStatus,
+          statusCode: src.statusCode,
+          headers: src.headers,
+          nowMs: src.nowMs
+        });
+      return makeResult({
         state: 'error',
-        reasonCode: 'request_error',
-        label: '请求异常',
-        detail: lastError
-      };
+        phase: 'error',
+        reasonCode: ec?.kind && ec.kind !== 'none' ? ec.kind : 'request_error',
+        label: ec?.title || pick('请求异常', '請求異常', 'Request Error'),
+        shortLabel: ec?.badgeText || pick('异常', '異常', 'Error'),
+        detail: ec?.detail || sanitizeErrorDiagnostic(lastError, 120),
+        suggestion: ec?.suggestion || null,
+        retryAfterSec: ec?.retryAfterSec ?? null,
+        nextRetryAt: ec?.nextRetryAt || null,
+        nextRetryText: ec?.nextRetryText || null,
+        errorClassification: ec || null
+      });
     }
     if (disconnectedSec >= 12) {
-      return {
+      const sec = Math.round(disconnectedSec);
+      return makeResult({
         state: 'error',
+        phase: 'error',
         reasonCode: 'disconnected',
-        label: '连接断开',
-        detail: `与宿主连接已中断 ${Math.round(disconnectedSec)}s，等待恢复.`
-      };
+        label: pick('连接断开', '連線中斷', 'Disconnected'),
+        shortLabel: pick('断连', '斷線', 'Offline'),
+        detail: pick(`与宿主连接已中断 ${sec}s，等待恢复.`, `與宿主連線已中斷 ${sec}s，等待恢復.`, `Host connection lost for ${sec}s; waiting to recover.`),
+        elapsedSec: sec
+      });
     }
     if (isCompacting && compactCrossModel) {
-      return {
+      return makeResult({
         state: 'slow',
+        phase: 'compacting',
         reasonCode: 'compact_kv_recompute',
-        label: '跨模型压缩重算缓存',
-        detail: '正在使用不同模型家族执行上下文压缩，将触发 KV 缓存重算，首轮等待可能偏长.'
-      };
+        label: pick('跨模型压缩重算缓存', '跨模型壓縮重算快取', 'Cross-Model Compact'),
+        shortLabel: pick('跨模型压缩', '跨模型壓縮', 'Compact'),
+        detail: pick('正在使用不同模型家族执行上下文压缩，将触发 KV 缓存重算，首轮等待可能偏长.', '正在使用不同模型家族執行 Context 壓縮，將觸發 KV 快取重算，首輪等待可能較長.', 'Compacting with a different model family; KV cache recomputation may add latency.')
+      });
     }
     if (retryCountdownSec > 0 || retryAttempt > 0) {
       const retryNote = retryCountdownSec > 0
-        ? `第 ${Math.max(1, retryAttempt)} 次重试，约 ${Math.round(retryCountdownSec)}s 后重发.`
-        : `正在执行第 ${retryAttempt} 次自动重试.`;
-      return {
+        ? pick(`第 ${Math.max(1, retryAttempt)} 次重试，约 ${Math.round(retryCountdownSec)}s 后重发.`, `第 ${Math.max(1, retryAttempt)} 次重試，約 ${Math.round(retryCountdownSec)}s 後重送.`, `Retry #${Math.max(1, retryAttempt)} in ~${Math.round(retryCountdownSec)}s.`)
+        : pick(`正在执行第 ${retryAttempt} 次自动重试.`, `正在執行第 ${retryAttempt} 次自動重試.`, `Running retry #${retryAttempt}.`);
+      return makeResult({
         state: 'slow',
+        phase: 'retrying',
         reasonCode: 'retrying',
-        label: '自动重试中',
-        detail: retryNote
-      };
+        label: pick('自动重试中', '自動重試中', 'Retrying'),
+        shortLabel: pick('重试中', '重試中', 'Retry'),
+        detail: retryNote,
+        retryAfterSec: retryCountdownSec > 0 ? Math.round(retryCountdownSec) : null
+      });
     }
     if (disconnectedSec >= 3) {
-      return {
+      const sec = Math.round(disconnectedSec);
+      return makeResult({
         state: 'slow',
+        phase: 'reconnecting',
         reasonCode: 'reconnecting',
-        label: '连接抖动',
-        detail: `宿主通信已等待 ${Math.round(disconnectedSec)}s，正在重试连接.`
-      };
+        label: pick('连接抖动', '連線抖動', 'Reconnecting'),
+        shortLabel: pick('重连中', '重連中', 'Reconn.'),
+        detail: pick(`宿主通信已等待 ${sec}s，正在重试连接.`, `宿主通訊已等待 ${sec}s，正在重試連線.`, `Host communication delayed for ${sec}s; reconnecting.`),
+        elapsedSec: sec
+      });
     }
-    if (isGenerating && waitSec >= 60) {
-      return {
-        state: 'slow',
-        reasonCode: 'slow_wait',
-        label: '等待较慢',
-        detail: `本次请求已等待 ${Math.round(waitSec)}s，尚未收到流式增量或服务端正在排队.`
-      };
+    // 等待用户审批确认：绝不误判为疑似卡死
+    if (isWaitingApproval) {
+      const apSec = approvalWaitSec !== null ? Math.round(approvalWaitSec) : null;
+      return makeResult({
+        state: 'running',
+        phase: 'waiting_approval',
+        reasonCode: 'waiting_approval',
+        label: pick('等待审批', '等待審批', 'Awaiting Approval'),
+        shortLabel: pick('等待审批', '等待審批', 'Approval'),
+        detail: apSec && apSec > 0
+          ? pick(`当前操作正在等待你的审批确认（已等待 ${apSec}s），不计为卡死。`, `目前操作正在等待你的審批確認（已等待 ${apSec}s），不計為卡死。`, `Waiting for your approval (${apSec}s elapsed); not treated as a stall.`)
+          : pick('当前操作正在等待你的审批确认。', '目前操作正在等待你的審批確認。', 'Waiting for your approval to continue.'),
+        elapsedSec: apSec
+      });
+    }
+    // 工具执行阶段
+    if (isToolRunning) {
+      const tSec = toolElapsedSec !== null ? Math.round(toolElapsedSec) : null;
+      const toolPart = cleanToolName ? (isEn ? ` (${cleanToolName})` : `（${cleanToolName}）`) : '';
+      return makeResult({
+        state: 'running',
+        phase: 'tool_running',
+        reasonCode: 'tool_running',
+        label: pick('工具执行中', '工具執行中', 'Running Tool'),
+        shortLabel: pick('工具执行中', '工具執行中', 'Tool'),
+        detail: tSec && tSec > 0
+          ? pick(`工具执行中${toolPart}，已运行 ${tSec}s。`, `工具執行中${toolPart}，已執行 ${tSec}s。`, `Tool running${toolPart} (${tSec}s elapsed).`)
+          : pick(`工具执行中${toolPart}，等待结果返回。`, `工具執行中${toolPart}，等待結果返回。`, `Tool running${toolPart}; awaiting output.`),
+        elapsedSec: tSec,
+        toolElapsedSec: tSec
+      });
+    }
+    // 流式生成阶段：流空闲 >= 60s 进入温和 suspected_stall（绝不自动重试/强杀/切模型）
+    if (isStreaming) {
+      const idleSec = streamIdleSec !== null ? Math.round(streamIdleSec) : 0;
+      const elapsed = streamElapsedSec !== null ? Math.round(streamElapsedSec) : null;
+      if (streamIdleSec !== null && streamIdleSec >= streamIdleStallSec) {
+        return makeResult({
+          state: 'slow',
+          phase: 'suspected_stall',
+          reasonCode: 'suspected_stall_stream_idle',
+          label: pick(`疑似卡死（流空闲 ${idleSec}s）`, `疑似卡死（串流閒置 ${idleSec}s）`, `Suspected Stall (Idle ${idleSec}s)`),
+          shortLabel: pick('疑似卡死', '疑似卡死', 'Stall?'),
+          detail: pick(
+            `流式输出已空闲 ${idleSec}s 未见新增量，疑似上游流停滞。仅温和提示，不会自动重试、强杀或切换模型。`,
+            `串流輸出已閒置 ${idleSec}s 未見新增量，疑似上游串流停滯。僅溫和提示，不會自動重試、強殺或切換模型。`,
+            `Stream has been idle for ${idleSec}s with no new output. Passive alert only; no auto-retry, kill, or model switch.`
+          ),
+          suggestion: pick(
+            '脱敏诊断建议：可先观察界面是否仍在长思考；若持续无增量，建议由你手动停止后重试或拆小单轮任务。',
+            '脫敏診斷建議：可先觀察介面是否仍在長思考；若持續無增量，建議由你手動停止後重試或拆小單輪任務。',
+            'Diagnostic hint: check if reasoning is still active; if unchanged, stop manually and retry or narrow the prompt.'
+          ),
+          isSuspectedStall: true,
+          stallReason: 'stream_idle',
+          elapsedSec: idleSec,
+          streamIdleSec: idleSec
+        });
+      }
+      return makeResult({
+        state: 'running',
+        phase: 'streaming',
+        reasonCode: 'streaming',
+        label: pick('流式生成中', '串流生成中', 'Streaming'),
+        shortLabel: pick('流式生成中', '串流生成中', 'Streaming'),
+        detail: elapsed && elapsed > 0
+          ? pick(`流式生成中，已持续 ${elapsed}s。`, `串流生成中，已持續 ${elapsed}s。`, `Streaming response (${elapsed}s elapsed).`)
+          : pick('正在流式接收模型输出。', '正在串流接收模型輸出。', 'Streaming model response.'),
+        elapsedSec: elapsed,
+        streamIdleSec: streamIdleSec !== null ? idleSec : null
+      });
     }
     if (isCompacting) {
-      return {
+      return makeResult({
         state: 'running',
+        phase: 'compacting',
         reasonCode: 'compacting',
-        label: '压缩上下文中',
-        detail: '正在整理并压缩历史对话上下文.'
-      };
+        label: pick('压缩上下文中', '壓縮 Context 中', 'Compacting'),
+        shortLabel: pick('压缩中', '壓縮中', 'Compacting'),
+        detail: pick('正在整理并压缩历史对话上下文.', '正在整理並壓縮歷史對話 Context.', 'Compacting conversation history.')
+      });
     }
-    if (isGenerating) {
-      return {
+    // 等待首 Token 阶段：>= 90s 进入温和 suspected_stall；60..89s 标为 slow；<60s 标为 running
+    if (isWaitingFirstToken) {
+      const waitRounded = Math.round(firstTokenWaitSec);
+      if (firstTokenWaitSec >= firstTokenStallSec) {
+        return makeResult({
+          state: 'slow',
+          phase: 'suspected_stall',
+          reasonCode: 'suspected_stall_first_token',
+          label: pick(`疑似卡死（已等待首字 ${waitRounded}s）`, `疑似卡死（已等待首字 ${waitRounded}s）`, `Suspected Stall (TTFT ${waitRounded}s)`),
+          shortLabel: pick('疑似卡死', '疑似卡死', 'Stall?'),
+          detail: pick(
+            `已等待首字 ${waitRounded}s 仍未收到首个 Token，疑似上游排队过久或首响应停滞。仅温和提示，不会自动重试、强杀或切换模型。`,
+            `已等待首字 ${waitRounded}s 仍未收到首個 Token，疑似上游排隊過久或首回應停滯。僅溫和提示，不會自動重試、強殺或切換模型。`,
+            `Waiting ${waitRounded}s for the first token; upstream queue or stall suspected. Passive alert only; no auto-retry, kill, or model switch.`
+          ),
+          suggestion: pick(
+            '脱敏诊断建议：长上下文预填充或上游拥堵可能导致首字偏慢；如久无进展，可由你手动停止并精简上下文后重试。',
+            '脫敏診斷建議：長 Context 預填充或上游壅塞可能導致首字偏慢；如久無進展，可由你手動停止並精簡 Context 後重試。',
+            'Diagnostic hint: long-context prefill or upstream queuing may delay the first token; stop manually to retry or trim context if needed.'
+          ),
+          isSuspectedStall: true,
+          stallReason: 'first_token_timeout',
+          elapsedSec: waitRounded,
+          firstTokenWaitSec: waitRounded
+        });
+      }
+      if (firstTokenWaitSec >= 60) {
+        return makeResult({
+          state: 'slow',
+          phase: 'waiting_first_token',
+          reasonCode: 'slow_wait',
+          label: pick(`已等待首字 ${waitRounded}s`, `已等待首字 ${waitRounded}s`, `Waiting First Token ${waitRounded}s`),
+          shortLabel: pick(`首字 ${waitRounded}s`, `首字 ${waitRounded}s`, `TTFT ${waitRounded}s`),
+          detail: pick(`已等待首字 ${waitRounded}s，尚未收到流式增量或服务端正在排队.`, `已等待首字 ${waitRounded}s，尚未收到串流增量或伺服器端正在排隊.`, `Waiting ${waitRounded}s for first token; upstream may be queued.`),
+          elapsedSec: waitRounded,
+          firstTokenWaitSec: waitRounded
+        });
+      }
+      return makeResult({
         state: 'running',
-        reasonCode: 'generating',
-        label: '生成中',
-        detail: waitSec > 0 ? `正在生成模型响应（已耗时 ${Math.round(waitSec)}s）.` : '正在生成模型响应.'
-      };
+        phase: 'waiting_first_token',
+        reasonCode: 'waiting_first_token',
+        label: waitRounded > 0
+          ? pick(`已等待首字 ${waitRounded}s`, `已等待首字 ${waitRounded}s`, `Waiting First Token ${waitRounded}s`)
+          : pick('等待首字', '等待首字', 'Waiting First Token'),
+        shortLabel: waitRounded > 0
+          ? pick(`首字 ${waitRounded}s`, `首字 ${waitRounded}s`, `TTFT ${waitRounded}s`)
+          : pick('等待首字', '等待首字', 'TTFT'),
+        detail: waitRounded > 0
+          ? pick(`已等待首字 ${waitRounded}s，正在等待模型返回首个 Token.`, `已等待首字 ${waitRounded}s，正在等待模型返回首個 Token.`, `Waiting ${waitRounded}s for the first token.`)
+          : pick('正在等待模型返回首个 Token.', '正在等待模型返回首個 Token.', 'Waiting for the first token.'),
+        elapsedSec: waitRounded,
+        firstTokenWaitSec: waitRounded
+      });
     }
-    return {
-      state: 'idle',
-      reasonCode: 'ready',
-      label: '就绪',
-      detail: '当前会话就绪，等待下一次请求.'
-    };
+    return makeResult({});
   }
 
   /**
@@ -12639,7 +13291,7 @@
       if (outcome === 'remote_unavailable' || (input.isRemote === true && ttftSec === null && totalDurationSec === null && streamSpeed === null && !(outputTokens > 0))) phase = 'remote_unavailable';
       else if (outcome === 'queued') phase = 'queued';
       else if (outcome === 'canceled') phase = 'canceled';
-      else if (['failed', 'exceeded', 'network', 'quota_exhausted', 'rate_limited', 'auth_error', 'service_unavailable'].includes(outcome) || input.error) phase = 'failed';
+      else if (['failed', 'exceeded', 'network', 'network_or_unknown', 'upstream_stall_timeout', 'quota_exhausted', 'rate_limited', 'rate_limited_temp', 'auth_error', 'service_unavailable'].includes(outcome) || input.error) phase = 'failed';
       else if (outcome === 'waiting' || (elapsedSec !== null && ttftSec === null && !outputTokens)) phase = 'waiting';
       else if (outcome === 'streaming') phase = 'streaming';
       else if (ttftSec !== null || totalDurationSec !== null || streamSpeed !== null || (outputTokens !== null && outputTokens > 0)) phase = 'final';
@@ -13100,6 +13752,9 @@
 
   const api = {
     summarize,
+    ERROR_CLASSIFICATION_KINDS,
+    RUNTIME_STALL_THRESHOLDS,
+    sanitizeErrorDiagnostic,
     classifyRequestError,
     resolveModelQuota,
     getModelPoolKey,
