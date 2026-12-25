@@ -167,7 +167,7 @@ STOPWORDS = frozenset({
 CJK_RE = re.compile(r"[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]")
 EN_TOKEN_RE = re.compile(r"[a-z0-9_./:+-]{2,}")
 ZH_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
-ANCHOR_RE = re.compile(r"(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+|[A-Za-z0-9_-]+\.(?:py|js|ts|tsx|jsx|json|md|html|css|yml|yaml|sql|sh|ps1|go|rs)|\b\d{2,}\b|\b[A-Z]{2,}[A-Z0-9_-]*\b|`[^`]{2,40}`)")
+ANCHOR_RE = re.compile(r"(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+|[A-Za-z0-9_-]+\.(?:py|js|ts|tsx|jsx|json|md|html|css|yml|yaml|sql|sh|ps1|go|rs)|(?<![A-Za-z0-9_])\d{2,}(?![A-Za-z0-9_])|\b[A-Z]{2,}[A-Z0-9_-]*\b|`[^`]{2,40}`)")
 
 
 def _now_iso() -> str:
@@ -1868,10 +1868,10 @@ def _is_covered_by_official_summary(item_text: str, summary_ctx: dict, strict: b
         line_has_neg = any(w in best_line_lower for w in neg_words)
         if item_has_neg != line_has_neg:
             return False
-        # Require ordered numeric sequence match (e.g. "8080 -> 9090" must NOT be deduped by "9090 -> 8080")
-        item_nums = re.findall(r"\b\d+(?:\.\d+)?\b", core_lower)
+        # Require ordered numeric sequence match (compatible with CJK no-space text e.g. "端口从8080改为9090")
+        item_nums = re.findall(r"(?<![A-Za-z0-9_.])\d+(?:\.\d+)?(?![A-Za-z0-9_.])", core_lower)
         if len(item_nums) >= 2:
-            line_nums = re.findall(r"\b\d+(?:\.\d+)?\b", best_line_lower)
+            line_nums = re.findall(r"(?<![A-Za-z0-9_.])\d+(?:\.\d+)?(?![A-Za-z0-9_.])", best_line_lower)
             it_i = 0
             for ln_num in line_nums:
                 if ln_num == item_nums[it_i]:

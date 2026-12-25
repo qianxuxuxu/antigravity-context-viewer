@@ -2219,6 +2219,10 @@ function sanitizeBackupSuffix(rawSuffix) {
   return String(rawSuffix).trim().replace(/[^A-Za-z0-9._-]/g, '');
 }
 
+function isTerminalCallStatus(s) {
+  return s === 'final' || s === 'canceled' || s === 'failed';
+}
+
 function mergeSameCallRecords(baseEntry, incomingEntry, canonicalKey, explicitStep = null, preferIncomingModel = false, preferIncomingDate = false) {
   const uBase = getCallTokenBreakdown(baseEntry);
   const uInc = getCallTokenBreakdown(incomingEntry);
@@ -2226,7 +2230,6 @@ function mergeSameCallRecords(baseEntry, incomingEntry, canonicalKey, explicitSt
   const incRev = extractSourceRevision(incomingEntry);
   const usageCmp = compareCallUsage(uInc, uBase);
   const revCmp = compareSourceRevision(incRev, baseRev);
-  const isTerminalCallStatus = (s) => s === 'final' || s === 'canceled' || s === 'failed';
   const incomingIsStaleStatus = isTerminalCallStatus(baseEntry.status) && Boolean(incomingEntry.status) && !isTerminalCallStatus(incomingEntry.status);
   const takeIncUsage = !incomingIsStaleStatus && (usageCmp > 0 || (usageCmp === 0 && revCmp > 0));
 
@@ -2383,6 +2386,24 @@ function mergeSameCallRecords(baseEntry, incomingEntry, canonicalKey, explicitSt
   }
   if (mergedRev === null) {
     delete merged.sourceRevision;
+  }
+
+  // 终态错误与成功状态收敛：
+  // 1) 重试后最终成功（incomingEntry 为无错 final）必须清除流式阶段的旧 error/errorClassification，避免成功调用被误归零；
+  // 2) 转为 canceled/failed 终态时同步透传 outcomeStatus 与有效 error。
+  if (!incomingIsStaleStatus) {
+    if (mergedStatus === 'final' && incomingEntry.status === 'final' && !isFailedOrCanceledCall(incomingEntry)) {
+      delete merged.error;
+      delete merged.errorClassification;
+      merged.outcomeStatus = incomingEntry.outcomeStatus || 'success';
+    } else if (mergedStatus === 'canceled' || mergedStatus === 'failed') {
+      merged.outcomeStatus = incomingEntry.outcomeStatus || (mergedStatus === 'canceled' ? 'canceled' : 'failed');
+      const incErrTxt = formatErrorValueToText(incomingEntry.error);
+      if (incErrTxt) {
+        merged.error = incErrTxt;
+        if (incomingEntry.errorClassification) merged.errorClassification = incomingEntry.errorClassification;
+      }
+    }
   }
 
   const costCalc = calculateRequestApiCost(merged);
@@ -3089,8 +3110,8 @@ function buildRecordModelCallsLockedExecutor(newCalls = [], options = {}) {
       const existRev = extractSourceRevision(existing);
       const callRev = extractSourceRevision(call);
       const revCmp = compareSourceRevision(callRev, existRev);
-      const incomingIsStaleStatus = existing.status === 'final' && Boolean(call.status) && call.status !== 'final';
-      const isUsageRollback = incomingIsStaleStatus || (existing.status === 'final' && usageCmp < 0);
+      const incomingIsStaleStatus = isTerminalCallStatus(existing.status) && Boolean(call.status) && !isTerminalCallStatus(call.status);
+      const isUsageRollback = incomingIsStaleStatus || (isTerminalCallStatus(existing.status) && usageCmp < 0);
       const existDateInfo = extractNormalizedDateInfo(existing);
       const callDateInfo = extractNormalizedDateInfo(call);
       const trustIncomingTranscriptDate = Boolean(options.trustTranscriptDate && callDateInfo.dateSource === 'transcript');
@@ -3106,7 +3127,11 @@ function buildRecordModelCallsLockedExecutor(newCalls = [], options = {}) {
         sameRankAuthDateProgressed ||
         (existing.date && existDateInfo.date && existing.date !== existDateInfo.date)
       ) && Boolean(callDateInfo.date || existDateInfo.date);
-      const stateProgressed = existing.status !== 'final' && call.status === 'final';
+      const stateProgressed = (
+        (!isTerminalCallStatus(existing.status) && isTerminalCallStatus(call.status))
+        || (existing.status === 'final' && (call.status === 'canceled' || call.status === 'failed'))
+        || (isFailedOrCanceledCall(existing) && call.status === 'final' && !isFailedOrCanceledCall(call))
+      );
       const usageProgressed = !incomingIsStaleStatus && usageCmp > 0;
       const revisionUsageProgressed = !isUsageRollback && usageCmp === 0 && revCmp > 0 && (
         uCall.inp !== uExist.inp || uCall.cap !== uExist.cap || uCall.think !== uExist.think

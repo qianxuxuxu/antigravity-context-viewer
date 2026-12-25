@@ -11,6 +11,7 @@ const core = require('./meter-core');
 const collector = require('./meter-collector');
 const health = require('./meter-config-health');
 const pdfGuard = require('./meter-pdf-guard');
+const meterMain = require('./meter-main');
 const { generateMeterPreloadCode } = require('./modular-installer');
 const { parseCliArgs } = require('./cli');
 
@@ -78,7 +79,10 @@ test('CR-B2/M3: 渲染层路径覆写剥离且 savePluginSettings 不抛 validTo
 });
 
 test('CR-M2: 未指定子命令仅传功能参数时返回 missing_command 而不误触发 install', () => {
-  for (const argv of [['--mode', 'legacy'], ['--workspace', '.'], ['--pages', '1-5'], ['--extract']]) {
+  for (const argv of [
+    ['--mode', 'legacy'], ['--workspace', '.'], ['--pages', '1-5'], ['--extract'],
+    ['--in-place'], ['--state-dir', './tmp'], ['--silent']
+  ]) {
     const p = parseCliArgs(argv);
     assert.equal(p.cmd, 'unknown');
     assert.equal(p.reason, 'missing_command');
@@ -97,6 +101,14 @@ test('CR-B3: getDailyModelCost、hybrid 残差与 recordModelCalls 合并绝不�
   );
   // 1M pure input ($3.00) + 0.5M cacheWrite ($1.50) = $4.50（而非重复计费的 $6.00）
   assert.equal(Number(dayRes.costUSD.toFixed(4)), 4.5);
+
+  // 1b) 同日混有纯总量历史遗留数据（total > input + cacheWrite）仍正确剥离 cacheWrite 不重复计费
+  const mixedLegacyDayRes = core.getDailyModelCost(
+    { input: 1500000, cacheWrite: 500000, cache: 0, output: 0, total: 2500000 },
+    '2026-12-25',
+    'gemini-4-neon'
+  );
+  assert.equal(Number(mixedLegacyDayRes.costUSD.toFixed(4)), 4.5);
 
   // 2) hybrid 模式外层合并 input（未单列 cacheWrite）+ 失败调用扣除
   const hybridRes = core.calculateReferenceModelCost(
@@ -404,11 +416,12 @@ test('CR-T1: Rehydrate 官方摘要去重防止数字反转/极性相反误删�
     '    {"step": 2, "text": "严禁修改生产数据库"}',
     '  ],',
     '  "corrections": [',
-    '    {"step": 3, "text": "端口从 8080 改为 9090"}',
+    '    {"step": 3, "text": "端口从 8080 改为 9090"},',
+    '    {"step": 4, "text": "端口从8080改为9090"}',
     '  ],',
     '  "completed": [], "pending": [], "failed": [], "modified_files": []',
     '}',
-    'summary = "其他模块不能用。不允许启用自动备份。生产数据库可随意修改。端口从 9090 改为 8080。"',
+    'summary = "其他模块不能用。不允许启用自动备份。生产数据库可随意修改。端口从 9090 改为 8080。端口从9090改为8080。"',
     'out_ledger, deduped = mod._dedup_ledger_against_summary(ledger, summary)',
     'redacted = mod._redact("curl https://api.example.com/v1?token=SUPERSECRET999 && run secret=MYINLINE123456")',
     'print(json.dumps({"deduped": deduped, "constraints": len(out_ledger["constraints"]), "corrections": len(out_ledger["corrections"]), "redacted": redacted}, ensure_ascii=False))'
@@ -416,9 +429,9 @@ test('CR-T1: Rehydrate 官方摘要去重防止数字反转/极性相反误删�
 
   const raw = execFileSync('python', ['-X', 'utf8', '-c', pyCode], { encoding: 'utf8', windowsHide: true });
   const parsed = JSON.parse(raw.trim());
-  assert.equal(parsed.deduped, 0, '极性相反与数字顺序反转条目绝不可被去重误删');
+  assert.equal(parsed.deduped, 0, '极性相反与中英文（含无空格）数字顺序反转条目绝不可被去重误删');
   assert.equal(parsed.constraints, 2);
-  assert.equal(parsed.corrections, 1);
+  assert.equal(parsed.corrections, 2);
   assert.equal(parsed.redacted.includes('SUPERSECRET999'), false);
   assert.equal(parsed.redacted.includes('MYINLINE123456'), false);
 });
@@ -514,6 +527,174 @@ test('CR-T5: PDF Guard 仅放行 .agslice.pdf、缺少 tool_name 安全放行、
 
     const after = JSON.parse(fs.readFileSync(hooksPath, 'utf8'));
     assert.deepEqual(after, customHook);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('CR-R2-Blocker1: meter-main.js IPC get-settings/save-settings/sync-overlay 端到端正常且剥离路径覆写', async () => {
+  const handlers = new Map();
+  const mockIpc = { handle: (ch, fn) => handlers.set(ch, fn) };
+  meterMain.registerMeterIpcHandlers(mockIpc);
+
+  const tmpAgDir = makeTempDir('ag-cr-ipc-agdir-');
+  const evilDir = makeTempDir('ag-cr-ipc-evil-');
+  const prevAgDir = process.env.AG_DIR;
+  process.env.AG_DIR = tmpAgDir;
+  try {
+    const mainFrame = { url: 'http://127.0.0.1:51234/' };
+    const validEvent = { senderFrame: mainFrame, sender: { mainFrame, getURL: () => mainFrame.url } };
+    const invalidEvent = { senderFrame: { url: 'https://evil.example.com/' }, sender: { mainFrame, getURL: () => 'https://evil.example.com/' } };
+
+    const getHandler = handlers.get('context-meter:get-settings');
+    const saveHandler = handlers.get('context-meter:save-settings');
+    const syncHandler = handlers.get('context-meter:sync-overlay');
+    assert.equal(typeof getHandler, 'function');
+    assert.equal(typeof saveHandler, 'function');
+    assert.equal(typeof syncHandler, 'function');
+
+    // save-settings 不应抛 ReferenceError: collector is not defined，且绝不写入 evilDir
+    const saveRes = await saveHandler(validEvent, {
+      topbarMode: 'compact',
+      panelDockMode: 'popover',
+      targetDir: evilDir,
+      agDir: evilDir,
+      stateDir: evilDir,
+      stateFile: path.join(evilDir, 'pwn.json')
+    });
+    assert.equal(saveRes.ok, true, `IPC save-settings 不应失败: ${saveRes.error || ''}`);
+    assert.equal(saveRes.uiPreferences.topbarMode, 'compact');
+    assert.equal(fs.readdirSync(evilDir).length, 0, '路径覆写参数必须被剥离，不得写入 evilDir');
+
+    const getRes = await getHandler(validEvent, { targetDir: evilDir, stateDir: evilDir });
+    assert.equal(getRes.ok, true, `IPC get-settings 不应失败: ${getRes.error || ''}`);
+    assert.equal(getRes.topbarMode, 'compact');
+
+    // 非法源调用 sync-overlay 必须被拒绝
+    await assert.rejects(() => syncHandler(invalidEvent, {}), /仅允许本机主聊天窗口/);
+  } finally {
+    if (prevAgDir === undefined) delete process.env.AG_DIR;
+    else process.env.AG_DIR = prevAgDir;
+    fs.rmSync(tmpAgDir, { recursive: true, force: true });
+    fs.rmSync(evilDir, { recursive: true, force: true });
+  }
+});
+
+test('CR-R2-Major1: 账本合并处理“流式重试429->最终成功”清错计费，以及“同用量转 canceled/failed”状态跃迁归零', () => {
+  const tmpDir = makeTempDir('ag-cr-merge-state-');
+  try {
+    // 场景 A：流式阶段曾记 429 临时错误 -> 重试后最终成功（无 error），必须清除旧 error 并正常计费
+    collector.recordModelCalls([
+      {
+        callId: 'resp-retry-recover-1',
+        cascadeId: '44444444-4444-4444-4444-444444444444',
+        stepIndex: 1,
+        model: 'gemini-4-neon',
+        inputTokens: 100000,
+        cacheTokens: 0,
+        outputTokens: 500,
+        totalTokens: 100500,
+        status: 'streaming',
+        outcomeStatus: 'rate_limited_temp',
+        error: 'HTTP 429 rate limit',
+        date: '2026-12-25'
+      }
+    ], tmpDir);
+    collector.recordModelCalls([
+      {
+        callId: 'resp-retry-recover-1',
+        cascadeId: '44444444-4444-4444-4444-444444444444',
+        stepIndex: 1,
+        model: 'gemini-4-neon',
+        inputTokens: 100000,
+        cacheTokens: 0,
+        outputTokens: 2000,
+        totalTokens: 102000,
+        status: 'final',
+        outcomeStatus: 'success',
+        date: '2026-12-25'
+      }
+    ], tmpDir);
+
+    // 场景 B：流式已入账 -> 同用量转为 canceled，必须更新为 canceled 且 costUSD = 0
+    collector.recordModelCalls([
+      {
+        callId: 'resp-same-usage-cancel-2',
+        cascadeId: '44444444-4444-4444-4444-444444444444',
+        stepIndex: 2,
+        model: 'gemini-4-neon',
+        inputTokens: 100000,
+        cacheTokens: 0,
+        outputTokens: 1000,
+        totalTokens: 101000,
+        status: 'streaming',
+        date: '2026-12-25'
+      }
+    ], tmpDir);
+    collector.recordModelCalls([
+      {
+        callId: 'resp-same-usage-cancel-2',
+        cascadeId: '44444444-4444-4444-4444-444444444444',
+        stepIndex: 2,
+        model: 'gemini-4-neon',
+        inputTokens: 100000,
+        cacheTokens: 0,
+        outputTokens: 1000,
+        totalTokens: 101000,
+        status: 'canceled',
+        outcomeStatus: 'canceled',
+        date: '2026-12-25'
+      }
+    ], tmpDir);
+
+    // 场景 C：已记 final -> 同用量修正为 failed，不得被误判 stale 而拒绝更新
+    collector.recordModelCalls([
+      {
+        callId: 'resp-final-to-fail-3',
+        cascadeId: '44444444-4444-4444-4444-444444444444',
+        stepIndex: 3,
+        model: 'gemini-4-neon',
+        inputTokens: 100000,
+        cacheTokens: 0,
+        outputTokens: 1000,
+        totalTokens: 101000,
+        status: 'final',
+        date: '2026-12-25'
+      }
+    ], tmpDir);
+    collector.recordModelCalls([
+      {
+        callId: 'resp-final-to-fail-3',
+        cascadeId: '44444444-4444-4444-4444-444444444444',
+        stepIndex: 3,
+        model: 'gemini-4-neon',
+        inputTokens: 100000,
+        cacheTokens: 0,
+        outputTokens: 1000,
+        totalTokens: 101000,
+        status: 'failed',
+        outcomeStatus: 'timeout',
+        error: 'deadline exceeded',
+        date: '2026-12-25'
+      }
+    ], tmpDir);
+
+    const ledger = collector.loadPricingLedger(tmpDir);
+    const recA = ledger.calls['resp-retry-recover-1'];
+    assert.equal(recA.status, 'final');
+    assert.equal(recA.outcomeStatus, 'success');
+    assert.equal(recA.error, undefined);
+    assert.ok(recA.costUSD > 0, '重试成功后必须清除旧 429 error 并正常计费');
+
+    const recB = ledger.calls['resp-same-usage-cancel-2'];
+    assert.equal(recB.status, 'canceled');
+    assert.equal(recB.outcomeStatus, 'canceled');
+    assert.equal(recB.costUSD, 0);
+
+    const recC = ledger.calls['resp-final-to-fail-3'];
+    assert.equal(recC.status, 'failed');
+    assert.equal(recC.outcomeStatus, 'timeout');
+    assert.equal(recC.costUSD, 0);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

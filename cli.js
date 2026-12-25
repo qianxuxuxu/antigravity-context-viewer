@@ -2013,8 +2013,8 @@ function extractCliPositionalArg(args = [], expectedCmd = null) {
  * 严格解析 CLI 参数：遇到 --help / -h 或任何未知命令/未知参数时立即返回帮助状态与非 0 退出码，绝不回落至 install 写盘或热注入。
  */
 const CLI_INSTALL_ONLY_FLAGS = new Set([
-  '--path', '--backup', '--port', '--state-dir',
-  '--force', '--in-place', '--force-mac-asar', '--disk-only', '--silent'
+  '--path', '--backup', '--port',
+  '--force', '--force-mac-asar', '--disk-only'
 ]);
 
 function parseCliArgs(args = []) {

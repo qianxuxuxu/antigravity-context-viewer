@@ -22,6 +22,7 @@ const {
   recordModelCallsAsync,
   getPluginSettings,
   savePluginSettings,
+  stripRendererPathOverrides,
   checkUpdateAsync,
   applyUpdateAsync,
   resolveNodeRuntime,
@@ -395,8 +396,8 @@ function registerMeterIpcHandlers(ipcMain) {
     const url = isLocalMainFrameSender(event);
     if (!url) throw new Error('仅允许本机主聊天窗口');
     try {
-      const safeOpts = collector.stripRendererPathOverrides
-        ? collector.stripRendererPathOverrides(options)
+      const safeOpts = typeof stripRendererPathOverrides === 'function'
+        ? stripRendererPathOverrides(options)
         : (options && typeof options === 'object' ? { email: options.email } : {});
       return getPluginSettings(safeOpts);
     } catch (e) { return { ok: false, error: e.message }; }
@@ -406,8 +407,8 @@ function registerMeterIpcHandlers(ipcMain) {
     const url = isLocalMainFrameSender(event);
     if (!url) throw new Error('仅允许本机主聊天窗口');
     try {
-      const safePayload = collector.stripRendererPathOverrides
-        ? collector.stripRendererPathOverrides(payload)
+      const safePayload = typeof stripRendererPathOverrides === 'function'
+        ? stripRendererPathOverrides(payload)
         : (payload && typeof payload === 'object' ? { ...payload, targetDir: undefined, agDir: undefined, stateDir: undefined } : {});
       return savePluginSettings(safePayload);
     } catch (e) { return { ok: false, error: e.message }; }

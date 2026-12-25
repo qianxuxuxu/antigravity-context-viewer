@@ -8154,9 +8154,9 @@
     const cap = Math.max(0, Number(dayRecord.cache) || 0);
     const out = Math.max(0, Number(dayRecord.output) || 0);
     const rawTot = Math.max(0, Number(dayRecord.total) || 0);
-    // accumulateDayBucket/accumulateModelDayBucket 将 input 记为 pureInput + cacheWrite，需剥离 cw 防止重复计费
-    const inputExcludesCw = dayRecord.inputIncludesCacheWrite === false
-      || (cw > 0 && rawTot > 0 && (rawInp + cw + cap + out) <= rawTot);
+    // accumulateDayBucket/accumulateModelDayBucket 将 input 记为 pureInput + cacheWrite；
+    // 仅当调用方显式声明 inputIncludesCacheWrite === false 时才不扣减 cw，避免同日混有纯总量历史遗留数据时误判重复计费
+    const inputExcludesCw = dayRecord.inputIncludesCacheWrite === false;
     const pureInp = (cw > 0 && !inputExcludesCw) ? Math.max(0, rawInp - cw) : rawInp;
     const cacheKey = `${dateKey}:${modelKey}:${mode}:${pricingDate}:${pureInp}:${cw}:${cap}:${out}:${rawTot}`;
     if (_dailyCostCache.has(cacheKey)) {
