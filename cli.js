@@ -1916,7 +1916,7 @@ async function runLiveCommand(cdpOptions = {}, customPath = null) {
 }
 
 const CLI_VALUE_FLAGS = new Set([
-  '--path', '--backup', '--port', '--state-dir'
+  '--path', '--backup', '--port', '--state-dir', '--workspace'
 ]);
 
 const CLI_BOOLEAN_FLAGS = new Set([
@@ -1929,10 +1929,25 @@ const CLI_KNOWN_COMMANDS = new Set([
   'install', 'update', 'recover', 'live', 'watch', 'stop-watch', 'restore', 'uninstall',
   'autostart-status', 'autostart:enable', 'autostart:disable',
   'rehydrate-status', 'rehydrate:enable', 'rehydrate:disable', 'rehydrate:remove', 'rehydrate:install-python',
-  'status', 'check'
+  'status', 'check', 'health'
 ]);
 
 const CLI_POS_ARG_COMMANDS = new Set();
+
+function cmdHealth(options = {}) {
+  const { runConfigHealthCheck, formatConfigHealthReport } = require('./meter-config-health');
+  const workspaceDir = options.workspaceDir || process.cwd();
+  const report = runConfigHealthCheck({
+    ...options,
+    workspaceDir
+  });
+  if (options.json) {
+    console.log(JSON.stringify(report, null, 2));
+  } else {
+    console.log(formatConfigHealthReport(report));
+  }
+  return report;
+}
 
 function printUsage() {
   console.log(`用法:
@@ -1948,6 +1963,7 @@ function printUsage() {
   node cli.js update [--check-only] [--beta] [--json]           检查或下载免改盘更新
   node cli.js status [--port <port>]                            查看安装状态与运行中会话信息
   node cli.js check [--port <port>]                             执行前置环境健康检查
+  node cli.js health [--workspace <dir>] [--json]               只读体检规则、Skills、MCP 与子代理配置健康度
   node cli.js rehydrate-status                                  检查「改善 AGY 有损压缩」状态
   node cli.js rehydrate:enable                                  开启「改善 AGY 有损压缩」(写入 hooks.json)
   node cli.js rehydrate:disable                                 停用「改善 AGY 有损压缩」
@@ -2282,6 +2298,13 @@ async function main() {
     await cmdStatus(customPath, cdpOptions);
   } else if (cmd === 'check') {
     await cmdCheck(customPath, cdpOptions);
+  } else if (cmd === 'health') {
+    const wsIdx = args.indexOf('--workspace');
+    const customWorkspace = wsIdx >= 0 ? args[wsIdx + 1] : null;
+    cmdHealth({
+      workspaceDir: customWorkspace || process.cwd(),
+      json: args.includes('--json')
+    });
   } else {
     printUsage();
     process.exitCode = 1;
@@ -2299,6 +2322,7 @@ module.exports = {
   parseCliArgs,
   cmdStatus,
   cmdCheck,
+  cmdHealth,
   queryLiveWindow,
   discoverHostOriginsWithoutCdp,
   buildManualCdpRestartGuidance,
