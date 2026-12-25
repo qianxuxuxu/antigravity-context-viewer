@@ -580,6 +580,7 @@ async function install(options = {}) {
         'meter-collector.js',
         'meter-storage.js',
         'meter-rehydrate.js',
+        'meter-config-health.js',
         'macos-binary-utils.js',
         'local-api.js'
       ];

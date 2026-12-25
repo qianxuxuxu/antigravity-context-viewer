@@ -22,9 +22,9 @@
 - **涉及文件**：`src/renderer/main.js`（`renderTurnFooterStats`）、`meter-turn-footer-recovery.test.js`。
 - **独立性**：独立于热力图和设置页，可单独调整文案格式或隐藏字段。
 
-### 项目 4：单会话省钱路由顾问（Route Advisor）
-- **做什么**：在「当前会话」弹窗底部，按当前会话上下文与缓存命中率，横向对比直连主力（Neon）、轻量（Helium）、重型（Carbon）与 Orchestrator 的单轮成本，计算 20× 掉缓存损耗并给出省钱切换建议（自动随宿主滚到最新代模型）。
-- **涉及文件**：`src/renderer/main.js`（`renderRouteAdvisorCard`、`resolveLiveModelRates`）、`meter-core.js`（`resolveAutoRouteRoles`）、`src/renderer/template.html`、`src/renderer/styles.css`。
+### 项目 4：当前会话纯实测费用与断缓存诊断卡（原路由顾问重构）
+- **做什么**：彻底废除拍脑袋经验倍率，仅基于本会话真实请求序列展示分模型实测开销与命中率、输出/思考占比、非首步大上下文断缓存冷输入真实损耗，以及失败/超时未计费提示。
+- **涉及文件**：`src/renderer/main.js`（`renderRouteAdvisorCard`）、`meter-core.js`、`src/renderer/template.html`、`src/renderer/styles.css`。
 - **独立性**：纯分析展示卡片，修改或删除不影响实际记账。
 
 ### 项目 5：Token 统计总览 & 日/周/月/年活动热力图
@@ -32,9 +32,9 @@
 - **涉及文件**：`src/renderer/heatmap.js`、`src/renderer/main.js`（`calculateDailyHybridCost`、`calculateIntervalHybridCost`）、`src/renderer/template.html`、`src/renderer/styles.css`。
 - **独立性**：与当前会话卡片独立，可单独调整热力图配色、统计口径或卡片布局。
 
-### 项目 6：所选周期总结省钱建议（Period Savings Advisor）
-- **做什么**：位于热力图下方，按当前选中的周期（天/周/月/年/累计）统计实际花费、主力降 Medium 分层优化、20× 掉缓存额外损耗、轻量全直连理论下限（自动滚到最新代如 `Helium` / `Neon`）。
-- **涉及文件**：`src/renderer/heatmap.js`（`renderPeriodSavingsAdvisor`）、`meter-core.js`（`resolveAutoRouteRoles`）、`src/renderer/template.html`。
+### 项目 6：所选周期纯实测财务构成与断缓存审计卡
+- **做什么**：位于热力图下方，按当前选中的周期（天/周/月/年/累计）基于后端权威日账展示有效成功花费、费用结构拆解（冷输入/缓存读/缓存写/输出思考）、高耗模型分布与断缓存冷读实测损耗。
+- **涉及文件**：`src/renderer/heatmap.js`（`renderPeriodSavingsAdvisor`）、`meter-collector.js`、`src/renderer/template.html`。
 - **独立性**：独立卡片，删改不影响热力图和账本数据。
 
 ### 项目 7：按模型明细 & 实时请求日志（精简版）
@@ -68,11 +68,26 @@
 
 ## 二、可选增强与基础设施模块（彼此完全独立）
 
-### 项目 11：改善 AGY 有损压缩（Post-Compact Rehydration Hook）
-- **做什么**：在 Antigravity 自动压缩或 `/compact` 后，通过 Hook 脚本自动将最初用户要求、压缩前近期对话与刚读写过的文件补回给 AI。
-- **默认状态**：关闭（按需在设置页或 `node cli.js rehydrate:enable` 开启）。
+### 项目 11：智能上下文恢复 2.0（Post-Compact Rehydration 2.0）
+- **做什么**：在 Antigravity 自动压缩或 `/compact` 后，默认以 ~1,500–2,500 Token 精简结构化任务账本（`structured` 模式，`legacy` 可选）精准补回最新用户更正、目标、硬约束、未完成步骤与已修改文件校验；具备官方摘要去重、跨会话文件哈希防污染、`pending -> sent -> confirmed` 防漏注状态机与可观测统计。
+- **默认状态**：关闭（按需在设置页或 `node cli.js rehydrate:enable [--mode structured|legacy]` 开启）。
 - **涉及文件**：`meter-rehydrate.js`、`rehydrate/rehydrate_after_compact.py`、`rehydrate/README.md`、`meter-rehydrate.test.js`、`src/renderer/template.html`（`#rehydrate-hook-card`）。
 - **独立性**：完全独立，改删不影响 Token 监控。
+
+### 项目 20（已实现 · T3）：规则、Skills、MCP 与子代理配置健康检查
+- **做什么**：100% 只读体检工具（`node cli.js health [--workspace <dir>] [--json]` + IPC/HTTP 只读接口），扫描全局与工作区规则（24KB 单文件截断 / 20K 常驻规则预算 / 嵌套孤立规则）、Skills+MCP+Workflows 20K 共享预算淘汰风险及自定义子代理 `tools` 拼写校验（G08）。
+- **涉及文件**：`meter-config-health.js`、`meter-config-health.test.js`、`cli.js`、`meter-main.js`、`live-host.js`。
+- **独立性**：纯只读诊断，零写盘、零干扰推理。
+
+### 项目 21（已实现 · T4）：429 精准 6 级分型与卡死/首响应分阶段诊断
+- **做什么**：结合额度快照与 `Retry-After` 区分「临时限流（`rate_limited_temp`）」与「真实额度耗尽（`quota_exhausted`）」，识别 300s 上游空闲超时、401/403 认证失败，并分阶段监测首字等待 / 生成 / 工具执行 / 审批等待 / 疑似卡死（绝不自动重试或切模型）。
+- **涉及文件**：`meter-core.js`、`meter-collector.js`、`src/renderer/main.js`、`src/renderer/template.html`、`src/renderer/styles.css`、`meter-diagnostics.test.js`。
+- **独立性**：纯诊断与状态条展示，不干扰模型调用。
+
+### 项目 22（已实现 · T5）：大 PDF 防会话溢出与按页安全切片保护
+- **做什么**：提供 `node cli.js pdf-check <pdfPath> [--pages 1-5] [--extract]` 与可选 `PreToolUse` Hook（`pdf-guard:enable/disable/status`，默认关闭），在读取前评估页数/体积/扫描型风险，支持导出无损临时页切片副本（绝不改原 PDF），防止整份大 PDF 把会话打成永久 HTTP 400。
+- **涉及文件**：`meter-pdf-guard.js`、`scripts/pdf_slice_guard.py`、`meter-pdf-guard.test.js`、`cli.js`。
+- **独立性**：完全独立，按需启用，不修改 `src/renderer/*` 与 `meter-core.js`。
 
 ### 项目 18：安装注入、免改盘守护、按需启动与一键部署脚本（精简版）
 - **做什么**：负责 `app.asar` 清洗注入与热加载、CDP 免改盘 `live` / `watch` 守护、跨版本恢复、本机按需静默启动器（`launch-agy-silent.vbs`，不入 Git）以及一键安装脚本；预加载层零拦截发送推理请求。
