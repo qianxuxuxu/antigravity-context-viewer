@@ -1916,23 +1916,28 @@ async function runLiveCommand(cdpOptions = {}, customPath = null) {
 }
 
 const CLI_VALUE_FLAGS = new Set([
-  '--path', '--backup', '--port', '--state-dir', '--workspace'
+  '--path', '--backup', '--port', '--state-dir', '--workspace', '--mode',
+  '--pages', '--out-dir', '--config-dir', '--refs',
+  '--accumulated-bytes', '--accumulated-pages',
+  '--warn-mb', '--high-risk-mb', '--warn-pages', '--high-risk-pages'
 ]);
 
 const CLI_BOOLEAN_FLAGS = new Set([
   '--force', '--previous', '--in-place', '--json',
   '--relaunch', '--no-launch', '--force-mac-asar', '--disk-only',
-  '--check-only', '--beta', '--silent'
+  '--check-only', '--beta', '--silent',
+  '--extract', '--remove', '--no-pdf-libs'
 ]);
 
 const CLI_KNOWN_COMMANDS = new Set([
   'install', 'update', 'recover', 'live', 'watch', 'stop-watch', 'restore', 'uninstall',
   'autostart-status', 'autostart:enable', 'autostart:disable',
   'rehydrate-status', 'rehydrate:enable', 'rehydrate:disable', 'rehydrate:remove', 'rehydrate:install-python',
+  'pdf-check', 'pdf-guard:status', 'pdf-guard-status', 'pdf-guard:enable', 'pdf-guard:disable',
   'status', 'check', 'health'
 ]);
 
-const CLI_POS_ARG_COMMANDS = new Set();
+const CLI_POS_ARG_COMMANDS = new Set(['pdf-check']);
 
 function cmdHealth(options = {}) {
   const { runConfigHealthCheck, formatConfigHealthReport } = require('./meter-config-health');
@@ -1967,7 +1972,41 @@ function printUsage() {
   node cli.js rehydrate-status                                  检查「改善 AGY 有损压缩」状态
   node cli.js rehydrate:enable                                  开启「改善 AGY 有损压缩」(写入 hooks.json)
   node cli.js rehydrate:disable                                 停用「改善 AGY 有损压缩」
-  node cli.js rehydrate:remove                                  卸载移除「改善 AGY 有损压缩」`);
+  node cli.js rehydrate:remove                                  卸载移除「改善 AGY 有损压缩」
+  node cli.js pdf-check <pdfPath> [--pages 1-5] [--extract] [--json]  大 PDF 风险预检与无损按页切片
+  node cli.js pdf-guard:status [--json]                         查看 PDF 读取保护 Hook (PreToolUse) 状态
+  node cli.js pdf-guard:enable [--json]                         开启 PDF 读取保护 Hook (仅操作 pdf-read-guard)
+  node cli.js pdf-guard:disable [--remove] [--json]             停用或移除 PDF 读取保护 Hook`);
+}
+
+function getCliFlagValue(args = [], flagName) {
+  for (let i = 0; i < args.length; i++) {
+    const a = String(args[i] ?? '');
+    if (a === flagName) {
+      return i + 1 < args.length ? args[i + 1] : null;
+    }
+    if (CLI_VALUE_FLAGS.has(a)) i++;
+  }
+  return null;
+}
+
+function extractCliPositionalArg(args = [], expectedCmd = null) {
+  let seenCmd = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = String(args[i] ?? '');
+    if (a.startsWith('-')) {
+      if (CLI_VALUE_FLAGS.has(a)) i++;
+      continue;
+    }
+    if (!seenCmd) {
+      if (!expectedCmd || a.toLowerCase() === expectedCmd) {
+        seenCmd = true;
+        continue;
+      }
+    }
+    return a;
+  }
+  return null;
 }
 
 /**
@@ -2312,6 +2351,85 @@ async function main() {
     const res = await installPythonRuntimeAsync();
     if (!res.ok) throw new Error(res.error);
     console.log(`✅ Python 运行环境就绪: Python ${res.python?.version || '3.10+'} (${res.python?.executable || res.python?.command || ''})`);
+  } else if (cmd === 'pdf-check') {
+    const { checkPdf, formatPdfCheckReport } = require('./meter-pdf-guard');
+    const pdfTarget = extractCliPositionalArg(args, 'pdf-check');
+    const wantJson = args.includes('--json');
+    if (!pdfTarget) {
+      const errMsg = '请指定要检查的 PDF 文件路径，例如: node cli.js pdf-check <pdfPath> [--pages 1-5] [--extract] [--json]';
+      if (wantJson) console.log(JSON.stringify({ ok: false, error: errMsg }, null, 2));
+      else console.error(`❌ ${errMsg}`);
+      process.exitCode = 1;
+      return;
+    }
+    const pagesSpec = getCliFlagValue(args, '--pages');
+    const outDir = getCliFlagValue(args, '--out-dir');
+    const refsRaw = getCliFlagValue(args, '--refs');
+    const accBytesRaw = getCliFlagValue(args, '--accumulated-bytes');
+    const accPagesRaw = getCliFlagValue(args, '--accumulated-pages');
+    const warnMbRaw = getCliFlagValue(args, '--warn-mb');
+    const highRiskMbRaw = getCliFlagValue(args, '--high-risk-mb');
+    const warnPagesRaw = getCliFlagValue(args, '--warn-pages');
+    const highRiskPagesRaw = getCliFlagValue(args, '--high-risk-pages');
+
+    const res = checkPdf(pdfTarget, {
+      pages: pagesSpec || undefined,
+      extract: args.includes('--extract'),
+      outDir: outDir || undefined,
+      noPdfLibs: args.includes('--no-pdf-libs'),
+      accumulatedRefs: refsRaw ? Number(refsRaw) : undefined,
+      accumulatedBytes: accBytesRaw ? Number(accBytesRaw) : undefined,
+      accumulatedPages: accPagesRaw ? Number(accPagesRaw) : undefined,
+      thresholds: {
+        ...(warnMbRaw ? { warnMb: Number(warnMbRaw) } : {}),
+        ...(highRiskMbRaw ? { highRiskMb: Number(highRiskMbRaw) } : {}),
+        ...(warnPagesRaw ? { warnPages: Number(warnPagesRaw) } : {}),
+        ...(highRiskPagesRaw ? { highRiskPages: Number(highRiskPagesRaw) } : {})
+      }
+    });
+    if (wantJson) {
+      console.log(JSON.stringify(res, null, 2));
+    } else {
+      console.log(formatPdfCheckReport(res));
+    }
+    if (!res.ok) process.exitCode = 1;
+  } else if (cmd === 'pdf-guard:status' || cmd === 'pdf-guard-status') {
+    const { getPdfGuardStatus, formatPdfGuardStatus } = require('./meter-pdf-guard');
+    const configDir = getCliFlagValue(args, '--config-dir');
+    const wantJson = args.includes('--json');
+    const st = getPdfGuardStatus(configDir ? { configDir } : {});
+    if (wantJson) console.log(JSON.stringify(st, null, 2));
+    else console.log(formatPdfGuardStatus(st));
+    if (!st.ok) process.exitCode = 1;
+  } else if (cmd === 'pdf-guard:enable') {
+    const { enablePdfGuard, formatPdfGuardStatus } = require('./meter-pdf-guard');
+    const configDir = getCliFlagValue(args, '--config-dir');
+    const wantJson = args.includes('--json');
+    const res = enablePdfGuard(configDir ? { configDir } : {});
+    if (wantJson) {
+      console.log(JSON.stringify(res, null, 2));
+    } else if (res.ok) {
+      console.log('✅ 已开启 PDF 读取保护 Hook (pdf-read-guard / PreToolUse)！');
+      console.log(formatPdfGuardStatus(res.status));
+    } else {
+      console.error(`❌ 开启失败: ${res.error}`);
+    }
+    if (!res.ok) process.exitCode = 1;
+  } else if (cmd === 'pdf-guard:disable') {
+    const { disablePdfGuard, formatPdfGuardStatus } = require('./meter-pdf-guard');
+    const configDir = getCliFlagValue(args, '--config-dir');
+    const wantJson = args.includes('--json');
+    const remove = args.includes('--remove');
+    const res = disablePdfGuard({ ...(configDir ? { configDir } : {}), remove });
+    if (wantJson) {
+      console.log(JSON.stringify(res, null, 2));
+    } else if (res.ok) {
+      console.log(remove ? '🗑️ 已移除 PDF 读取保护 Hook (pdf-read-guard)！' : '⏸️ 已停用 PDF 读取保护 Hook (pdf-read-guard)！');
+      console.log(formatPdfGuardStatus(res.status));
+    } else {
+      console.error(`❌ 停用失败: ${res.error}`);
+    }
+    if (!res.ok) process.exitCode = 1;
   } else if (cmd === 'status') {
     await cmdStatus(customPath, cdpOptions);
   } else if (cmd === 'check') {
