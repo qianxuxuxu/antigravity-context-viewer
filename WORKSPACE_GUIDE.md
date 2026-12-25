@@ -6,7 +6,7 @@
 
 ## 快速索引
 
-- **全部 18 个独立功能项目与归属文件清单**：请看 **[FEATURES_CATALOG.md](./FEATURES_CATALOG.md)**
+- **全部 19 个独立功能项目与归属文件清单（含待开发项目 19）**：请看 **[FEATURES_CATALOG.md](./FEATURES_CATALOG.md)**
 - **Agent 开发与构建护栏**：请看 **[AGENTS.md](./AGENTS.md)**
 
 ## 多对话分工使用建议

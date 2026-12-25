@@ -109,6 +109,17 @@
 - **涉及文件**：`install.js`、`restore.js`、`cli.js`、`asar-engine.js`、`host-recovery.js`、`live-host.js`、`autostart.js`、`setup-windows.ps1`、`setup-mac.sh`、`launch-agy-silent.vbs`（本机专用）。
 - **独立性**：基础设施层，改动前建议先跑 `node cli.js check` 与 `setup-windows.ps1 -DryRun`。
 
+### 项目 19（待开发新功能）：历史会话阅读位置记忆与自动恢复（Scroll Position Memory）
+- **做什么**：切换回之前看过的历史会话窗口时，自动滚回上次离开时正在阅读的位置，而不是被 Antigravity 默认强行拉回对话最底部。
+- **核心设计要求**：
+  1. 按会话 ID（route / cascadeId）持久化保存滚动状态（`scrollTop`、`scrollHeight`、可见区顶部消息锚点、`wasAtBottom`、`updatedAt`）到 `localStorage`（设 LRU 上限如最近 200 个会话，防止膨胀）。
+  2. 离开时若原本就在最底部（`wasAtBottom = true`），切回时保持底部，不干扰正在流式输出的新消息。
+  3. 离开时停在历史中间某处，切回后等待聊天列表 DOM 渲染稳定（处理异步加载/高度增长）再恢复一次，尽量用消息锚点 + `scrollTop` 双重兜底定位。
+  4. 一旦检测到用户手动 `wheel` / `pointerdown` / 键盘翻页，立即中止当次恢复，绝不与用户抢滚动条。
+  5. 独立开关可放在设置页外观区（默认开启），并支持零耦合删改。
+- **规划归属文件**：建议新建独立模块 `src/renderer/scroll-memory.js`（由 `scripts/build-renderer.js` 合入渲染包，并在 `src/renderer/main.js` 仅做极薄初始化与路由变更通知），配套独立单元测试 `meter-scroll-memory.test.js`。
+- **独立性**：纯前端独立模块，零二进制改动、不影响计价/采集/热力图及其他任何项目。
+
 ---
 
 ## 三、已永久移除项（勿误恢复）
