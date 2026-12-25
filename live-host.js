@@ -38,6 +38,7 @@ const ALLOWED_ROUTES = [
   '/rehydrate-disable',
   '/rehydrate-restore',
   '/rehydrate-install-python',
+  '/config-health',
   '/check-update',
   '/apply-update',
   '/sync-pricing',
@@ -56,6 +57,7 @@ const LIVE_CAPABILITIES = {
   recordCalls: true,
   settings: true,
   rehydrate: true,
+  configHealth: true,
   checkUpdate: true,
   applyUpdate: true,
   restartHost: false,
@@ -195,6 +197,23 @@ function createLiveRequestHandler({ api, secret, getAllowedOrigins = null, onShu
           const result = await installPythonRuntimeAsync(sanitizeRehydrateRendererOptions(request, 'install-python'));
           res.setHeader('Content-Type', 'application/json');
           res.end(JSON.stringify(result));
+          return;
+        }
+        if (req.url === '/config-health') {
+          const {
+            runConfigHealthCheckAsync,
+            sanitizeConfigHealthRendererOptions
+          } = require('./meter-config-health');
+          const data = await runConfigHealthCheckAsync(sanitizeConfigHealthRendererOptions(request));
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({
+            ok: true,
+            data: {
+              ...data,
+              backendVersion: PROJECT_VERSION,
+              backendSource: 'live-host'
+            }
+          }));
           return;
         }
         if (req.url === '/runtime-info') {

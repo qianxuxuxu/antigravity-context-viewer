@@ -49,6 +49,7 @@ const MAIN_CAPABILITIES = {
   recordCalls: true,
   settings: true,
   rehydrate: true,
+  configHealth: true,
   checkUpdate: true,
   applyUpdate: true,
   restartHost: true,
@@ -531,6 +532,28 @@ function registerMeterIpcHandlers(ipcMain) {
     if (!url) throw new Error('仅允许本机主聊天窗口');
     try {
       return await syncPricingCatalogAsync({ force: opts?.force !== false });
+    } catch (e) {
+      return { ok: false, error: e.message };
+    }
+  });
+
+  ipcMain.handle('context-meter:config-health', async (event, options) => {
+    const url = isLocalMainFrameSender(event);
+    if (!url) throw new Error('仅允许本机主聊天窗口');
+    try {
+      const {
+        runConfigHealthCheckAsync,
+        sanitizeConfigHealthRendererOptions
+      } = require('./meter-config-health');
+      const data = await runConfigHealthCheckAsync(sanitizeConfigHealthRendererOptions(options));
+      return {
+        ok: true,
+        data: {
+          ...data,
+          backendVersion: PROJECT_VERSION,
+          backendSource: 'electron-ipc'
+        }
+      };
     } catch (e) {
       return { ok: false, error: e.message };
     }
