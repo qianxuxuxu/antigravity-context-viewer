@@ -144,14 +144,33 @@
     return /^[a-z][a-z0-9.-]{1,24}$/.test(first) ? first : '';
   }
 
+  const LINEAGE_STOPWORDS = new Set([
+    'the', 'a', 'an', 'our', 'your', 'this', 'that', 'these', 'those', 'it', 'its',
+    'fast', 'faster', 'fastest', 'speed', 'efficiency', 'routine', 'step', 'steps',
+    'model', 'models', 'task', 'tasks', 'code', 'coding', 'default', 'other', 'more',
+    'all', 'any', 'some', 'most', 'new', 'next', 'legacy', 'previous', 'current',
+    'google', 'gemini', 'claude', 'openai', 'anthropic', 'antigravity', 'orchestrator',
+    'pro', 'flash', 'lite', 'high', 'low', 'medium', 'xhigh', 'minimal', 'thinking',
+    'preview', 'standard', 'extended', 'reasoning', 'agent', 'agents', 'user', 'users'
+  ]);
+
+  function isValidLineageCodename(rawWord) {
+    if (!rawWord || typeof rawWord !== 'string') return false;
+    const lower = rawWord.trim().toLowerCase();
+    if (!/^[a-z][a-z0-9.-]{1,24}$/.test(lower)) return false;
+    if (LINEAGE_STOPWORDS.has(lower)) return false;
+    return true;
+  }
+
   function registerLineageFromNotice(sourceName, noticeText) {
     const txt = String(noticeText || '').trim();
     if (!txt) return false;
     let changed = false;
     const srcCodename = extractCodenameSlug(sourceName);
     // 例："The precursor to Helium for speed and efficiency" -> Helium 继承 Hydrogen (fast/executor)
-    const mPrecursor = txt.match(/\b(?:precursor|predecessor)\s+to\s+([A-Z][A-Za-z0-9.-]{1,24})\b/i);
-    if (mPrecursor && srcCodename) {
+    // 严格要求目标代号首字母大写（去掉全局 /i 防止吞并 "to the" / "to faster" 等普通英文词）
+    const mPrecursor = txt.match(/\b(?:[Pp]recursor|[Pp]redecessor)\s+to\s+([A-Z][A-Za-z0-9.-]{1,24})\b/);
+    if (mPrecursor && srcCodename && isValidLineageCodename(mPrecursor[1])) {
       const succ = mPrecursor[1].toLowerCase();
       if (succ !== srcCodename) {
         const prev = DYNAMIC_MODEL_LINEAGE[succ] || {};
@@ -162,8 +181,8 @@
       }
     }
     // 例："The successor to Neon..." / "replaces Argon" -> 当前模型继承目标前代
-    const mSuccessor = txt.match(/\b(?:successor\s+to|replaces|upgrade\s+from)\s+([A-Z][A-Za-z0-9.-]{1,24})\b/i);
-    if (mSuccessor && srcCodename) {
+    const mSuccessor = txt.match(/\b(?:[Ss]uccessor\s+to|[Rr]eplaces|[Uu]pgrade\s+from)\s+([A-Z][A-Za-z0-9.-]{1,24})\b/);
+    if (mSuccessor && srcCodename && isValidLineageCodename(mSuccessor[1])) {
       const pre = mSuccessor[1].toLowerCase();
       if (pre !== srcCodename) {
         const prev = DYNAMIC_MODEL_LINEAGE[srcCodename] || {};
@@ -174,8 +193,8 @@
       }
     }
     // 例："Neon that may offload routine steps to Helium." -> Helium 为 Orchestrator 默认执行器 (fast)
-    const mOffload = txt.match(/\boffload\b[\s\S]{0,40}\bto\s+([A-Z][A-Za-z0-9.-]{1,24})\b/i);
-    if (mOffload) {
+    const mOffload = txt.match(/\b[Oo]ffload\b[\s\S]{0,40}\bto\s+([A-Z][A-Za-z0-9.-]{1,24})\b/);
+    if (mOffload && isValidLineageCodename(mOffload[1])) {
       const execName = mOffload[1].toLowerCase();
       const prev = DYNAMIC_MODEL_LINEAGE[execName] || {};
       if (prev.role !== 'fast' || prev.isOrchestratorExecutor !== true) {
@@ -199,7 +218,7 @@
       for (const k of buildLookupKeysForModel(rawKey)) {
         if (!k) continue;
         const prev = DYNAMIC_MODEL_ALIAS_LABELS[k];
-        if (!prev || prev.label !== entry.label || prev.modelId !== entry.modelId) {
+        if (!prev || prev.label !== entry.label || prev.modelId !== entry.modelId || (entry.noticeText && prev.noticeText !== entry.noticeText)) {
           DYNAMIC_MODEL_ALIAS_LABELS[k] = {
             label: entry.label || prev?.label || '',
             modelId: entry.modelId || prev?.modelId || '',
@@ -216,7 +235,8 @@
         const lbl = String(cfg.label || cfg.displayName || '').trim();
         const mId = String(cfg.modelId || '').trim();
         const alias = String(cfg.modelOrAlias?.model || cfg.alias || '').trim();
-        const noticeText = String(cfg.noticeText || cfg.notice?.text || cfg.badgeText || cfg.description || '').trim();
+        const noticeFromField = typeof cfg.notice === 'string' ? cfg.notice : (cfg.notice?.text || '');
+        const noticeText = String(cfg.noticeText || noticeFromField || cfg.clientNotice || cfg.badgeText || cfg.description || '').trim();
         const hasCleanLabel = lbl && !/^model_placeholder_/i.test(lbl) && !/^placeholder[-_]/i.test(lbl);
         const hasCleanId = mId && !/^model_placeholder_/i.test(mId) && !/^placeholder[-_]/i.test(mId);
         if (hasCleanLabel || hasCleanId) {
@@ -337,21 +357,22 @@
     }
     const s = expanded.join(' ').toLowerCase().trim();
     if (!s) return 'unknown';
-    if (s.includes('carbon') || s.includes('gemini-4-carbon') || s.includes('m670')) {
+    if (s.includes('carbon') || s.includes('gemini-4-carbon') || s.includes('m670') || s.includes('m667')) {
       return 'gemini-4-carbon';
     }
-    // 优先匹配 Argon / Orchestrator (Argon)，允许裸 gemini-pro-orchestrator 与已知变体但不吞并未知后缀
-    if (s.includes('argon') || s.includes('gemini-4-argon') || s.includes('m668') || /\bgemini-pro-orchestrator(?:-(?:argon|g1(?:-pro)?))?(?![a-z0-9-])/.test(s)) {
-      return 'gemini-4-argon';
-    }
-    if (s.includes('neon') || s.includes('gemini-4-neon')) {
+    // 显式 Neon / Helium / Hydrogen 必须优先于裸 gemini-pro-orchestrator 匹配，避免 Orchestrator (Neon) 被劫持到 Argon 池
+    if (s.includes('neon') || s.includes('gemini-4-neon') || /\bm537\b/.test(s)) {
       return 'gemini-4-neon';
     }
     if (s.includes('helium') || s.includes('gemini-helium') || /\bgemini[-_ ]?(?:4[-_ ]?)?he\b/.test(s)) {
       return 'gemini-helium';
     }
-    if (s.includes('hydrogen') || s.includes('gemini-4-hydrogen')) {
+    if (s.includes('hydrogen') || s.includes('gemini-4-hydrogen') || s.includes('worker-agy') || /\bm669\b/.test(s)) {
       return 'gemini-4-hydrogen';
+    }
+    // 其次匹配 Argon / Orchestrator (Argon)，允许裸 gemini-pro-orchestrator 与已知变体但不吞并未知后缀
+    if (s.includes('argon') || s.includes('gemini-4-argon') || s.includes('m668') || s.includes('m681') || /\bgemini-pro-orchestrator(?:-(?:argon|g1(?:-pro)?))?(?![a-z0-9-])/.test(s)) {
+      return 'gemini-4-argon';
     }
     if (s.includes('flash') || s.includes('gemini-3.8-flash') || s.includes('gemini-3-flash') || s.includes('gemini-2.5-flash')) {
       return 'gemini-3.8-flash';
@@ -972,7 +993,7 @@
       ttftRatio: (ttft !== null && duration !== null && duration > 0) ? Number(Math.min(100, Math.max(0, (ttft / duration) * 100)).toFixed(1)) : null,
       outputTokens: output ?? 0,
       thinkingTokens: thinking ?? 0,
-      responseTokens: responseTokens ?? (output ?? 0),
+      responseTokens: responseTokens ?? (output != null ? Math.max(0, output - Math.min(output, thinking || 0)) : 0),
       totalInputTokens: speedInputTokens,
       eScore: speedExp.score,
       eGrade: speedExp.grade,
@@ -2545,71 +2566,123 @@
   // 来源: https://ai.google.dev/gemini-api/docs/pricing , https://aistudio.google.com/docs/pricing
   //       https://blog.google/innovation-and-ai/models-and-research/gemini-models/introducing-gemini-4-hydrogen/
   //       https://platform.claude.com/docs/en/about-claude/pricing
-  // 核对日期: 2026-11-16 (合入 PR #9，保留并校验 Gemini 4 Argon / Carbon / Hydrogen 与 Claude 5.5 官方公开费率)
+  // 核对日期: 2026-12-25 (含 Gemini 4 全系 2027-01-12 缓存写入 1.25x、Claude 5.5 5m 1.25x / 1h 2x 缓存写入、3.8 Flash 2027-01-01 恢复正价)
   const GEMINI_PRICING_TABLE = {
     'gemini-3.8-flash': [
       {
         effectiveTo: '2026-12-31',
+        isPromoSegment: true,
         inputPerMillion: 0.75,
         outputPerMillion: 3.75,
-        cacheReadPerMillion: 0.075
+        cacheReadPerMillion: 0.075,
+        cacheWritePerMillion: 0.75
       },
       {
         effectiveFrom: '2027-01-01',
         inputPerMillion: 1.50,
         outputPerMillion: 7.50,
-        cacheReadPerMillion: 0.15
+        cacheReadPerMillion: 0.15,
+        cacheWritePerMillion: 1.50
       }
     ],
     'gemini-4-hydrogen': [
       {
+        effectiveTo: '2027-01-11',
         inputPerMillion: 1.50,
         outputPerMillion: 7.50,
-        cacheReadPerMillion: 0.075
+        cacheReadPerMillion: 0.075,
+        cacheWritePerMillion: 1.50
+      },
+      {
+        effectiveFrom: '2027-01-12',
+        inputPerMillion: 1.50,
+        outputPerMillion: 7.50,
+        cacheReadPerMillion: 0.075,
+        cacheWritePerMillion: 1.875
       }
     ],
-    // Gemini Helium 官方定价（Hydrogen 继任者：$1.50 / $7.50 / $0.075 per 1M tokens，与 models.dev / LiteLLM 一致）
+    // Gemini Helium 官方定价（Hydrogen 继任者：$1.50 / $7.50 / $0.075 per 1M tokens；2027-01-12 起缓存写入 1.25× = $1.875）
     'gemini-helium': [
       {
+        effectiveTo: '2027-01-11',
         inputPerMillion: 1.50,
         outputPerMillion: 7.50,
-        cacheReadPerMillion: 0.075
+        cacheReadPerMillion: 0.075,
+        cacheWritePerMillion: 1.50
+      },
+      {
+        effectiveFrom: '2027-01-12',
+        inputPerMillion: 1.50,
+        outputPerMillion: 7.50,
+        cacheReadPerMillion: 0.075,
+        cacheWritePerMillion: 1.875
       }
     ],
-    // Gemini 4 Neon 参考定价（来源：Google Gemini API 官方定价表，2026-11-18 生效：$3.00 / $15.00 / $0.15 per 1M tokens；保持内置表优先级高于单点动态价格）
+    // Gemini 4 Neon 官方定价（$3.00 / $15.00 / $0.15 per 1M tokens；2027-01-12 起缓存写入 1.25× = $3.75）
     'gemini-4-neon': [
       {
+        effectiveTo: '2027-01-11',
         inputPerMillion: 3.00,
         outputPerMillion: 15.00,
-        cacheReadPerMillion: 0.15
+        cacheReadPerMillion: 0.15,
+        cacheWritePerMillion: 3.00
+      },
+      {
+        effectiveFrom: '2027-01-12',
+        inputPerMillion: 3.00,
+        outputPerMillion: 15.00,
+        cacheReadPerMillion: 0.15,
+        cacheWritePerMillion: 3.75
       }
     ],
     'gemini-4-carbon': [
       {
         effectiveTo: '2026-11-30',
+        isPromoSegment: true,
         inputPerMillion: 2.00,
         outputPerMillion: 10.00,
-        cacheReadPerMillion: 0.10
+        cacheReadPerMillion: 0.10,
+        cacheWritePerMillion: 2.00
       },
       {
         effectiveFrom: '2026-12-01',
+        effectiveTo: '2027-01-11',
         inputPerMillion: 4.00,
         outputPerMillion: 20.00,
-        cacheReadPerMillion: 0.20
+        cacheReadPerMillion: 0.20,
+        cacheWritePerMillion: 4.00
+      },
+      {
+        effectiveFrom: '2027-01-12',
+        inputPerMillion: 4.00,
+        outputPerMillion: 20.00,
+        cacheReadPerMillion: 0.20,
+        cacheWritePerMillion: 5.00
       }
     ],
     'gemini-4-argon': [
       {
         effectiveTo: '2026-11-30',
+        isPromoSegment: true,
         inputPerMillion: 2.00,
         outputPerMillion: 10.00,
-        cacheReadPerMillion: 0.10
+        cacheReadPerMillion: 0.10,
+        cacheWritePerMillion: 2.00
       },
       {
         effectiveFrom: '2026-12-01',
+        effectiveTo: '2027-01-11',
         inputPerMillion: 4.00,
         outputPerMillion: 20.00,
-        cacheReadPerMillion: 0.20
+        cacheReadPerMillion: 0.20,
+        cacheWritePerMillion: 4.00
+      },
+      {
+        effectiveFrom: '2027-01-12',
+        inputPerMillion: 4.00,
+        outputPerMillion: 20.00,
+        cacheReadPerMillion: 0.20,
+        cacheWritePerMillion: 5.00
       }
     ],
     'gemini-3.1-pro-preview': [
@@ -2651,14 +2724,27 @@
       {
         inputPerMillion: 4.00,
         outputPerMillion: 20.00,
-        cacheReadPerMillion: 0.20
+        cacheReadPerMillion: 0.20,
+        cacheWritePerMillion: 5.00,
+        cacheWrite1hPerMillion: 8.00
       }
     ],
     'claude-sonnet-5-5': [
       {
         inputPerMillion: 2.00,
         outputPerMillion: 10.00,
-        cacheReadPerMillion: 0.10
+        cacheReadPerMillion: 0.10,
+        cacheWritePerMillion: 2.50,
+        cacheWrite1hPerMillion: 4.00
+      }
+    ],
+    'claude-haiku-5-5': [
+      {
+        inputPerMillion: 0.80,
+        outputPerMillion: 4.00,
+        cacheReadPerMillion: 0.04,
+        cacheWritePerMillion: 1.00,
+        cacheWrite1hPerMillion: 1.60
       }
     ]
   };
@@ -2690,12 +2776,19 @@
       if (inp === null || outp === null) continue;
       const rawCache = r.cacheReadPerMillion ?? r.cacheRead ?? r.cache_read;
       const cacheRead = rawCache != null ? roundPricingNum(rawCache) : 0;
+      const rawCacheWrite = r.cacheWritePerMillion ?? r.cacheWrite ?? r.cache_write ?? r.cacheCreationPerMillion;
+      const cacheWrite = rawCacheWrite != null ? roundPricingNum(rawCacheWrite) : null;
+      const rawCacheWrite1h = r.cacheWrite1hPerMillion ?? r.cacheWrite1h ?? r.cache_write_1h;
+      const cacheWrite1h = rawCacheWrite1h != null ? roundPricingNum(rawCacheWrite1h) : null;
       const rule = {
         inputPerMillion: inp,
         outputPerMillion: outp,
         cacheReadPerMillion: cacheRead !== null ? cacheRead : 0
       };
+      if (cacheWrite !== null) rule.cacheWritePerMillion = cacheWrite;
+      if (cacheWrite1h !== null) rule.cacheWrite1hPerMillion = cacheWrite1h;
       if (rawCache == null) rule._cacheMissing = true;
+      if (r.isPromoSegment === true) rule.isPromoSegment = true;
       if (Number.isFinite(Number(r.minPromptTokens)) && Number(r.minPromptTokens) > 0) {
         rule.minPromptTokens = Number(r.minPromptTokens);
       }
@@ -2718,6 +2811,8 @@
     let s = rawKey.trim().toLowerCase();
     // 剥离尾部括号档位/思考标记，例如 "Gemini 4 Neon (XHigh)" -> "gemini 4 neon"
     s = s.replace(/\s*\((?:low|medium|high|xhigh|minimal|thinking|extended|preview)\)\s*$/i, '').trim();
+    // 剥离多段云厂商区域前缀（例如 vertex_ai/us/gemini-4-neon、vertex_ai/global/claude-sonnet-5-5）
+    s = s.replace(/^(?:vertex_ai|google-vertex|vertex)\/(?:us|eu|europe|asia|global|us-[a-z0-9-]+|europe-[a-z0-9-]+|asia-[a-z0-9-]+)\//i, '');
     // 剥离常见厂商/路由前缀
     s = s.replace(/^(?:models|google|gemini|vertex_ai|vertex|google-vertex|anthropic|openai|xai|deepseek|mistral|alibaba|qwen|zhipu|moonshotai)\//i, '');
     s = s.replace(/^model_/, '');
@@ -2743,6 +2838,8 @@
         if (baseIn === null || baseOut === null) continue;
         const hasCache = item.cost.cache_read != null && roundPricingNum(item.cost.cache_read) !== null;
         const baseCache = hasCache ? roundPricingNum(item.cost.cache_read) : 0;
+        const baseCacheWrite = item.cost.cache_write != null ? roundPricingNum(item.cost.cache_write) : null;
+        const baseCacheWrite1h = item.cost.cache_write_1h != null ? roundPricingNum(item.cost.cache_write_1h) : null;
         const rules = [];
         const over200 = item.cost.context_over_200k;
         if (over200 && typeof over200 === 'object' && roundPricingNum(over200.input) !== null && roundPricingNum(over200.output) !== null) {
@@ -2751,26 +2848,34 @@
             inputPerMillion: baseIn,
             outputPerMillion: baseOut,
             cacheReadPerMillion: baseCache,
+            ...(baseCacheWrite !== null ? { cacheWritePerMillion: baseCacheWrite } : {}),
+            ...(baseCacheWrite1h !== null ? { cacheWrite1hPerMillion: baseCacheWrite1h } : {}),
             ...(hasCache ? {} : { _cacheMissing: true })
           });
           const hiCache = over200.cache_read != null ? roundPricingNum(over200.cache_read) : baseCache;
+          const hiCacheWrite = over200.cache_write != null ? roundPricingNum(over200.cache_write) : baseCacheWrite;
+          const hiCacheWrite1h = over200.cache_write_1h != null ? roundPricingNum(over200.cache_write_1h) : baseCacheWrite1h;
           rules.push({
             minPromptTokens: 200001,
             inputPerMillion: roundPricingNum(over200.input),
             outputPerMillion: roundPricingNum(over200.output),
-            cacheReadPerMillion: hiCache !== null ? hiCache : 0
+            cacheReadPerMillion: hiCache !== null ? hiCache : 0,
+            ...(hiCacheWrite !== null ? { cacheWritePerMillion: hiCacheWrite } : {}),
+            ...(hiCacheWrite1h !== null ? { cacheWrite1hPerMillion: hiCacheWrite1h } : {})
           });
         } else {
           rules.push({
             inputPerMillion: baseIn,
             outputPerMillion: baseOut,
             cacheReadPerMillion: baseCache,
+            ...(baseCacheWrite !== null ? { cacheWritePerMillion: baseCacheWrite } : {}),
+            ...(baseCacheWrite1h !== null ? { cacheWrite1hPerMillion: baseCacheWrite1h } : {}),
             ...(hasCache ? {} : { _cacheMissing: true })
           });
         }
         if (!models[key]) {
           models[key] = rules;
-        } else if (models[key][0]?._cacheMissing && hasCache) {
+        } else if ((models[key][0]?._cacheMissing && hasCache) || (models[key][0]?.cacheWritePerMillion == null && baseCacheWrite !== null)) {
           models[key] = rules;
         }
       }
@@ -2807,6 +2912,14 @@
       const rawCacheTok = item.cache_read_input_token_cost;
       const hasCache = rawCacheTok != null && Number.isFinite(Number(rawCacheTok)) && Number(rawCacheTok) >= 0;
       const cacheM = hasCache ? roundPricingNum(Number(rawCacheTok) * 1e6) : 0;
+      const rawCacheWriteTok = item.cache_creation_input_token_cost;
+      const cacheWriteM = (rawCacheWriteTok != null && Number.isFinite(Number(rawCacheWriteTok)) && Number(rawCacheWriteTok) >= 0)
+        ? roundPricingNum(Number(rawCacheWriteTok) * 1e6)
+        : null;
+      const rawCacheWrite1hTok = item.cache_creation_input_token_cost_above_1hr;
+      const cacheWrite1hM = (rawCacheWrite1hTok != null && Number.isFinite(Number(rawCacheWrite1hTok)) && Number(rawCacheWrite1hTok) >= 0)
+        ? roundPricingNum(Number(rawCacheWrite1hTok) * 1e6)
+        : null;
 
       const hiInTok = Number(item.input_cost_per_token_above_200k_tokens);
       const hiOutTok = Number(item.output_cost_per_token_above_200k_tokens);
@@ -2815,24 +2928,32 @@
       if (hasOver200) {
         const hiCacheTok = Number(item.cache_read_input_token_cost_above_200k_tokens);
         const hiCacheM = (Number.isFinite(hiCacheTok) && hiCacheTok >= 0) ? roundPricingNum(hiCacheTok * 1e6) : cacheM;
+        const hiCacheWriteTok = Number(item.cache_creation_input_token_cost_above_200k_tokens);
+        const hiCacheWriteM = (Number.isFinite(hiCacheWriteTok) && hiCacheWriteTok >= 0) ? roundPricingNum(hiCacheWriteTok * 1e6) : cacheWriteM;
         rules.push({
           maxPromptTokens: 200000,
           inputPerMillion: inpM,
           outputPerMillion: outM,
           cacheReadPerMillion: cacheM,
+          ...(cacheWriteM !== null ? { cacheWritePerMillion: cacheWriteM } : {}),
+          ...(cacheWrite1hM !== null ? { cacheWrite1hPerMillion: cacheWrite1hM } : {}),
           ...(hasCache ? {} : { _cacheMissing: true })
         });
         rules.push({
           minPromptTokens: 200001,
           inputPerMillion: roundPricingNum(hiInTok * 1e6),
           outputPerMillion: roundPricingNum(hiOutTok * 1e6),
-          cacheReadPerMillion: hiCacheM
+          cacheReadPerMillion: hiCacheM,
+          ...(hiCacheWriteM !== null ? { cacheWritePerMillion: hiCacheWriteM } : {}),
+          ...(cacheWrite1hM !== null ? { cacheWrite1hPerMillion: cacheWrite1hM } : {})
         });
       } else {
         rules.push({
           inputPerMillion: inpM,
           outputPerMillion: outM,
           cacheReadPerMillion: cacheM,
+          ...(cacheWriteM !== null ? { cacheWritePerMillion: cacheWriteM } : {}),
+          ...(cacheWrite1hM !== null ? { cacheWrite1hPerMillion: cacheWrite1hM } : {}),
           ...(hasCache ? {} : { _cacheMissing: true })
         });
       }
@@ -2840,6 +2961,7 @@
       const shouldReplace = prevRank === undefined
         || rank < prevRank
         || (rank === prevRank && models[key]?.[0]?._cacheMissing && hasCache)
+        || (rank === prevRank && models[key]?.[0]?.cacheWritePerMillion == null && cacheWriteM !== null)
         || (rank === prevRank && rules.length > (models[key]?.length || 0));
       if (shouldReplace) {
         chosenRank[key] = rank;
@@ -3253,20 +3375,42 @@
         if (!merged[key]) {
           merged[key] = rules;
         } else {
-          // 若主源缺 cache_read 或缺 200K 阶梯而备源更完整，则定向补齐
+          // 若主源缺 cache_read / cache_write 或缺 200K 阶梯而备源更完整，则定向补齐
           const existing = merged[key];
-          if (existing[0]?._cacheMissing && !rules[0]?._cacheMissing) {
+          if (existing.length === 1 && rules.length > 1 && existing[0].inputPerMillion === rules[0].inputPerMillion) {
+            merged[key] = rules;
+          } else {
             merged[key] = existing.map((er, idx) => {
               const fb = rules[idx] || rules[0];
-              if (!er._cacheMissing || !fb) return er;
-              const copy = { ...er, cacheReadPerMillion: fb.cacheReadPerMillion };
-              delete copy._cacheMissing;
+              if (!fb) return er;
+              const copy = { ...er };
+              if (copy._cacheMissing && !fb._cacheMissing) {
+                copy.cacheReadPerMillion = fb.cacheReadPerMillion;
+                delete copy._cacheMissing;
+              }
+              if (copy.cacheWritePerMillion == null && fb.cacheWritePerMillion != null) {
+                copy.cacheWritePerMillion = fb.cacheWritePerMillion;
+              }
+              if (copy.cacheWrite1hPerMillion == null && fb.cacheWrite1hPerMillion != null) {
+                copy.cacheWrite1hPerMillion = fb.cacheWrite1hPerMillion;
+              }
               return copy;
             });
-          } else if (existing.length === 1 && rules.length > 1 && existing[0].inputPerMillion === rules[0].inputPerMillion) {
-            merged[key] = rules;
           }
         }
+      }
+    }
+    // 为带 8 位发布日期后缀的模型自动生成无日期别名（如 claude-sonnet-5-5-20261115 -> claude-sonnet-5-5，最新日期优先）
+    const datelessBestDate = Object.create(null);
+    for (const key of Object.keys(merged)) {
+      const m = key.match(/^(.+)-(\d{8})$/);
+      if (!m) continue;
+      const baseKey = m[1];
+      const dateStamp = m[2];
+      if (merged[baseKey] && !datelessBestDate[baseKey]) continue;
+      if (!datelessBestDate[baseKey] || dateStamp > datelessBestDate[baseKey]) {
+        datelessBestDate[baseKey] = dateStamp;
+        merged[baseKey] = merged[key].map(r => ({ ...r }));
       }
     }
     // 清理内部临时标记
@@ -3352,7 +3496,9 @@
       for (const lk of buildLookupKeysForModel(raw)) {
         const dyn = DYNAMIC_MODEL_ALIAS_LABELS[lk];
         if (dyn && (dyn.modelId || dyn.label)) {
-          expandedRaw = dyn.modelId || dyn.label;
+          const mid = String(dyn.modelId || '').trim();
+          const lbl = String(dyn.label || '').trim();
+          expandedRaw = (mid && !/^gemini-pro-orchestrator$/i.test(mid)) ? mid : (lbl || mid);
           break;
         }
       }
@@ -3388,9 +3534,54 @@
     return null;
   }
 
-  function getEffectivePricingRules(modelKey) {
+  function getTodayLocalDateStr() {
+    return formatLocalDateStr(new Date());
+  }
+
+  function getEffectivePricingRules(modelKey, reqDate = null) {
     if (!modelKey) return null;
-    return CUSTOM_PRICING_TABLE[modelKey] || GEMINI_PRICING_TABLE[modelKey] || DYNAMIC_PRICING_TABLE[modelKey] || null;
+    if (CUSTOM_PRICING_TABLE[modelKey]) return CUSTOM_PRICING_TABLE[modelKey];
+    const builtinRules = GEMINI_PRICING_TABLE[modelKey] || null;
+    const dynamicRules = DYNAMIC_PRICING_TABLE[modelKey] || null;
+    const effDate = (typeof reqDate === 'string' && /^\d{4}-\d{2}-\d{2}/.test(reqDate))
+      ? reqDate.slice(0, 10)
+      : getTodayLocalDateStr();
+
+    // 历史优惠分段（如 Carbon 2026-11-30 前 $2/$10、3.8 Flash 2026-12-31 前 $0.75/$3.75）优先保留内置分段价，不被现行单点在线价倒灌覆盖
+    if (builtinRules && builtinRules.length) {
+      const promoMatches = builtinRules.filter((r) => {
+        if (!r || !r.isPromoSegment || !r.effectiveTo) return false;
+        if (effDate > r.effectiveTo) return false;
+        if (r.effectiveFrom && effDate < r.effectiveFrom) return false;
+        return true;
+      });
+      if (promoMatches.length) return promoMatches;
+    }
+
+    // 现行日期：在线同步目录 (models.dev / LiteLLM) 优先于内置静态价；若在线目录缺缓存读写单价则定向回填内置同期字段
+    if (dynamicRules && dynamicRules.length) {
+      if (!builtinRules || !builtinRules.length) return dynamicRules;
+      const builtinActive = builtinRules.find((r) => {
+        if (r.effectiveTo && effDate > r.effectiveTo) return false;
+        if (r.effectiveFrom && effDate < r.effectiveFrom) return false;
+        return true;
+      }) || builtinRules[0];
+      return dynamicRules.map((dr) => {
+        const copy = { ...dr };
+        if ((copy.cacheReadPerMillion == null || copy.cacheReadPerMillion === 0) && builtinActive?.cacheReadPerMillion > 0 && copy.inputPerMillion === builtinActive.inputPerMillion) {
+          copy.cacheReadPerMillion = builtinActive.cacheReadPerMillion;
+        }
+        if (copy.cacheWritePerMillion == null && builtinActive?.cacheWritePerMillion != null && copy.inputPerMillion === builtinActive.inputPerMillion) {
+          copy.cacheWritePerMillion = builtinActive.cacheWritePerMillion;
+        }
+        if (copy.cacheWrite1hPerMillion == null && builtinActive?.cacheWrite1hPerMillion != null && copy.inputPerMillion === builtinActive.inputPerMillion) {
+          copy.cacheWrite1hPerMillion = builtinActive.cacheWrite1hPerMillion;
+        }
+        return copy;
+      });
+    }
+
+    return builtinRules;
   }
 
 
@@ -3423,7 +3614,9 @@
       for (const lk of buildLookupKeysForModel(effectiveRaw)) {
         const dyn = DYNAMIC_MODEL_ALIAS_LABELS[lk];
         if (dyn && (dyn.modelId || dyn.label)) {
-          effectiveRaw = dyn.modelId || dyn.label;
+          const mid = String(dyn.modelId || '').trim();
+          const lbl = String(dyn.label || '').trim();
+          effectiveRaw = (mid && !/^gemini-pro-orchestrator$/i.test(mid)) ? mid : (lbl || mid);
           break;
         }
       }
@@ -3447,6 +3640,7 @@
     if (str.includes('2.5-pro') || str.includes('2.5 pro')) return 'gemini-2.5-pro';
     if (/(?:opus[-_ ]5[._-]5(?![0-9]|\.[0-9]|[-_](?!20\d{6}(?![0-9]))[0-9])|5[._-]5(?![0-9]|\.[0-9]|[-_](?!20\d{6}(?![0-9]))[0-9])[-_ ]opus)/.test(str) || /(?:^|[^a-z0-9])(?:(?:model_)?placeholder[_-]?)?m(?:400|401|402|538)(?=$|[^a-z0-9])/.test(str)) return 'claude-opus-5-5';
     if (/(?:sonnet[-_ ]5[._-]5(?![0-9]|\.[0-9]|[-_](?!20\d{6}(?![0-9]))[0-9])|5[._-]5(?![0-9]|\.[0-9]|[-_](?!20\d{6}(?![0-9]))[0-9])[-_ ]sonnet)/.test(str) || /(?:^|[^a-z0-9])(?:(?:model_)?placeholder[_-]?)?m(?:403|404|405|539)(?=$|[^a-z0-9])/.test(str)) return 'claude-sonnet-5-5';
+    if (/(?:haiku[-_ ]5[._-]5(?![0-9]|\.[0-9]|[-_](?!20\d{6}(?![0-9]))[0-9])|5[._-]5(?![0-9]|\.[0-9]|[-_](?!20\d{6}(?![0-9]))[0-9])[-_ ]haiku)/.test(str)) return 'claude-haiku-5-5';
     return lookupDynamicModelKey(effectiveRaw);
   }
 
@@ -3489,7 +3683,9 @@
       for (const lk of buildLookupKeysForModel(effectiveRaw)) {
         const dyn = DYNAMIC_MODEL_ALIAS_LABELS[lk];
         if (dyn && (dyn.modelId || dyn.label)) {
-          effectiveRaw = dyn.modelId || dyn.label;
+          const mid = String(dyn.modelId || '').trim();
+          const lbl = String(dyn.label || '').trim();
+          effectiveRaw = (mid && !/^gemini-pro-orchestrator$/i.test(mid)) ? mid : (lbl || mid);
           break;
         }
       }
@@ -3516,15 +3712,18 @@
       }
     }
 
-    // 2. 查元素/同档映射表（如 gemini-krypton -> gemini-4-neon，gemini-lithium -> gemini-helium）
-    if (codename && PEER_FAMILY_EQUIVALENCE[codename]) {
-      return PEER_FAMILY_EQUIVALENCE[codename];
-    }
-    for (const [token, peerKey] of Object.entries(PEER_FAMILY_EQUIVALENCE)) {
-      if (token.length <= 2) {
-        if (new RegExp(`\\bgemini[-_ ]?(?:\\d+[-_ ]?)?${token}\\b`).test(str)) return peerKey;
-      } else if (new RegExp(`\\b${token}\\b`).test(str)) {
-        return peerKey;
+    // 2. 查元素/同档映射表（仅限非显式第三方厂商模型，防止 gpt-carbon / qwen-neon / deepseek-argon 误套 Gemini 费率）
+    const isExplicitThirdParty = /\b(?:openai|gpt|deepseek|qwen|mistral|llama|grok|xai|claude|anthropic|moonshot|kimi|glm|zhipu|minimax|cohere|command)\b/i.test(str);
+    if (!isExplicitThirdParty) {
+      if (codename && PEER_FAMILY_EQUIVALENCE[codename]) {
+        return PEER_FAMILY_EQUIVALENCE[codename];
+      }
+      for (const [token, peerKey] of Object.entries(PEER_FAMILY_EQUIVALENCE)) {
+        if (token.length <= 2) {
+          if (new RegExp(`\\bgemini[-_ ]?(?:\\d+[-_ ]?)?${token}\\b`).test(str)) return peerKey;
+        } else if (new RegExp(`\\b${token}\\b`).test(str)) {
+          return peerKey;
+        }
       }
     }
 
@@ -3537,7 +3736,7 @@
     }
     if (str.includes('claude')) {
       if (str.includes('opus')) return 'claude-opus-5-5';
-      if (str.includes('haiku')) return getEffectivePricingRules('claude-haiku-5-5') ? 'claude-haiku-5-5' : 'claude-sonnet-5-5';
+      if (str.includes('haiku')) return 'claude-haiku-5-5';
       return 'claude-sonnet-5-5';
     }
     return null;
@@ -3545,7 +3744,7 @@
 
   /**
    * 根据宿主实时模型清单 + groupedModels + 自动学到的血缘关系，自动选出当前账号最新一代各定位模型（轻量执行器 / 主力 / 重型模型），
-   * 供省钱路由顾问与周期分析自动跟着新模型升级（如 Hydrogen -> Helium -> 未来继任者、Argon -> Neon -> 未来继任者）。
+   * 供诊断与模型家族归属自动跟着新模型升级（如 Hydrogen -> Helium -> 未来继任者、Argon -> Neon -> 未来继任者）。
    */
   function resolveAutoRouteRoles(cascadeModelConfigs = [], calls = [], groupedModels = null) {
     const configs = [];
@@ -3576,7 +3775,22 @@
       availableConfigs.some(c => re.test(`${c.label || ''} ${c.modelId || ''} ${c.modelOrAlias?.model || ''} ${c.alias || ''}`)) ||
       recentCallModels.some(m => re.test(m))
     );
+    const isSlugAvailable = (slug) => {
+      if (!slug || !availableConfigs.length) return false;
+      const re = new RegExp(`\\b${slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
+      return availableConfigs.some(c => re.test(`${c.label || ''} ${c.modelId || ''} ${c.modelOrAlias?.model || ''} ${c.alias || ''}`));
+    };
     const titleCase = (slug) => slug ? slug.charAt(0).toUpperCase() + slug.slice(1) : '';
+    const pickBestLineageEntry = (entries) => {
+      if (!entries.length) return null;
+      const sorted = entries.slice().sort((a, b) => {
+        const avA = isSlugAvailable(a[0]) ? 1 : 0;
+        const avB = isSlugAvailable(b[0]) ? 1 : 0;
+        if (avA !== avB) return avB - avA;
+        return (Number(b[1]?.updatedAt) || 0) - (Number(a[1]?.updatedAt) || 0);
+      });
+      return sorted[0];
+    };
     const findLatestSuccessor = (seedSlugs) => {
       let current = null;
       const visited = new Set();
@@ -3585,9 +3799,10 @@
         for (let hop = 0; hop < 4; hop++) {
           if (visited.has(cur)) break;
           visited.add(cur);
-          const nextEntry = Object.entries(DYNAMIC_MODEL_LINEAGE).find(([k, v]) => v && v.precursor === cur && !visited.has(k));
-          if (nextEntry) {
-            cur = nextEntry[0];
+          const nextMatches = Object.entries(DYNAMIC_MODEL_LINEAGE).filter(([k, v]) => v && v.precursor === cur && !visited.has(k));
+          const bestNext = pickBestLineageEntry(nextMatches);
+          if (bestNext) {
+            cur = bestNext[0];
             current = cur;
           } else {
             break;
@@ -3597,11 +3812,12 @@
       return current;
     };
 
-    // 1. 自动寻找最新轻量/执行器模型（优先查血缘/Orchestrator offload 目标 -> Helium -> 仅在宿主明示无 Helium 只有 Hydrogen 时回退 Hydrogen）
+    // 1. 自动寻找最新轻量/执行器模型（优先查宿主当前可用且最新的 Orchestrator offload 执行器 -> 最新血缘继任者 -> Helium -> 仅在宿主明示无 Helium 只有 Hydrogen 时回退 Hydrogen）
     let fastKey = 'gemini-helium';
     let fastLabel = 'Helium';
     let fastMatchRe = /helium|hydrogen|worker/i;
-    const dynamicExecEntry = Object.entries(DYNAMIC_MODEL_LINEAGE).find(([, v]) => v && v.isOrchestratorExecutor);
+    const dynamicExecEntries = Object.entries(DYNAMIC_MODEL_LINEAGE).filter(([, v]) => v && v.isOrchestratorExecutor);
+    const dynamicExecEntry = pickBestLineageEntry(dynamicExecEntries);
     const dynamicFastSucc = findLatestSuccessor(['helium', 'hydrogen']);
     const chosenFastSlug = dynamicExecEntry ? dynamicExecEntry[0] : dynamicFastSucc;
     if (chosenFastSlug && chosenFastSlug !== 'hydrogen') {
@@ -4442,22 +4658,67 @@
     return result;
   }
 
+  const FAILED_OUTCOME_STATUSES = new Set([
+    'failed', 'error', 'network', 'network_error', 'canceled', 'cancelled',
+    'timeout', 'timed_out', 'exceeded', 'context_overflow',
+    'rate_limited', 'quota_exhausted', 'auth_error', 'service_unavailable', 'aborted'
+  ]);
+
+  function isFailedOrCanceledCall(call) {
+    if (!call || typeof call !== 'object') return false;
+    if (typeof call.error === 'string' && call.error.trim().length > 0) return true;
+    if (call.error && typeof call.error === 'object') return true;
+    const out = String(call.outcomeStatus || '').trim().toLowerCase();
+    if (out && FAILED_OUTCOME_STATUSES.has(out)) return true;
+    const st = String(call.status || '').trim().toLowerCase();
+    if (st && FAILED_OUTCOME_STATUSES.has(st)) return true;
+    return false;
+  }
+
+  function extractCacheWriteSplitTokens(req) {
+    if (!req || typeof req !== 'object') return { cacheWrite: 0, cacheWrite5m: 0, cacheWrite1h: 0 };
+    const rawTotal = Number(
+      req.cacheWriteTokens
+      ?? req.cacheCreationInputTokens
+      ?? req.cache_creation_input_tokens
+      ?? req.cacheWriteInputTokens
+      ?? req.cacheWrite
+      ?? 0
+    );
+    const total = Number.isFinite(rawTotal) && rawTotal > 0 ? rawTotal : 0;
+    const raw1h = Number(
+      req.cacheWrite1hTokens
+      ?? req.cacheCreation1hInputTokens
+      ?? req.ephemeral_1h_input_tokens
+      ?? req.cache_creation?.ephemeral_1h_input_tokens
+      ?? 0
+    );
+    const cw1hRaw = Number.isFinite(raw1h) && raw1h > 0 ? raw1h : 0;
+    const raw5m = Number(
+      req.cacheWrite5mTokens
+      ?? req.cacheCreation5mInputTokens
+      ?? req.ephemeral_5m_input_tokens
+      ?? req.cache_creation?.ephemeral_5m_input_tokens
+      ?? 0
+    );
+    const cw5mRaw = Number.isFinite(raw5m) && raw5m > 0 ? raw5m : 0;
+    if (cw5mRaw > 0 || cw1hRaw > 0) {
+      if (total > 0 && cw5mRaw === 0) {
+        const cw1h = Math.min(total, cw1hRaw);
+        return { cacheWrite: total, cacheWrite5m: Math.max(0, total - cw1h), cacheWrite1h: cw1h };
+      }
+      const cwTot = Math.max(total, cw5mRaw + cw1hRaw);
+      const cw5m = cw5mRaw > 0 ? cw5mRaw : Math.max(0, cwTot - cw1hRaw);
+      return { cacheWrite: cwTot, cacheWrite5m: cw5m, cacheWrite1h: cw1hRaw };
+    }
+    return { cacheWrite: total, cacheWrite5m: total, cacheWrite1h: 0 };
+  }
+
   function calculateRequestApiCost(req) {
     if (!req) return { costUSD: null, isPriced: false, reason: '缺失请求数据' };
-    const rawModel = extractModelString(req);
-    const modelKey = normalizeModelId(rawModel);
-    const tierRules = getEffectivePricingRules(modelKey);
-    if (!modelKey || !tierRules || !tierRules.length) {
-      return { costUSD: null, isPriced: false, modelKey: null, rawModel, reason: !rawModel ? '缺模型名称' : '未知模型或无官方公开费率' };
-    }
-    const input = Number(req.inputTokens ?? req.input_tokens ?? req.input ?? 0);
-    const cache = Number(req.cacheTokens ?? req.cacheReadTokens ?? req.cache_read_tokens ?? req.cached ?? 0);
-    const output = Number(req.outputTokens ?? req.output_tokens ?? req.output ?? 0);
-    const thinking = Number(req.thinkingTokens ?? req.thinking_output_tokens ?? req.thinking ?? 0);
-    const totalPrompt = input + cache;
-
+    const isFailed = isFailedOrCanceledCall(req);
     const reqDate = (() => {
-      let d = '2026-11-08';
+      let d = getTodayLocalDateStr();
       const hasExplicitDate = req.date && /^\d{4}-\d{2}-\d{2}/.test(String(req.date));
       const isProv = req.dateIsProvisional === true || req.dateSource === 'provisional';
       if (!isProv && req.created_at && (!hasExplicitDate || !req.dateSource || req.dateSource === 'created_at')) {
@@ -4475,6 +4736,25 @@
       }
       return d;
     })();
+
+    const rawModel = extractModelString(req);
+    let modelKey = normalizeModelId(rawModel);
+    // Argon 已于 2026-12-15 退役并默认路由至 Carbon：退役日后裸 gemini-pro-orchestrator 统一按 Carbon 归属
+    if (modelKey === 'gemini-4-argon' && reqDate >= '2026-12-15' && String(rawModel || '').trim().toLowerCase() === 'gemini-pro-orchestrator') {
+      modelKey = 'gemini-4-carbon';
+    }
+    const tierRules = getEffectivePricingRules(modelKey, reqDate);
+    if (!modelKey || !tierRules || !tierRules.length) {
+      return { costUSD: null, isPriced: false, isFailed, modelKey: null, rawModel, reason: !rawModel ? '缺模型名称' : '未知模型或无官方公开费率' };
+    }
+    const input = Math.max(0, Number(req.inputTokens ?? req.input_tokens ?? req.input ?? 0) || 0);
+    const cwSplit = extractCacheWriteSplitTokens(req);
+    const cacheWrite = cwSplit.cacheWrite;
+    const cache = Math.max(0, Number(req.cacheTokens ?? req.cacheReadTokens ?? req.cache_read_tokens ?? req.cached ?? 0) || 0);
+    const output = Math.max(0, Number(req.outputTokens ?? req.output_tokens ?? req.output ?? 0) || 0);
+    const thinking = Math.max(0, Number(req.thinkingTokens ?? req.thinking_output_tokens ?? req.thinking ?? 0) || 0);
+    const totalPrompt = input + cacheWrite + cache;
+
     let matchedTier = null;
 
     for (const rule of tierRules) {
@@ -4490,22 +4770,32 @@
       matchedTier = tierRules[0];
     }
 
+    const cwRate5m = matchedTier.cacheWritePerMillion ?? matchedTier.inputPerMillion;
+    const cwRate1h = matchedTier.cacheWrite1hPerMillion ?? cwRate5m;
     const costInput = (input * matchedTier.inputPerMillion) / 1000000;
+    const costCacheWrite = ((cwSplit.cacheWrite5m * cwRate5m) + (cwSplit.cacheWrite1h * cwRate1h)) / 1000000;
     const costCache = (cache * matchedTier.cacheReadPerMillion) / 1000000;
     const costOutput = (output * matchedTier.outputPerMillion) / 1000000;
-    const totalCost = costInput + costCache + costOutput;
+    const totalCost = costInput + costCacheWrite + costCache + costOutput;
 
     return {
       costUSD: Number(totalCost.toFixed(6)),
+      inputCostUSD: Number(costInput.toFixed(6)),
+      cacheWriteCostUSD: Number(costCacheWrite.toFixed(6)),
+      cacheReadCostUSD: Number(costCache.toFixed(6)),
+      outputCostUSD: Number(costOutput.toFixed(6)),
       isPriced: true,
+      isFailed,
       modelKey,
       matchedTier,
       inputTokens: input,
+      cacheWriteTokens: cacheWrite,
+      cacheWrite1hTokens: cwSplit.cacheWrite1h,
       cacheTokens: cache,
       cacheReadTokens: cache,
       outputTokens: output,
       thinkingTokens: thinking,
-      totalTokens: input + cache + output
+      totalTokens: input + cacheWrite + cache + output
     };
   }
 
@@ -4513,60 +4803,93 @@
     let costUSD = 0;
     let savingsUSD = 0;
     let unpriced = 0;
+    let failedCallsCount = 0;
+    let failedCostUSD = 0;
     const rows = [];
     for (const call of calls || []) {
-      if (!call || call.error || (call.status && call.status !== 'final')) continue;
+      if (!call || (call.status && call.status !== 'final' && !isFailedOrCanceledCall(call))) continue;
       const calc = calculateRequestApiCost(call);
+      if (isFailedOrCanceledCall(call)) {
+        failedCallsCount++;
+        if (calc.isPriced && Number.isFinite(calc.costUSD)) failedCostUSD += calc.costUSD;
+        continue;
+      }
       const input = Number(call.inputTokens ?? call.input_tokens ?? 0);
+      const cw = calc.cacheWriteTokens || 0;
       const cache = Number(call.cacheTokens ?? call.cacheReadTokens ?? call.cache_read_tokens ?? 0);
       const output = Number(call.outputTokens ?? call.output_tokens ?? 0);
-      if (!(input + cache + output > 0)) continue;
+      if (!(input + cw + cache + output > 0)) continue;
       const saved = calc.isPriced ? Math.max(0, cache * (calc.matchedTier.inputPerMillion - calc.matchedTier.cacheReadPerMillion) / 1e6) : null;
       if (calc.isPriced) {
         costUSD += calc.costUSD;
         savingsUSD += saved;
       } else unpriced++;
-      rows.push({ call, input, cache, output, costUSD: calc.costUSD, savingsUSD: saved });
+      rows.push({ call, input, cacheWrite: cw, cache, output, costUSD: calc.costUSD, savingsUSD: saved });
     }
-    return { rows, costUSD, savingsUSD, unpriced, savingsRatio: costUSD + savingsUSD > 0 ? savingsUSD / (costUSD + savingsUSD) : 0 };
+    return {
+      rows,
+      costUSD,
+      savingsUSD,
+      unpriced,
+      failedCallsCount,
+      failedCostUSD: Number(failedCostUSD.toFixed(6)),
+      savingsRatio: costUSD + savingsUSD > 0 ? savingsUSD / (costUSD + savingsUSD) : 0
+    };
   }
 
   function summarizeSessionHybridCost(calls = []) {
     let knownCostUSD = 0;
-    const residual = { inputTokens: 0, cacheTokens: 0, outputTokens: 0 };
+    const residual = { inputTokens: 0, cacheWriteTokens: 0, cacheTokens: 0, outputTokens: 0 };
     let latestEstimateUSD = null;
+    const todayPricingDate = getTodayLocalDateStr();
     const latest = calls[calls.length - 1];
     for (const call of calls) {
-      if (!call) continue;
+      if (!call || isFailedOrCanceledCall(call)) continue;
       if (call.isPriced && Number.isFinite(call.costUSD) && call.costUSD >= 0) {
         knownCostUSD += call.costUSD;
         continue;
       }
+      const cw = extractCacheWriteSplitTokens(call).cacheWrite;
       const usage = {
         inputTokens: Math.max(0, Number(call.inputTokens) || 0),
+        cacheWriteTokens: cw,
         cacheTokens: Math.max(0, Number(call.cacheTokens ?? call.cacheReadTokens) || 0),
         outputTokens: Math.max(0, Number(call.outputTokens) || 0)
       };
       residual.inputTokens += usage.inputTokens;
+      residual.cacheWriteTokens += usage.cacheWriteTokens;
       residual.cacheTokens += usage.cacheTokens;
       residual.outputTokens += usage.outputTokens;
-      if (call === latest && usage.inputTokens + usage.cacheTokens + usage.outputTokens > 0) {
-        latestEstimateUSD = calculateReferenceModelCost(usage, 'gemini-3.8-flash', { pricingDate: '2026-11-09' }).totalCostUSD;
+      if (call === latest && usage.inputTokens + usage.cacheWriteTokens + usage.cacheTokens + usage.outputTokens > 0) {
+        latestEstimateUSD = calculateReferenceModelCost(usage, 'gemini-3.8-flash', {
+          pricingDate: call.date || todayPricingDate,
+          singleRequest: true
+        }).totalCostUSD;
       }
     }
     const estimate = calculateReferenceModelCost(residual, 'gemini-3.8-flash', {
-      pricingDate: '2026-11-09', knownUsage: { costUSD: knownCostUSD }
+      pricingDate: todayPricingDate,
+      isAggregate: true,
+      knownUsage: { costUSD: knownCostUSD }
     }).hybrid;
     return { ...estimate, latestEstimateUSD };
   }
 
   function summarizeApiCost(requests = [], extraUnpricedCount = 0, extraUnpricedReasons = {}, extraUnpricedTokens = 0) {
     let pricedCostUSD = 0;
+    let pricedInputCostUSD = 0;
+    let pricedCacheWriteCostUSD = 0;
+    let pricedCacheReadCostUSD = 0;
+    let pricedOutputCostUSD = 0;
     let pricedTokens = 0;
     let pricedInputTokens = 0;
+    let pricedCacheWriteTokens = 0;
     let pricedCacheTokens = 0;
     let pricedOutputTokens = 0;
     let pricedThinkingTokens = 0;
+    let failedCallsCount = 0;
+    let failedCostUSD = 0;
+    let failedTokens = 0;
     let unpricedTokens = Number(extraUnpricedTokens) || 0;
     let pricedRequestsCount = 0;
     let unpricedRequestsCount = Number(extraUnpricedCount) || 0;
@@ -4579,10 +4902,27 @@
 
     for (const req of requests) {
       const calc = calculateRequestApiCost(req);
+      if (isFailedOrCanceledCall(req)) {
+        failedCallsCount += 1;
+        const inpF = Math.max(0, Number(req?.inputTokens ?? req?.input_tokens ?? req?.input ?? 0) || 0);
+        const cwF = extractCacheWriteSplitTokens(req).cacheWrite;
+        const capF = Math.max(0, Number(req?.cacheTokens ?? req?.cacheReadTokens ?? req?.cache_read_tokens ?? req?.cached ?? 0) || 0);
+        const outF = Math.max(0, Number(req?.outputTokens ?? req?.output_tokens ?? req?.output ?? 0) || 0);
+        failedTokens += (inpF + cwF + capF + outF);
+        if (calc.isPriced && Number.isFinite(calc.costUSD)) {
+          failedCostUSD += calc.costUSD;
+        }
+        continue;
+      }
       if (calc.isPriced) {
         pricedCostUSD += calc.costUSD;
+        pricedInputCostUSD += (calc.inputCostUSD || 0);
+        pricedCacheWriteCostUSD += (calc.cacheWriteCostUSD || 0);
+        pricedCacheReadCostUSD += (calc.cacheReadCostUSD || 0);
+        pricedOutputCostUSD += (calc.outputCostUSD || 0);
         pricedTokens += calc.totalTokens;
         pricedInputTokens += (calc.inputTokens || 0);
+        pricedCacheWriteTokens += (calc.cacheWriteTokens || 0);
         pricedCacheTokens += (calc.cacheTokens || 0);
         pricedOutputTokens += (calc.outputTokens || 0);
         pricedThinkingTokens += (calc.thinkingTokens || 0);
@@ -4596,9 +4936,10 @@
       } else {
         unpricedRequestsCount += 1;
         const inp = Number(req.inputTokens ?? req.input_tokens ?? req.input ?? 0);
+        const cw = extractCacheWriteSplitTokens(req).cacheWrite;
         const cap = Number(req.cacheTokens ?? req.cacheReadTokens ?? req.cache_read_tokens ?? req.cached ?? 0);
         const outp = Number(req.outputTokens ?? req.output_tokens ?? req.output ?? 0);
-        const tot = inp + cap + outp;
+        const tot = inp + cw + cap + outp;
         unpricedTokens += tot;
         const rawM = extractModelString(req);
         if (!rawM) unpricedReasons.missingModel += 1;
@@ -4644,11 +4985,21 @@
       unpricedRequestsCount,
       pricedTokens,
       unpricedTokens,
+      failedCallsCount,
+      failedCostUSD: Number((Math.round((failedCostUSD + Number.EPSILON) * 10000) / 10000).toFixed(4)),
+      failedTokens,
       byCategory: {
         inputTokens: pricedInputTokens,
+        cacheWriteTokens: pricedCacheWriteTokens,
         cacheTokens: pricedCacheTokens,
         outputTokens: pricedOutputTokens,
         thinkingTokens: pricedThinkingTokens
+      },
+      byCategoryCostUSD: {
+        inputUSD: Number((Math.round((pricedInputCostUSD + Number.EPSILON) * 10000) / 10000).toFixed(4)),
+        cacheWriteUSD: Number((Math.round((pricedCacheWriteCostUSD + Number.EPSILON) * 10000) / 10000).toFixed(4)),
+        cacheReadUSD: Number((Math.round((pricedCacheReadCostUSD + Number.EPSILON) * 10000) / 10000).toFixed(4)),
+        outputUSD: Number((Math.round((pricedOutputCostUSD + Number.EPSILON) * 10000) / 10000).toFixed(4))
       },
       coveragePercent,
       tokenCoveragePercent,
@@ -4687,11 +5038,12 @@
     const cm = row.chatModel || {};
     const u = cm.usage || {};
     const hasExplicitInput = u.inputTokens !== undefined || row.inputTokens !== undefined || row.input_tokens !== undefined;
+    const hasExplicitCacheWrite = u.cacheCreationInputTokens !== undefined || u.cacheWriteTokens !== undefined || u.cacheWriteInputTokens !== undefined
+      || row.cacheCreationInputTokens !== undefined || row.cache_creation_input_tokens !== undefined || row.cacheWriteTokens !== undefined || row.cacheWriteInputTokens !== undefined;
     const hasExplicitCache = u.cacheReadTokens !== undefined || row.cacheTokens !== undefined || row.cacheReadTokens !== undefined || row.cache_read_tokens !== undefined;
     const hasExplicitOutput = u.outputTokens !== undefined || row.outputTokens !== undefined || row.output_tokens !== undefined;
-    const hasInputCacheFields = Boolean(hasExplicitInput || hasExplicitCache);
+    const hasInputCacheFields = Boolean(hasExplicitInput || hasExplicitCacheWrite || hasExplicitCache);
     const model = cm.modelDisplayName || cm.responseModel || cm.model || row.model || row.modelId || '';
-    const modelKey = normalizeModelId(model);
     const cascadeConfigs = Array.isArray(options.cascadeModelConfigs) ? options.cascadeModelConfigs : [];
     const availableModels = options.availableModels || options.userStatus?.availableModels || null;
     const rawRequestedCandidate = row.requestedModel
@@ -4711,12 +5063,20 @@
       effort: cm.effort || row.effort
     });
 
-    const input = hasExplicitInput ? (Number(u.inputTokens ?? row.inputTokens ?? row.input_tokens) || 0) : 0;
-    const cached = hasExplicitCache ? (Number(u.cacheReadTokens ?? row.cacheTokens ?? row.cacheReadTokens ?? row.cache_read_tokens) || 0) : 0;
-    const output = hasExplicitOutput ? (Number(u.outputTokens ?? row.outputTokens ?? row.output_tokens) || 0) : 0;
-    const thinking = Number(u.thinkingOutputTokens ?? row.thinkingTokens ?? row.thinking_output_tokens ?? 0);
-    const responseTokens = Number(u.responseOutputTokens ?? row.responseTokens ?? (output - thinking > 0 ? output - thinking : output));
-    const totalTokens = input + cached + output;
+    const input = hasExplicitInput ? Math.max(0, Number(u.inputTokens ?? row.inputTokens ?? row.input_tokens) || 0) : 0;
+    const cwSplit = extractCacheWriteSplitTokens({
+      cacheCreationInputTokens: u.cacheCreationInputTokens ?? row.cacheCreationInputTokens ?? row.cache_creation_input_tokens,
+      cacheWriteTokens: u.cacheWriteTokens ?? u.cacheWriteInputTokens ?? row.cacheWriteTokens ?? row.cacheWriteInputTokens,
+      cacheWrite1hTokens: u.cacheCreation1hInputTokens ?? u.cacheWrite1hTokens ?? row.cacheWrite1hTokens ?? row.cacheCreation1hInputTokens,
+      cacheWrite5mTokens: u.cacheCreation5mInputTokens ?? u.cacheWrite5mTokens ?? row.cacheWrite5mTokens ?? row.cacheCreation5mInputTokens,
+      cache_creation: u.cacheCreation || u.cache_creation || row.cache_creation
+    });
+    const cacheWrite = cwSplit.cacheWrite;
+    const cached = hasExplicitCache ? Math.max(0, Number(u.cacheReadTokens ?? row.cacheTokens ?? row.cacheReadTokens ?? row.cache_read_tokens) || 0) : 0;
+    const output = hasExplicitOutput ? Math.max(0, Number(u.outputTokens ?? row.outputTokens ?? row.output_tokens) || 0) : 0;
+    const thinking = Math.max(0, Number(u.thinkingOutputTokens ?? row.thinkingTokens ?? row.thinking_output_tokens ?? 0) || 0);
+    const responseTokens = Number(u.responseOutputTokens ?? row.responseTokens ?? Math.max(0, output - Math.min(output, thinking)));
+    const totalTokens = input + cacheWrite + cached + output;
 
     const lastRetry = Array.isArray(cm.retryInfos) && cm.retryInfos.length ? cm.retryInfos[cm.retryInfos.length - 1] : null;
     const rawError = String(lastRetry?.error || cm.error || row.error || '').trim();
@@ -4790,16 +5150,23 @@
 
     const reqObj = {
       model,
+      modelExactId: modelExactId || undefined,
+      modelLabel: (modelLabelRaw && modelLabelRaw !== model) ? modelLabelRaw : undefined,
+      ...(reqModelMeta.text ? { requestedModel: reqModelMeta.text } : {}),
       inputTokens: input,
+      cacheWriteTokens: cacheWrite,
+      ...(cwSplit.cacheWrite1h > 0 ? { cacheWrite1hTokens: cwSplit.cacheWrite1h } : {}),
       cacheTokens: cached,
       cacheReadTokens: cached,
       outputTokens: output,
       thinkingTokens: thinking,
+      ...(rawError ? { error: rawError } : {}),
       date: callDate,
       ...(dateSource ? { dateSource } : {}),
       dateIsProvisional
     };
     const costCalc = calculateRequestApiCost(reqObj);
+    const modelKey = costCalc.modelKey || normalizeModelId(extractModelString(reqObj)) || normalizeModelId(model);
 
     // 解析实测速度字段（绝不补零或估算缺失速度）
     const ttftSecRaw = parseDurationSec(cm.timeToFirstToken) ?? (row.ttftSec !== undefined && row.ttftSec !== null && Number.isFinite(Number(row.ttftSec)) && Number(row.ttftSec) >= 0 ? Number(row.ttftSec) : null);
@@ -4854,6 +5221,8 @@
       modelLabel: (modelLabelRaw && modelLabelRaw !== model) ? modelLabelRaw : undefined,
       effort: productMeta.effort || undefined,
       inputTokens: input,
+      ...(cacheWrite > 0 ? { cacheWriteTokens: cacheWrite, cacheCreationInputTokens: cacheWrite } : {}),
+      ...(cwSplit.cacheWrite1h > 0 ? { cacheWrite1hTokens: cwSplit.cacheWrite1h } : {}),
       cacheTokens: cached,
       cacheReadTokens: cached,
       outputTokens: output,
@@ -4866,7 +5235,8 @@
       ...(rawError ? { error: rawError, errorClassification } : {}),
       isEstimated,
       isPriced: costCalc.isPriced,
-      costUSD: costCalc.costUSD ?? 0,
+      costUSD: isFailedOrCanceledCall({ error: rawError, outcomeStatus, status }) ? 0 : (costCalc.costUSD ?? 0),
+      ...(isFailedOrCanceledCall({ error: rawError, outcomeStatus, status }) && costCalc.isPriced && (costCalc.costUSD ?? 0) > 0 ? { failedCostUSD: costCalc.costUSD } : {}),
       date: callDate,
       ...(dateSource ? { dateSource } : {}),
       dateIsProvisional,
@@ -4898,7 +5268,7 @@
         isPriceEstimated: true,
         promptCredits: null,
         flowCredits: null,
-        pricingTableVerifiedDate: '2026-11',
+        pricingTableVerifiedDate: '2026-12',
         updatedAt: null
       };
     }
@@ -4937,7 +5307,7 @@
         isPriceEstimated: true,
         promptCredits: null,
         flowCredits: null,
-        pricingTableVerifiedDate: '2026-11',
+        pricingTableVerifiedDate: '2026-12',
         updatedAt: null
       };
     }
@@ -5040,7 +5410,7 @@
         available: planStatus.availableFlowCredits ?? null,
         monthly: planInfo.monthlyFlowCredits ?? null
       },
-      pricingTableVerifiedDate: '2026-11',
+      pricingTableVerifiedDate: '2026-12',
       updatedAt: new Date().toISOString()
     };
   }
@@ -5049,27 +5419,45 @@
     if (!tokenTotals || typeof tokenTotals !== 'object') {
       tokenTotals = {};
     }
-    const input = Number(tokenTotals.inputTokens ?? tokenTotals.input ?? tokenTotals.totalInputTokens ?? 0);
-    const cache = Number(tokenTotals.cacheTokens ?? tokenTotals.cacheReadTokens ?? tokenTotals.cache ?? tokenTotals.totalCacheTokens ?? 0);
-    const output = Number(tokenTotals.outputTokens ?? tokenTotals.output ?? tokenTotals.totalOutputTokens ?? 0);
-    const total = Number(tokenTotals.totalTokens ?? tokenTotals.total ?? tokenTotals.grandTotalTokens ?? (input + cache + output));
-    const hasBreakdown = (input + cache + output) > 0;
+    const input = Math.max(0, Number(tokenTotals.inputTokens ?? tokenTotals.input ?? tokenTotals.totalInputTokens ?? 0) || 0);
+    const cwSplit = extractCacheWriteSplitTokens(tokenTotals);
+    const cacheWrite = cwSplit.cacheWrite;
+    const cache = Math.max(0, Number(tokenTotals.cacheTokens ?? tokenTotals.cacheReadTokens ?? tokenTotals.cache ?? tokenTotals.totalCacheTokens ?? 0) || 0);
+    const output = Math.max(0, Number(tokenTotals.outputTokens ?? tokenTotals.output ?? tokenTotals.totalOutputTokens ?? 0) || 0);
+    const total = Math.max(0, Number(tokenTotals.totalTokens ?? tokenTotals.total ?? tokenTotals.grandTotalTokens ?? (input + cacheWrite + cache + output)) || 0);
+    const hasBreakdown = (input + cacheWrite + cache + output) > 0;
 
     const exactNormKey = normalizeModelId(modelKey);
     const peerFallbackKey = (!exactNormKey && options.allowPeerFallback !== false) ? inferModelPeerFallback(modelKey) : null;
     const normKey = exactNormKey || peerFallbackKey || 'gemini-3.8-flash';
     const isPeerFallback = Boolean(!exactNormKey && peerFallbackKey);
-    const tierRules = getEffectivePricingRules(normKey) || GEMINI_PRICING_TABLE['gemini-3.8-flash'];
-    const reqDate = options.pricingDate ? String(options.pricingDate).slice(0, 10) : '2026-11-08';
-    let matchedTier = tierRules[0];
+    const reqDate = options.pricingDate ? String(options.pricingDate).slice(0, 10) : getTodayLocalDateStr();
+    const tierRules = getEffectivePricingRules(normKey, reqDate) || GEMINI_PRICING_TABLE['gemini-3.8-flash'];
+    const singlePromptCheck = (options.isAggregate !== true && (
+      (options.promptTokens != null && Number(options.promptTokens) > 0)
+      || options.singleRequest === true
+    ))
+      ? (options.promptTokens != null && Number(options.promptTokens) > 0 ? Number(options.promptTokens) : (input + cacheWrite + cache))
+      : null;
+
+    let matchedTier = null;
     for (const rule of tierRules) {
       if (rule.effectiveTo && reqDate > rule.effectiveTo) continue;
       if (rule.effectiveFrom && reqDate < rule.effectiveFrom) continue;
+      if (singlePromptCheck !== null) {
+        if (rule.maxPromptTokens && singlePromptCheck > rule.maxPromptTokens) continue;
+        if (rule.minPromptTokens && singlePromptCheck < rule.minPromptTokens) continue;
+      }
       matchedTier = rule;
       break;
     }
+    if (!matchedTier) matchedTier = tierRules[0];
+
+    const cwRate5m = matchedTier.cacheWritePerMillion ?? matchedTier.inputPerMillion;
+    const cwRate1h = matchedTier.cacheWrite1hPerMillion ?? cwRate5m;
 
     let inputCost = 0;
+    let cacheWriteCost = 0;
     let cacheCost = 0;
     let outputCost = 0;
     let totalCost = 0;
@@ -5077,9 +5465,10 @@
 
     if (hasBreakdown) {
       inputCost = (input * matchedTier.inputPerMillion) / 1000000;
+      cacheWriteCost = ((cwSplit.cacheWrite5m * cwRate5m) + (cwSplit.cacheWrite1h * cwRate1h)) / 1000000;
       cacheCost = (cache * matchedTier.cacheReadPerMillion) / 1000000;
       outputCost = (output * matchedTier.outputPerMillion) / 1000000;
-      totalCost = inputCost + cacheCost + outputCost;
+      totalCost = inputCost + cacheWriteCost + cacheCost + outputCost;
     } else if (total > 0) {
       if (options.simulationSplit && typeof options.simulationSplit === 'object') {
         const inRatio = Number(options.simulationSplit.inputRatio || 0.8);
@@ -5099,30 +5488,35 @@
     if (options.mode === 'unpriced_only' || options.knownUsage) {
       const ku = options.knownUsage || {};
       const knownIn = Number(ku.inputTokens ?? ku.byCategory?.inputTokens ?? ku.input ?? 0);
+      const knownCacheWrite = Number(ku.cacheWriteTokens ?? ku.byCategory?.cacheWriteTokens ?? 0);
       const knownCache = Number(ku.cacheTokens ?? ku.cacheReadTokens ?? ku.byCategory?.cacheTokens ?? ku.cache ?? 0);
       const knownOut = Number(ku.outputTokens ?? ku.byCategory?.outputTokens ?? ku.output ?? 0);
       const knownCost = Number(ku.costUSD ?? ku.pricedCostUSD ?? 0);
 
       const residualIn = Math.max(0, input - knownIn);
+      const residualCacheWrite = Math.max(0, cacheWrite - knownCacheWrite);
       const residualCache = Math.max(0, cache - knownCache);
       const residualOut = Math.max(0, output - knownOut);
 
       const resInCost = (residualIn * matchedTier.inputPerMillion) / 1000000;
+      const resCacheWriteCost = (residualCacheWrite * cwRate5m) / 1000000;
       const resCacheCost = (residualCache * matchedTier.cacheReadPerMillion) / 1000000;
       const resOutCost = (residualOut * matchedTier.outputPerMillion) / 1000000;
-      const resTotalCost = resInCost + resCacheCost + resOutCost;
+      const resTotalCost = resInCost + resCacheWriteCost + resCacheCost + resOutCost;
 
       const combined = resTotalCost === 0 ? knownCost : Number((knownCost + resTotalCost).toFixed(4));
       hybrid = {
         knownCostUSD: knownCost,
-        unpricedResidualTokens: residualIn + residualCache + residualOut,
+        unpricedResidualTokens: residualIn + residualCacheWrite + residualCache + residualOut,
         unpricedResidualCostUSD: Number(resTotalCost.toFixed(4)),
         combinedTotalUSD: combined,
         residualTokensBreakdown: {
           input: residualIn,
+          cacheWrite: residualCacheWrite,
           cache: residualCache,
           output: residualOut,
           inputCostUSD: Number(resInCost.toFixed(4)),
+          cacheWriteCostUSD: Number(resCacheWriteCost.toFixed(4)),
           cacheCostUSD: Number(resCacheCost.toFixed(4)),
           outputCostUSD: Number(resOutCost.toFixed(4))
         }
@@ -5140,8 +5534,13 @@
       'gemini-3.5-flash-lite': 'Gemini 3.5 Flash-Lite',
       'gemini-2.5-pro': 'Gemini 2.5 Pro',
       'claude-opus-5-5': 'Claude Opus 5.5',
-      'claude-sonnet-5-5': 'Claude Sonnet 5.5'
+      'claude-sonnet-5-5': 'Claude Sonnet 5.5',
+      'claude-haiku-5-5': 'Claude Haiku 5.5'
     };
+
+    const cacheRateRatioPct = matchedTier.inputPerMillion > 0
+      ? Number(((matchedTier.cacheReadPerMillion / matchedTier.inputPerMillion) * 100).toFixed(1))
+      : 10;
 
     return {
       modelKey: normKey,
@@ -5152,11 +5551,13 @@
       matchedTier,
       hasBreakdown,
       inputTokens: input,
+      cacheWriteTokens: cacheWrite,
       cacheTokens: cache,
       cacheReadTokens: cache,
       outputTokens: output,
       totalTokens: total,
       inputCostUSD: Number(inputCost.toFixed(4)),
+      cacheWriteCostUSD: Number(cacheWriteCost.toFixed(4)),
       cacheCostUSD: Number(cacheCost.toFixed(4)),
       outputCostUSD: Number(outputCost.toFixed(4)),
       totalCostUSD: Number(totalCost.toFixed(4)),
@@ -5166,6 +5567,11 @@
           tokens: input,
           ratePerMillion: matchedTier.inputPerMillion,
           costUSD: Number(inputCost.toFixed(4))
+        },
+        cacheWrite: {
+          tokens: cacheWrite,
+          ratePerMillion: cwRate5m,
+          costUSD: Number(cacheWriteCost.toFixed(4))
         },
         cache: {
           tokens: cache,
@@ -5181,8 +5587,8 @@
       isSimulation: !hasBreakdown && total > 0 && !!options.simulationSplit,
       unpricedTokens,
       hybrid,
-      exclusionsNote: '估值未包含项目：缓存存储费用、超大上下文单请求分档溢价、向量检索与搜索接地费用。',
-      pricingNote: '缓存读取按官方 10% 优惠费率折算，不作普通输入计价；输出已含 thinking token，不重复计算。'
+      exclusionsNote: '估值未包含项目：缓存存储费用、向量检索与搜索接地费用。',
+      pricingNote: `缓存读取按官方 ${cacheRateRatioPct}% 费率折算，不作普通输入计价；输出已含 thinking token，不重复计算。`
     };
   }
 
@@ -5904,7 +6310,7 @@
 
     let isExpired = false;
     if (validEndDate && /^\d{4}-\d{2}-\d{2}$/.test(String(validEndDate))) {
-      const today = new Date().toISOString().slice(0, 10);
+      const today = getTodayLocalDateStr();
       if (String(validEndDate) < today) {
         isExpired = true;
       }
@@ -6171,7 +6577,7 @@
         acquisition: effectiveCustom?.acquisitionSource ? 'custom' : 'default'
       },
       hasCustomSettings: Boolean(effectiveCustom && (normTierOverride || effectiveCustom.country || effectiveCustom.region || effectiveCustom.subscriptionRegion || effectiveCustom.currency || effectiveCustom.actualPricePaid !== undefined || effectiveCustom.customNote || effectiveCustom.acquisitionSource)),
-      pricingTableVerifiedDate: '2026-11',
+      pricingTableVerifiedDate: '2026-12',
       updatedAt: effectiveCustom?.updatedAt || rawLive?.updatedAt || new Date().toISOString()
     };
   }
@@ -6179,7 +6585,8 @@
   function normalizeTokenHistoryPayload(payload, options = {}) {
     if (!payload || typeof payload !== 'object') return null;
     const source = options.source || 'all';
-    const pricingDate = options.pricingDate || '2026-11-09';
+    const todayStr = options.todayStr || getTodayLocalDateStr();
+    const pricingDate = options.pricingDate || todayStr;
     const modelId = options.modelId || 'gemini-3.8-flash';
 
     const dailyMapBySource = payload.dailyMapBySource && typeof payload.dailyMapBySource === 'object'
@@ -6195,11 +6602,11 @@
         input: Number(rec.input) || 0,
         output: Number(rec.output) || 0,
         cache: Number(rec.cache) || 0,
+        ...(Number(rec.cacheWrite) > 0 ? { cacheWrite: Number(rec.cacheWrite) } : {}),
         steps: Number(rec.steps) || 0
       };
     }
 
-    const todayStr = options.todayStr || (new Date()).toISOString().slice(0, 10);
     const currentMonthPrefix = todayStr.slice(0, 7);
     const currentYearPrefix = todayStr.slice(0, 4);
 
@@ -6315,27 +6722,59 @@
       currentMonthCacheReadStats: monthCacheStats
     };
 
-    let referenceCost = payload.referenceCost;
+    let referenceCost = (source !== 'all' && payload.referenceCostBySource?.[source])
+      ? payload.referenceCostBySource[source]
+      : (source === 'all' ? payload.referenceCost : null);
     if (!referenceCost || !referenceCost.all || !referenceCost.currentMonth) {
+      const scopedCostAll = payload.costEstimateBySource?.[source] || (source === 'all' ? payload.costEstimate : null);
+      const scopedCostMonth = payload.costEstimateCurrentMonthBySource?.[source] || (source === 'all' ? payload.costEstimateCurrentMonth : null);
       const calcRefAll = calculateReferenceModelCost({
         inputTokens: totalInputTokens,
         outputTokens: totalOutputTokens,
         cacheTokens: totalCacheTokens,
         totalTokens: grandTotalTokens
-      }, modelId, { pricingDate, mode: 'all' });
+      }, modelId, { pricingDate, mode: 'all', isAggregate: true });
 
       const calcRefMonth = calculateReferenceModelCost({
         inputTokens: currentMonthInput,
         outputTokens: currentMonthOutput,
         cacheTokens: currentMonthCache,
         totalTokens: monthTokens
-      }, modelId, { pricingDate, mode: 'all' });
+      }, modelId, { pricingDate, mode: 'all', isAggregate: true });
+
+      const calcRefHybrid = scopedCostAll
+        ? calculateReferenceModelCost({
+          inputTokens: totalInputTokens,
+          outputTokens: totalOutputTokens,
+          cacheTokens: totalCacheTokens,
+          totalTokens: grandTotalTokens
+        }, modelId, {
+          pricingDate,
+          mode: 'unpriced_only',
+          isAggregate: true,
+          knownUsage: { byCategory: scopedCostAll.byCategory, costUSD: scopedCostAll.pricedCostUSD || 0 }
+        })
+        : calcRefAll;
+
+      const calcRefMonthHybrid = scopedCostMonth
+        ? calculateReferenceModelCost({
+          inputTokens: currentMonthInput,
+          outputTokens: currentMonthOutput,
+          cacheTokens: currentMonthCache,
+          totalTokens: monthTokens
+        }, modelId, {
+          pricingDate,
+          mode: 'unpriced_only',
+          isAggregate: true,
+          knownUsage: { byCategory: scopedCostMonth.byCategory, costUSD: scopedCostMonth.pricedCostUSD || 0 }
+        })
+        : calcRefMonth;
 
       referenceCost = {
         all: calcRefAll,
         currentMonth: calcRefMonth,
-        hybrid: referenceCost?.hybrid || calcRefAll,
-        currentMonthHybrid: referenceCost?.currentMonthHybrid || calcRefMonth
+        hybrid: referenceCost?.hybrid || calcRefHybrid,
+        currentMonthHybrid: referenceCost?.currentMonthHybrid || calcRefMonthHybrid
       };
     }
 
@@ -6345,6 +6784,12 @@
     const dailyModelMap = dailyModelMapBySource
       ? (dailyModelMapBySource[source] || dailyModelMapBySource.all || {})
       : (payload.dailyModelMap || {});
+    const dailyCostBySource = payload.dailyCostBySource && typeof payload.dailyCostBySource === 'object'
+      ? payload.dailyCostBySource
+      : null;
+    const dailyCostMap = dailyCostBySource
+      ? (dailyCostBySource[source] || dailyCostBySource.all || {})
+      : (payload.dailyCostMap || null);
 
     return {
       schemaVersion: payload.schemaVersion || '0.8.8',
@@ -6360,16 +6805,21 @@
       planStatus: payload.planStatus || null,
       rawPlanStatus: payload.rawPlanStatus || payload.planStatus || null,
       customPlanSettings: payload.customPlanSettings || null,
-      costEstimate: payload.costEstimate || null,
-      costEstimateCurrentMonth: payload.costEstimateCurrentMonth || null,
+      costEstimate: (source !== 'all' && payload.costEstimateBySource?.[source]) ? payload.costEstimateBySource[source] : (payload.costEstimate || null),
+      costEstimateCurrentMonth: (source !== 'all' && payload.costEstimateCurrentMonthBySource?.[source]) ? payload.costEstimateCurrentMonthBySource[source] : (payload.costEstimateCurrentMonth || null),
       costEstimateBySource: payload.costEstimateBySource || null,
+      costEstimateCurrentMonthBySource: payload.costEstimateCurrentMonthBySource || null,
       referenceCost,
+      referenceCostBySource: payload.referenceCostBySource || null,
       summary,
       cacheReadStatsBySource,
       dailyMap: normalizedMap,
       dailyMapBySource,
       dailyModelMap,
       dailyModelMapBySource,
+      dailyCostMap,
+      dailyCostBySource,
+      dynamicModelAliases: payload.dynamicModelAliases || null,
       modelMetaByKey: payload.modelMetaByKey || null
     };
   }
@@ -7144,29 +7594,34 @@
   }
 
   function getDailyModelCost(dayRecord, dateKey, modelKey = 'gemini-3.8-flash', options = {}) {
-    if (!dayRecord || (!dayRecord.total && !dayRecord.input && !dayRecord.output && !dayRecord.cache)) {
-      return { costUSD: 0, inputCost: 0, cacheCost: 0, outputCost: 0 };
+    if (!dayRecord || (!dayRecord.total && !dayRecord.input && !dayRecord.output && !dayRecord.cache && !dayRecord.cacheWrite)) {
+      return { costUSD: 0, inputCost: 0, cacheWriteCost: 0, cacheCost: 0, outputCost: 0 };
     }
     const mode = options.mode || 'ref';
-    const pricingDate = options.pricingDate ? String(options.pricingDate).slice(0, 10) : '2026-11-08';
-    const cacheKey = `${dateKey}:${modelKey}:${mode}:${pricingDate}:${dayRecord.input || 0}:${dayRecord.cache || 0}:${dayRecord.output || 0}:${dayRecord.total || 0}`;
+    const pricingDate = options.pricingDate
+      ? String(options.pricingDate).slice(0, 10)
+      : (/^\d{4}-\d{2}-\d{2}$/.test(String(dateKey || '')) ? String(dateKey).slice(0, 10) : getTodayLocalDateStr());
+    const cacheKey = `${dateKey}:${modelKey}:${mode}:${pricingDate}:${dayRecord.input || 0}:${dayRecord.cacheWrite || 0}:${dayRecord.cache || 0}:${dayRecord.output || 0}:${dayRecord.total || 0}`;
     if (_dailyCostCache.has(cacheKey)) {
       return _dailyCostCache.get(cacheKey);
     }
 
     const calc = calculateReferenceModelCost({
       inputTokens: dayRecord.input || 0,
+      cacheWriteTokens: dayRecord.cacheWrite || 0,
       cacheTokens: dayRecord.cache || 0,
       outputTokens: dayRecord.output || 0,
       totalTokens: dayRecord.total || 0
     }, modelKey, {
       pricingDate,
+      isAggregate: true,
       mode: mode === 'hybrid' ? 'unpriced_only' : undefined
     });
 
     const res = {
       costUSD: calc.totalCostUSD || 0,
       inputCost: calc.inputCostUSD ?? calc.breakdownCostUSD?.input ?? 0,
+      cacheWriteCost: calc.cacheWriteCostUSD ?? 0,
       cacheCost: calc.cacheCostUSD ?? calc.breakdownCostUSD?.cache ?? 0,
       outputCost: calc.outputCostUSD ?? calc.breakdownCostUSD?.output ?? 0
     };
@@ -7182,7 +7637,7 @@
    * @param {Object} [options={}] - 配置参数 (mode, pricingDate, todayStr)
    */
   function calculateIntervalCost(dailyMap = {}, dateKeys = [], modelKey = 'gemini-3.8-flash', options = {}) {
-    const todayStr = options.todayStr || (new Date().toISOString().slice(0, 10));
+    const todayStr = options.todayStr || getTodayLocalDateStr();
     let totalTokens = 0;
     let inputTokens = 0;
     let cacheTokens = 0;
@@ -9310,6 +9765,13 @@
       } else if (lblLower.includes('neon') || probeLower.includes('neon') || /\b(?:model_placeholder_|placeholder[-_])?m537\b/.test(probeLower)) {
         tier = 'neon';
         tierLabel = 'Orchestrator (Neon)';
+      } else {
+        const mParen = String(effectiveLabel || '').match(/orchestrator\s*\(\s*([A-Za-z][A-Za-z0-9.-]{1,24})\s*\)/i)
+          || probeLower.match(/gemini-pro-orchestrator-([a-z][a-z0-9.-]{1,24})/);
+        if (mParen && mParen[1]) {
+          tier = mParen[1].toLowerCase();
+          tierLabel = `Orchestrator (${mParen[1].charAt(0).toUpperCase()}${mParen[1].slice(1)})`;
+        }
       }
       return {
         modelKey: 'orchestrator',
@@ -9701,6 +10163,8 @@
 
     return {
       hasInputCacheFields: true,
+      rawInput: rawInpNum,
+      cacheWrite: cacheWriteVal,
       uncachedInput,
       cacheRead: capVal,
       totalInput,
@@ -9963,9 +10427,13 @@
       ? Number(rawStep)
       : null;
 
-    const thinkingTokens = raw.thinkingTokens !== undefined && raw.thinkingTokens !== null && Number.isFinite(Number(raw.thinkingTokens))
-      ? Math.max(0, Number(raw.thinkingTokens))
+    const rawThink = raw.thinkingTokens ?? raw.thinking_output_tokens ?? raw.chatModel?.usage?.thinkingOutputTokens;
+    const thinkingTokensRaw = rawThink !== undefined && rawThink !== null && Number.isFinite(Number(rawThink))
+      ? Math.max(0, Number(rawThink))
       : null;
+    const thinkingTokens = (thinkingTokensRaw !== null && outNum > 0)
+      ? Math.min(outNum, thinkingTokensRaw)
+      : thinkingTokensRaw;
 
     const agentRole = raw.agentRole === 'subagent' || Boolean(raw.parentCascadeId)
       ? 'subagent'
@@ -10024,7 +10492,9 @@
       modelExactId,
       modelLabel,
       effort,
-      inputTokens: cacheStats.uncachedInput,
+      inputTokens: cacheStats.hasInputCacheFields ? (cacheStats.rawInput ?? cacheStats.uncachedInput) : cacheStats.uncachedInput,
+      ...(cacheStats.cacheWrite > 0 ? { cacheWriteTokens: cacheStats.cacheWrite, cacheCreationInputTokens: cacheStats.cacheWrite } : {}),
+      ...(cacheStats.hasInputCacheFields ? { uncachedInputTokens: cacheStats.uncachedInput } : {}),
       cacheReadTokens: cacheStats.cacheRead,
       totalInputTokens: cacheStats.totalInput,
       outputTokens: cacheStats.output,
@@ -12737,6 +13207,7 @@
     parseSpeedDateRange,
     MAX_SPEED_SAMPLES_PER_MODEL,
     calculateRequestApiCost,
+    isFailedOrCanceledCall,
     summarizeSessionRequestCosts,
     summarizeSessionHybridCost,
     summarizeApiCost,

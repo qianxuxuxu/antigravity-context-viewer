@@ -5540,7 +5540,7 @@ test('PR #74 & PR #27: M537/M667/M668/M669/M681 归池、Neon 官方费率与未
   assert.equal(getSharedQuotaGroupKey('MODEL_PLACEHOLDER_M668'), 'shared_gemini_argon');
   assert.equal(getSharedQuotaGroupKey('MODEL_PLACEHOLDER_M681'), 'shared_gemini_argon');
 
-  // 2. Neon 费率校验与动态价格优先级（保留内置分段价，不被单点动态价格覆盖）
+  // 2. Neon 费率校验与动态价格优先级（H5：历史优惠分段保内置，现行日期优先采纳在线最新价）
   const neonRules = getEffectivePricingRules('gemini-4-neon');
   assert.ok(Array.isArray(neonRules) && neonRules.length >= 1);
   assert.equal(neonRules[0].inputPerMillion, 3.0);
@@ -5551,9 +5551,11 @@ test('PR #74 & PR #27: M537/M667/M668/M669/M681 归池、Neon 官方费率与未
   try {
     setDynamicPricingCatalog({
       'gemini-4-neon': [{ inputPerMillion: 99, outputPerMillion: 99, cacheReadPerMillion: 9 }],
+      'gemini-4-carbon': [{ inputPerMillion: 4.5, outputPerMillion: 22.0, cacheReadPerMillion: 0.25 }],
       'gemini-5-alpha': [{ inputPerMillion: 2.0, outputPerMillion: 8.0, cacheReadPerMillion: 0.2 }]
     });
-    assert.equal(getEffectivePricingRules('gemini-4-neon')[0].inputPerMillion, 3.0, '内置规则应优先于单点动态价格，保护历史分段定价');
+    assert.equal(getEffectivePricingRules('gemini-4-carbon', '2026-11-20')[0].inputPerMillion, 2.0, '历史优惠分段应保留内置分段价，不被现行单点在线价倒灌覆盖');
+    assert.equal(getEffectivePricingRules('gemini-4-neon', '2026-12-25')[0].inputPerMillion, 99, '现行非优惠日期应优先采纳在线同步目录最新费率');
     assert.equal(getEffectivePricingRules('gemini-5-alpha')[0].inputPerMillion, 2.0, '内置缺省的新模型应允许动态价格生效');
   } finally {
     setDynamicPricingCatalog(prevDyn || {});

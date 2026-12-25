@@ -172,6 +172,7 @@ const {
   MAX_SPEED_SAMPLES_PER_MODEL,
   parseSpeedDateRange,
   calculateRequestApiCost,
+  isFailedOrCanceledCall,
   setDynamicPricingCatalog,
   setCustomPricingCatalog,
   getDynamicPricingCatalog,
@@ -227,8 +228,9 @@ function persistDynamicModelAliases(cascadeModelConfigs = [], availableModels = 
       process.env.NODE_TEST_CONTEXT
     )
   );
+  if (isIsolatedWithoutState) return { changed: false, count: 0 };
   const res = registerDynamicModelAliases(cascadeModelConfigs, availableModels);
-  if (isIsolatedWithoutState || !res.changed) return res;
+  if (!res.changed) return res;
   try {
     const stateDir = resolvePricingStateDir(options);
     const aliasPath = getDynamicModelAliasesPath(stateDir);
@@ -259,6 +261,7 @@ function loadPersistedPricingCatalog(options = {}) {
     )
   );
   if (isIsolatedWithoutState) return getDynamicPricingCatalog();
+  let customPricingChanged = false;
   try {
     const stateDir = resolvePricingStateDir(options);
     const cachePath = getPricingCatalogCachePath(stateDir);
@@ -288,7 +291,9 @@ function loadPersistedPricingCatalog(options = {}) {
       customSig = `${customPath}:${st.size}:${st.mtimeMs}`;
     }
     if (customSig !== _lastCustomPricingSig) {
+      const prevCustomSig = _lastCustomPricingSig;
       _lastCustomPricingSig = customSig;
+      if (prevCustomSig) customPricingChanged = true;
       if (origFsMethods.existsSync(customPath)) {
         const readCustom = safeReadJsonSync(customPath, null);
         const parsedCustom = readCustom && readCustom.ok ? readCustom.data : null;
@@ -316,8 +321,24 @@ function loadPersistedPricingCatalog(options = {}) {
         }
       }
     }
+    if (customPricingChanged && !options.skipCustomReprice && !options.readOnly) {
+      try { repriceUnpricedLedgerCalls(options.agDir || null, { repriceAll: true }); } catch { }
+    }
   } catch { }
   return getDynamicPricingCatalog();
+}
+
+function ensurePersistedPricingCatalogReady(options = {}) {
+  loadPersistedPricingCatalog(options);
+  const isRuntimeHostScan = !options.agDir && !options.fs && !options.hostFetcher && !process.env.NODE_TEST_CONTEXT;
+  if (isRuntimeHostScan) {
+    const cat = getDynamicPricingCatalog();
+    const isCatalogStale = !cat.fetchedAtMs || (Date.now() - cat.fetchedAtMs) >= PRICING_CATALOG_TTL_MS;
+    if (isCatalogStale && (Date.now() - _lastPricingAutoAttemptMs) >= PRICING_AUTO_RETRY_COOLDOWN_MS) {
+      _lastPricingAutoAttemptMs = Date.now();
+      void syncPricingCatalogAsync({ force: false }).catch(() => { });
+    }
+  }
 }
 
 async function fetchPricingFeedJson(urlStr, options = {}) {
@@ -364,17 +385,29 @@ function repriceUnpricedLedgerCallsUnlocked(agDir, resolvedLedgerPath, options =
   let changed = false;
   for (const [k, c] of Object.entries(calls)) {
     if (!c || typeof c !== 'object') continue;
-    if (c.isPriced && !options.repriceAll) continue;
+    const failedCall = isFailedOrCanceledCall(c);
+    if (c.isPriced && !options.repriceAll && !(failedCall && Number(c.costUSD || 0) > 0)) continue;
     const calc = calculateRequestApiCost(c);
     if (calc && calc.isPriced) {
-      const nextCost = calc.costUSD ?? 0;
-      if (!c.isPriced || c.modelKey !== calc.modelKey || Number(c.costUSD || 0) !== nextCost) {
-        calls[k] = {
+      const rawCost = calc.costUSD ?? 0;
+      const nextCost = failedCall ? 0 : rawCost;
+      const nextFailedCost = failedCall ? rawCost : undefined;
+      const prevFailedCost = c.failedCostUSD;
+      if (
+        !c.isPriced ||
+        c.modelKey !== calc.modelKey ||
+        Number(c.costUSD || 0) !== nextCost ||
+        (failedCall && Number(prevFailedCost || 0) !== nextFailedCost)
+      ) {
+        const updated = {
           ...c,
           modelKey: calc.modelKey,
           isPriced: true,
           costUSD: nextCost
         };
+        if (failedCall && rawCost > 0) updated.failedCostUSD = rawCost;
+        else delete updated.failedCostUSD;
+        calls[k] = updated;
         repricedCount++;
         changed = true;
       }
@@ -388,6 +421,7 @@ function repriceUnpricedLedgerCallsUnlocked(agDir, resolvedLedgerPath, options =
 }
 
 function repriceUnpricedLedgerCalls(customAgDir = null, options = {}) {
+  if (!options._skipCatalogLoad) loadPersistedPricingCatalog({ ...options, skipCustomReprice: true });
   const agDir = customAgDir ? path.resolve(customAgDir) : resolvePrimaryGeminiDirs(options).agDir;
   const ledgerPath = getPricingLedgerPath(agDir);
   if (!origFsMethods.existsSync(ledgerPath)) return 0;
@@ -405,6 +439,7 @@ function repriceUnpricedLedgerCalls(customAgDir = null, options = {}) {
 }
 
 async function repriceUnpricedLedgerCallsAsync(customAgDir = null, options = {}) {
+  if (!options._skipCatalogLoad) loadPersistedPricingCatalog({ ...options, skipCustomReprice: true });
   const agDir = customAgDir ? path.resolve(customAgDir) : resolvePrimaryGeminiDirs(options).agDir;
   const ledgerPath = getPricingLedgerPath(agDir);
   if (!origFsMethods.existsSync(ledgerPath)) return 0;
@@ -513,8 +548,13 @@ async function syncPricingCatalogAsync(options = {}) {
     } catch { }
 
     setDynamicPricingCatalog(payload);
-    loadPersistedPricingCatalog({ stateDir });
-    const repricedCount = options.skipReprice ? 0 : await repriceUnpricedLedgerCallsAsync(options.agDir || null);
+    loadPersistedPricingCatalog({ stateDir, skipCustomReprice: true });
+    const repricedCount = options.skipReprice
+      ? 0
+      : await repriceUnpricedLedgerCallsAsync(options.agDir || null, {
+        repriceAll: Boolean(options.repriceAll || options.force),
+        _skipCatalogLoad: true
+      });
     cachedTokenHistoryAt = 0;
 
     return {
@@ -794,6 +834,14 @@ function sanitizeCascadeModelConfig(c) {
     unavailable: isUnavail,
     unavailabilityReason: safeReason || fallbackTagReason || null,
     notice: c.notice || c.clientNotice || c.warning || (!isUnavail && tagTitle && (!isDecoTag || tagDesc) ? `${tagTitle}${tagDesc ? `：${tagDesc}` : ''}` : null),
+    noticeText: String(
+      c.noticeText
+      || (typeof c.notice === 'string' ? c.notice : c.notice?.text)
+      || c.clientNotice
+      || c.warning
+      || c.description
+      || (!isUnavail && tagTitle && (!isDecoTag || tagDesc) ? `${tagTitle}${tagDesc ? `：${tagDesc}` : ''}` : '')
+    ).trim() || null,
     isHistorical: isHist,
     releaseDate: c.releaseDate || null,
     family: c.family || null,
@@ -1146,6 +1194,7 @@ async function resolveCollectCsrfToken(origin, signal, options = {}, isSupersede
 }
 
 async function collect(origin, id, options = {}) {
+  ensurePersistedPricingCatalogReady(options);
   const safeOrigin = normalizeLoopbackOrigin(origin);
   if (!safeOrigin || !/^[a-f\d-]{36}$/i.test(id)) throw new Error('无效本机会话');
   origin = safeOrigin;
@@ -1954,14 +2003,16 @@ function extractCallStepNumbers(c, fallbackKey = null) {
 }
 
 function getCallTokenBreakdown(c) {
-  if (!c || typeof c !== 'object') return { inp: 0, cap: 0, out: 0, think: 0, tot: 0 };
-  const inp = Number(c.inputTokens ?? c.input_tokens ?? c.input ?? 0) || 0;
-  const cap = Number(c.cacheTokens ?? c.cacheReadTokens ?? c.cache_read_tokens ?? c.cached ?? 0) || 0;
-  const out = Number(c.outputTokens ?? c.output_tokens ?? c.output ?? 0) || 0;
-  const think = Number(c.thinkingTokens ?? c.thinking_output_tokens ?? c.thinking ?? 0) || 0;
-  const computedTot = inp + cap + out;
-  const rawTot = Number(c.totalTokens ?? 0) || 0;
-  return { inp, cap, out, think, tot: computedTot > 0 ? computedTot : rawTot };
+  if (!c || typeof c !== 'object') return { inp: 0, cw: 0, cap: 0, out: 0, think: 0, tot: 0 };
+  const inp = Math.max(0, Number(c.inputTokens ?? c.input_tokens ?? c.input ?? 0) || 0);
+  const cw = Math.max(0, Number(c.cacheWriteTokens ?? c.cacheCreationInputTokens ?? c.cache_creation_input_tokens ?? c.cacheWriteInputTokens ?? 0) || 0);
+  const cap = Math.max(0, Number(c.cacheTokens ?? c.cacheReadTokens ?? c.cache_read_tokens ?? c.cached ?? 0) || 0);
+  const out = Math.max(0, Number(c.outputTokens ?? c.output_tokens ?? c.output ?? 0) || 0);
+  const rawThink = Math.max(0, Number(c.thinkingTokens ?? c.thinking_output_tokens ?? c.thinking ?? 0) || 0);
+  const think = out > 0 ? Math.min(out, rawThink) : rawThink;
+  const computedTot = inp + cw + cap + out;
+  const rawTot = Math.max(0, Number(c.totalTokens ?? 0) || 0);
+  return { inp, cw, cap, out, think, tot: computedTot > 0 ? computedTot : rawTot };
 }
 
 function isPlaceholderModel(raw) {
@@ -2157,9 +2208,12 @@ function mergeSameCallRecords(baseEntry, incomingEntry, canonicalKey, explicitSt
   const takeIncUsage = !incomingIsStaleStatus && (usageCmp > 0 || (usageCmp === 0 && revCmp > 0));
 
   const inp = takeIncUsage ? uInc.inp : uBase.inp;
+  const cw = takeIncUsage ? uInc.cw : uBase.cw;
   const cap = takeIncUsage ? uInc.cap : uBase.cap;
   const out = takeIncUsage ? uInc.out : uBase.out;
-  const think = takeIncUsage ? (uInc.out < uBase.out ? Math.min(uInc.out, uInc.think) : Math.max(uBase.think, uInc.think)) : uBase.think;
+  const rawMergedThink = takeIncUsage ? (uInc.out < uBase.out ? Math.min(uInc.out, uInc.think) : Math.max(uBase.think, uInc.think)) : uBase.think;
+  const think = out > 0 ? Math.min(out, rawMergedThink) : rawMergedThink;
+  const responseTokens = Math.max(0, out - think);
   const tot = takeIncUsage ? uInc.tot : uBase.tot;
 
   const mergedModel = preferIncomingModel && !incomingIsStaleStatus
@@ -2246,10 +2300,12 @@ function mergeSameCallRecords(baseEntry, incomingEntry, canonicalKey, explicitSt
     ...(preservedLabel ? { modelLabel: preservedLabel } : {}),
     ...(preservedEffort ? { effort: preservedEffort } : {}),
     inputTokens: inp,
+    ...(cw > 0 ? { cacheWriteTokens: cw, cacheCreationInputTokens: cw } : {}),
     cacheTokens: cap,
     cacheReadTokens: cap,
     outputTokens: out,
     thinkingTokens: think,
+    responseTokens,
     totalTokens: tot,
     status: mergedStatus,
     date: chosenDateInfo.date,
@@ -2286,14 +2342,18 @@ function mergeSameCallRecords(baseEntry, incomingEntry, canonicalKey, explicitSt
   }
 
   const costCalc = calculateRequestApiCost(merged);
+  const failedMerged = isFailedOrCanceledCall(merged);
   if (costCalc.isPriced) {
     merged.modelKey = costCalc.modelKey;
     merged.isPriced = true;
-    merged.costUSD = costCalc.costUSD ?? 0;
+    merged.costUSD = failedMerged ? 0 : (costCalc.costUSD ?? 0);
+    if (failedMerged && (costCalc.costUSD ?? 0) > 0) merged.failedCostUSD = costCalc.costUSD;
+    else delete merged.failedCostUSD;
   } else {
     merged.modelKey = costCalc.modelKey || normalizeModelId(merged.model) || null;
     merged.isPriced = false;
     merged.costUSD = 0;
+    delete merged.failedCostUSD;
   }
   merged.isEstimated = Boolean(baseEntry.isEstimated && incomingEntry.isEstimated);
   return merged;
@@ -3078,6 +3138,7 @@ function buildRecordModelCallsLockedExecutor(newCalls = [], options = {}) {
 
 function recordModelCalls(newCalls = [], options = {}) {
   if (!Array.isArray(newCalls) || !newCalls.length) return createRecordResult(true, false);
+  loadPersistedPricingCatalog({ ...options, skipCustomReprice: true });
   const { fsOpt, resolvedLedgerPath, executeLocked } = buildRecordModelCallsLockedExecutor(newCalls, options);
   if (fsOpt) {
     return executeLocked();
@@ -3087,6 +3148,7 @@ function recordModelCalls(newCalls = [], options = {}) {
 
 async function recordModelCallsLockedAsync(newCalls = [], options = {}) {
   if (!Array.isArray(newCalls) || !newCalls.length) return createRecordResult(true, false);
+  loadPersistedPricingCatalog({ ...options, skipCustomReprice: true });
   const { fsOpt, resolvedLedgerPath, executeLocked } = buildRecordModelCallsLockedExecutor(newCalls, options);
   if (fsOpt) {
     return executeLocked();
@@ -3146,7 +3208,8 @@ function accumulateDayBucket(map, dKey, u, tot, steps = 1) {
   if (!map[dKey]) {
     map[dKey] = { input: 0, cache: 0, output: 0, total: 0, steps: 0 };
   }
-  map[dKey].input += u.inp;
+  map[dKey].input += u.inp + (u.cw || 0);
+  if (u.cw > 0) map[dKey].cacheWrite = (map[dKey].cacheWrite || 0) + u.cw;
   map[dKey].cache += u.cap;
   map[dKey].output += u.out;
   map[dKey].total += tot;
@@ -3160,24 +3223,30 @@ function accumulateModelDayBucket(srcMap, dKey, vKey, u, tot, steps = 1) {
     srcMap[dKey][vKey] = { total: 0, input: 0, output: 0, cache: 0, steps: 0 };
   }
   srcMap[dKey][vKey].total += tot;
-  srcMap[dKey][vKey].input += u.inp;
+  srcMap[dKey][vKey].input += u.inp + (u.cw || 0);
+  if (u.cw > 0) srcMap[dKey][vKey].cacheWrite = (srcMap[dKey][vKey].cacheWrite || 0) + u.cw;
   srcMap[dKey][vKey].output += u.out;
   srcMap[dKey][vKey].cache += u.cap;
   srcMap[dKey][vKey].steps += steps;
 }
 
-function buildRefCostBundle(inp, outp, cap, tot, mInp, mOutp, mCap, mTot, costAll, costMonth) {
+function buildRefCostBundle(inp, outp, cap, tot, mInp, mOutp, mCap, mTot, costAll, costMonth, pricingDate = null) {
+  const effDate = (typeof pricingDate === 'string' && /^\d{4}-\d{2}-\d{2}/.test(pricingDate))
+    ? pricingDate.slice(0, 10)
+    : formatLocalDateKey(new Date());
   return {
-    all: calculateReferenceModelCost({ inputTokens: inp, outputTokens: outp, cacheTokens: cap, totalTokens: tot }, 'gemini-3.8-flash', { pricingDate: '2026-11-08', mode: 'all' }),
-    currentMonth: calculateReferenceModelCost({ inputTokens: mInp, outputTokens: mOutp, cacheTokens: mCap, totalTokens: mTot }, 'gemini-3.8-flash', { pricingDate: '2026-11-08', mode: 'all' }),
+    all: calculateReferenceModelCost({ inputTokens: inp, outputTokens: outp, cacheTokens: cap, totalTokens: tot }, 'gemini-3.8-flash', { pricingDate: effDate, mode: 'all', isAggregate: true }),
+    currentMonth: calculateReferenceModelCost({ inputTokens: mInp, outputTokens: mOutp, cacheTokens: mCap, totalTokens: mTot }, 'gemini-3.8-flash', { pricingDate: effDate, mode: 'all', isAggregate: true }),
     hybrid: calculateReferenceModelCost({ inputTokens: inp, outputTokens: outp, cacheTokens: cap, totalTokens: tot }, 'gemini-3.8-flash', {
-      pricingDate: '2026-11-09',
+      pricingDate: effDate,
       mode: 'unpriced_only',
+      isAggregate: true,
       knownUsage: { byCategory: costAll?.byCategory, costUSD: costAll?.pricedCostUSD || 0 }
     }),
     currentMonthHybrid: calculateReferenceModelCost({ inputTokens: mInp, outputTokens: mOutp, cacheTokens: mCap, totalTokens: mTot }, 'gemini-3.8-flash', {
-      pricingDate: '2026-11-09',
+      pricingDate: effDate,
       mode: 'unpriced_only',
+      isAggregate: true,
       knownUsage: { byCategory: costMonth?.byCategory, costUSD: costMonth?.pricedCostUSD || 0 }
     })
   };
@@ -3266,9 +3335,10 @@ function buildAccountUsageBreakdown({
     const scopeKey = (typeof call.accountScopeKey === 'string' && SCOPE_KEY_REGEX.test(call.accountScopeKey.trim()) && call.accountAttributionConfidence !== 'unattributed')
       ? call.accountScopeKey.trim()
       : 'unattributed';
-    const dKey = resolveLedgerCallDate(ledgerKey, call) || todayKey;
+    const dKey = resolveLedgerCallDate(ledgerKey, call);
+    if (!dKey || !/^\d{4}-\d{2}-\d{2}$/.test(dKey)) continue;
     const u = getCallTokenBreakdown(call);
-    const tot = u.tot || (u.inp + u.cap + u.out);
+    const tot = u.tot || (u.inp + (u.cw || 0) + u.cap + u.out);
     if (tot <= 0 && !call.isKeepalive) continue;
 
     if (scopeKey === 'unattributed') {
@@ -3280,7 +3350,7 @@ function buildAccountUsageBreakdown({
     const acc = byAccount[scopeKey];
     acc.callCount += 1;
     acc.totalSteps += 1;
-    acc.totalInputTokens += u.inp;
+    acc.totalInputTokens += u.inp + (u.cw || 0);
     acc.totalCacheTokens += u.cap;
     acc.totalOutputTokens += u.out;
     acc.totalTokens += tot;
@@ -3288,10 +3358,10 @@ function buildAccountUsageBreakdown({
     if (dKey === todayKey) acc.todayTokens += tot;
     if (dKey.startsWith(monthPrefix)) {
       acc.monthTokens += tot;
-      acc.currentMonthInput += u.inp;
+      acc.currentMonthInput += u.inp + (u.cw || 0);
       acc.currentMonthCache += u.cap;
       acc.currentMonthOutput += u.out;
-      acc._monthCacheItems.push({ inputTokens: u.inp, cacheReadTokens: u.cap, outputTokens: u.out, totalTokens: tot, hasInputCacheFields: true });
+      acc._monthCacheItems.push({ inputTokens: u.inp + (u.cw || 0), cacheReadTokens: u.cap, outputTokens: u.out, totalTokens: tot, hasInputCacheFields: true });
       acc._monthCalls.push(call);
     }
     if (dKey.startsWith(yearPrefix)) acc.yearTokens += tot;
@@ -3360,7 +3430,7 @@ function buildAccountUsageBreakdown({
     acc.referenceCost = buildRefCostBundle(
       acc.totalInputTokens, acc.totalOutputTokens, acc.totalCacheTokens, acc.totalTokens,
       acc.currentMonthInput, acc.currentMonthOutput, acc.currentMonthCache, acc.monthTokens,
-      acc.costEstimate, acc.costEstimateCurrentMonth
+      acc.costEstimate, acc.costEstimateCurrentMonth, todayKey
     );
     delete acc._convIds;
     delete acc._cacheItems;
@@ -3510,7 +3580,7 @@ function buildAccountUsageBreakdown({
   unattributed.referenceCost = buildRefCostBundle(
     unattributed.totalInputTokens, unattributed.totalOutputTokens, unattributed.totalCacheTokens, unattributed.totalTokens,
     unattributed.currentMonthInput, unattributed.currentMonthOutput, unattributed.currentMonthCache, unattributed.monthTokens,
-    unattributed.costEstimate, unattributed.costEstimateCurrentMonth
+    unattributed.costEstimate, unattributed.costEstimateCurrentMonth, todayKey
   );
   delete unattributed._convIds;
   delete unattributed._cacheItems;
@@ -5190,7 +5260,7 @@ async function fetchQuotaSnapshotFromHost(options = {}) {
       accountScopeKey: nextScopeKey
     };
 
-    try { persistDynamicModelAliases(sanitizedConfigs, null, options); } catch { }
+    try { persistDynamicModelAliases(Array.isArray(rawConfigs) && rawConfigs.length ? rawConfigs : sanitizedConfigs, null, options); } catch { }
 
     const snapshot = buildModelQuotaSnapshot({
       cascadeModelConfigs: sanitizedConfigs,
@@ -5272,6 +5342,7 @@ async function fetchUserStatusFromHost(options = {}) {
       if (Object.keys(availMap).length) parsed.availableModelDetails = availMap;
       if (configs.length) parsed.cascadeModelConfigs = mergeModelCapabilitiesIntoConfigs(configs, availMap);
       if (sorts.length) parsed.clientModelSorts = sanitizeClientModelSorts(sorts);
+      try { persistDynamicModelAliases(configs, availMap, options); } catch { }
     }
     return parsed;
   }
@@ -5303,6 +5374,7 @@ async function fetchUserStatusFromHost(options = {}) {
       if (Object.keys(availMap).length) parsed.availableModelDetails = availMap;
       if (configs.length) parsed.cascadeModelConfigs = mergeModelCapabilitiesIntoConfigs(configs, availMap);
       if (sorts.length) parsed.clientModelSorts = sanitizeClientModelSorts(sorts);
+      try { persistDynamicModelAliases(configs, availMap, options); } catch { }
     }
     if (parsed && !options.agDir) {
       const nextScope = parsed.email ? buildAccountScopeKey(parsed.email) : null;
@@ -5373,7 +5445,7 @@ function parseTranscriptLineRecord(line, fallbackLineIdx, jobPath, brainMatch) {
   }
   if (!hasValidCreatedAt) return null;
 
-  let inp = 0, outp = 0, cap = 0, thinking = 0;
+  let inp = 0, cw = 0, outp = 0, cap = 0, thinking = 0;
   const model = event.chatModel?.modelDisplayName || event.chatModel?.responseModel || event.chatModel?.model || event.model || event.modelId || '';
   const modelExactId = event.chatModel?.modelId || event.modelId || '';
   const modelLabel = event.chatModel?.modelDisplayName || '';
@@ -5386,20 +5458,23 @@ function parseTranscriptLineRecord(line, fallbackLineIdx, jobPath, brainMatch) {
     || ((event.chatModel?.model && event.chatModel?.responseModel && event.chatModel.model !== event.chatModel.responseModel) ? event.chatModel.model : '')
   );
 
-  if (event.input_tokens != null || event.output_tokens != null || event.cache_read_tokens != null) {
-    inp = Number(event.input_tokens || 0);
-    outp = Number(event.output_tokens || 0);
-    cap = Number(event.cache_read_tokens || 0);
-    thinking = Number(event.thinking_output_tokens || 0);
+  if (event.input_tokens != null || event.output_tokens != null || event.cache_read_tokens != null || event.cache_creation_input_tokens != null) {
+    inp = Math.max(0, Number(event.input_tokens || 0) || 0);
+    cw = Math.max(0, Number(event.cache_creation_input_tokens ?? event.cacheCreationInputTokens ?? event.cacheWriteTokens ?? 0) || 0);
+    outp = Math.max(0, Number(event.output_tokens || 0) || 0);
+    cap = Math.max(0, Number(event.cache_read_tokens || 0) || 0);
+    thinking = Math.max(0, Number(event.thinking_output_tokens || 0) || 0);
   } else if (event.chatModel?.usage) {
     const u = event.chatModel.usage;
-    inp = Number(u.inputTokens || 0);
-    outp = Number(u.outputTokens || 0);
-    cap = Number(u.cacheReadTokens || 0);
-    thinking = Number(u.thinkingOutputTokens || 0);
+    inp = Math.max(0, Number(u.inputTokens || 0) || 0);
+    cw = Math.max(0, Number(u.cacheCreationInputTokens ?? u.cacheWriteTokens ?? u.cacheWriteInputTokens ?? 0) || 0);
+    outp = Math.max(0, Number(u.outputTokens || 0) || 0);
+    cap = Math.max(0, Number(u.cacheReadTokens || 0) || 0);
+    thinking = Math.max(0, Number(u.thinkingOutputTokens || 0) || 0);
   }
+  if (outp > 0 && thinking > outp) thinking = outp;
 
-  const tot = inp + outp + cap;
+  const tot = inp + cw + outp + cap;
   const cascadeIdMeta = String(event.cascadeId || (brainMatch ? brainMatch[1] : path.basename(jobPath, '.jsonl')));
   let toolNames = null;
   let commandPrograms = null;
@@ -5468,6 +5543,7 @@ function parseTranscriptLineRecord(line, fallbackLineIdx, jobPath, brainMatch) {
       ...(evError ? { error: evError } : {}),
       status: evStatus,
       inp,
+      cw,
       outp,
       cap,
       thinking,
@@ -6020,16 +6096,6 @@ async function discoverWslGeminiDirsAsync(options = {}) {
     return { distros: [], roots: [], desktopDirs: [], cliDirs: [], skippedRoots: [] };
   }
   const hasCustomOverride = Boolean(options.fs || options.wslDistros || options.wslProbeFn || options.wslProbeTimeoutMs);
-  loadPersistedPricingCatalog(options);
-  const isRuntimeHostScan = !options.agDir && !options.fs && !options.hostFetcher && !process.env.NODE_TEST_CONTEXT;
-  if (isRuntimeHostScan) {
-    const cat = getDynamicPricingCatalog();
-    const isCatalogStale = !cat.fetchedAtMs || (Date.now() - cat.fetchedAtMs) >= PRICING_CATALOG_TTL_MS;
-    if (isCatalogStale && (Date.now() - _lastPricingAutoAttemptMs) >= PRICING_AUTO_RETRY_COOLDOWN_MS) {
-      _lastPricingAutoAttemptMs = Date.now();
-      void syncPricingCatalogAsync({ force: false }).catch(() => { });
-    }
-  }
   const scopeKey = getEffectiveScanScopeKey(options);
   if (!hasCustomOverride && !options.force && wslDiscoveryCache.value && wslDiscoveryCache.scopeKey === scopeKey && (Date.now() - wslDiscoveryCache.at) < WSL_DISCOVERY_CACHE_TTL_MS) {
     return wslDiscoveryCache.value;
@@ -6939,21 +7005,15 @@ function buildDailyModelBreakdown(params) {
     const effDate = resolveLedgerCallDate(ledgerKey, c);
     if (!effDate || !/^\d{4}-\d{2}-\d{2}$/.test(effDate)) continue;
     const srcKey = c.source === 'cli' ? 'cli' : 'desktop';
-    const inp = Number(c.inputTokens ?? c.input_tokens ?? c.input ?? 0) || 0;
-    const cap = Number(c.cacheTokens ?? c.cacheReadTokens ?? c.cache_read_tokens ?? c.cached ?? 0) || 0;
-    const outp = Number(c.outputTokens ?? c.output_tokens ?? c.output ?? 0) || 0;
-    const tot = Number(c.totalTokens) || (inp + cap + outp);
-    addModelBucket(matchedLedgerKeys.has(ledgerKey) ? matchedModels[srcKey] : extraModels[srcKey], effDate, c, inp, cap, outp, tot, 1);
+    const uC = getCallTokenBreakdown(c);
+    addModelBucket(matchedLedgerKeys.has(ledgerKey) ? matchedModels[srcKey] : extraModels[srcKey], effDate, c, uC.inp + uC.cw, uC.cap, uC.out, uC.tot, 1);
   }
 
   for (const r of recentRequests) {
     if (matchedTranscriptReqs && matchedTranscriptReqs.has(r)) continue;
     const srcKey = r.source === 'cli' ? 'cli' : 'desktop';
-    const inp = Number(r.inputTokens) || 0;
-    const cap = Number(r.cacheTokens ?? r.cacheReadTokens ?? 0) || 0;
-    const outp = Number(r.outputTokens) || 0;
-    const tot = Number(r.totalTokens) || (inp + cap + outp);
-    addModelBucket(matchedModels[srcKey], r.date, r, inp, cap, outp, tot, 1);
+    const uR = getCallTokenBreakdown(r);
+    addModelBucket(matchedModels[srcKey], r.date, r, uR.inp + uR.cw, uR.cap, uR.out, uR.tot, 1);
   }
 
   const appendScaledDayBuckets = (dayOut, srcDay, authTotal, state) => {
@@ -7085,6 +7145,7 @@ function buildDailyModelBreakdown(params) {
  * @param {object} extraContext
  */
 async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
+  ensurePersistedPricingCatalogReady(options);
   const { home, agDir, agCliDir } = resolvePrimaryGeminiDirs(options);
 
   const archivePathV1 = path.join(agDir, 'token_usage_archive_v1.json');
@@ -7365,12 +7426,17 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
           );
           if (isUsageUpdated) {
             existingReq.inputTokens = rec.inp;
+            if (rec.cw > 0) {
+              existingReq.cacheWriteTokens = rec.cw;
+              existingReq.cacheCreationInputTokens = rec.cw;
+            }
             existingReq.cacheTokens = rec.cap;
             existingReq.cacheReadTokens = rec.cap;
             existingReq.outputTokens = rec.outp;
             existingReq.thinkingTokens = rec.thinking;
             existingReq.totalTokens = rec.tot;
             existingReq.status = rec.status || existingReq.status;
+            if (rec.error) existingReq.error = rec.error;
             existingReq.date = dateKey;
             if (rec.created_at) existingReq.created_at = rec.created_at;
             existingReq.timestamp = parsedDate.getTime();
@@ -7379,14 +7445,19 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
             existingReq.model = rec.model;
             existingReq.modelKey = normalizeModelId(rec.model);
           }
-          if (isUsageUpdated || getCollectorModelRank(rec.model) >= getCollectorModelRank(existingReq.model)) {
-            const enrichedCost = calculateRequestApiCost(existingReq);
-            existingReq.isPriced = enrichedCost.isPriced;
-            existingReq.costUSD = enrichedCost.costUSD ?? 0;
-          }
           if (!existingReq.requestedModel && rec.requestedModel) existingReq.requestedModel = rec.requestedModel;
           if (!existingReq.modelExactId && rec.modelExactId) existingReq.modelExactId = rec.modelExactId;
           if (!existingReq.modelLabel && rec.modelLabel) existingReq.modelLabel = rec.modelLabel;
+          if (isUsageUpdated || getCollectorModelRank(rec.model) >= getCollectorModelRank(existingReq.model)) {
+            const enrichedCost = calculateRequestApiCost(existingReq);
+            if (enrichedCost.isPriced && enrichedCost.modelKey) existingReq.modelKey = enrichedCost.modelKey;
+            existingReq.isPriced = enrichedCost.isPriced;
+            const failedExisting = isFailedOrCanceledCall(existingReq);
+            existingReq.costUSD = failedExisting ? 0 : (enrichedCost.costUSD ?? 0);
+            if (failedExisting && enrichedCost.isPriced && (enrichedCost.costUSD ?? 0) > 0) {
+              existingReq.failedCostUSD = enrichedCost.costUSD;
+            }
+          }
           if (existingReq.ttftSec == null && rec.ttftSec != null) existingReq.ttftSec = rec.ttftSec;
           if (existingReq.streamingSec == null && rec.streamingSec != null) existingReq.streamingSec = rec.streamingSec;
           if (existingReq.durationSec == null && (existingReq.ttftSec != null || existingReq.streamingSec != null)) {
@@ -7429,7 +7500,8 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
           srcMap[dateKey] = { total: 0, input: 0, output: 0, cache: 0, steps: 0 };
         }
         srcMap[dateKey].total += rec.tot;
-        srcMap[dateKey].input += rec.inp;
+        srcMap[dateKey].input += rec.inp + (rec.cw || 0);
+        if (rec.cw > 0) srcMap[dateKey].cacheWrite = (srcMap[dateKey].cacheWrite || 0) + rec.cw;
         srcMap[dateKey].output += rec.outp;
         srcMap[dateKey].cache += rec.cap;
         srcMap[dateKey].steps += 1;
@@ -7471,6 +7543,7 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
           ...(rec.subagentType ? { subagentType: rec.subagentType } : {}),
           modelKey,
           inputTokens: rec.inp,
+          ...(rec.cw > 0 ? { cacheWriteTokens: rec.cw, cacheCreationInputTokens: rec.cw } : {}),
           cacheTokens: rec.cap,
           cacheReadTokens: rec.cap,
           outputTokens: rec.outp,
@@ -7485,8 +7558,13 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
           timestamp: parsedDate.getTime()
         };
         const costCalc = calculateRequestApiCost(reqObj);
+        if (costCalc.isPriced && costCalc.modelKey) reqObj.modelKey = costCalc.modelKey;
         reqObj.isPriced = costCalc.isPriced;
-        reqObj.costUSD = costCalc.costUSD ?? 0;
+        const failedReqObj = isFailedOrCanceledCall(reqObj);
+        reqObj.costUSD = failedReqObj ? 0 : (costCalc.costUSD ?? 0);
+        if (failedReqObj && costCalc.isPriced && (costCalc.costUSD ?? 0) > 0) {
+          reqObj.failedCostUSD = costCalc.costUSD;
+        }
 
         seenEvents.set(rec.eventId, reqObj);
         recentRequests.push(reqObj);
@@ -7843,7 +7921,8 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
     await recordModelCallsLockedAsync(ledgerUpdates, {
       agDir,
       trustTranscriptDate: true,
-      ...(sessionWindowsForHistory ? { accountSessions: sessionWindowsForHistory } : {})
+      ...(sessionWindowsForHistory ? { accountSessions: sessionWindowsForHistory } : {}),
+      ...(livePlanStatus?.email ? { liveConfirmedAccount: { email: livePlanStatus.email, verifiedAtMs: Date.now() } } : {})
     });
   }
 
@@ -7972,16 +8051,17 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
     const uC = getCallTokenBreakdown(c);
     if (uC.tot <= 0) continue;
     const cSrc = c.source === 'cli' ? 'cli' : 'desktop';
-    accumulateDailyEntry(unionBySource[cSrc], effDate, uC.inp, uC.cap, uC.out, uC.tot, 1);
+    accumulateDailyEntry(unionBySource[cSrc], effDate, uC.inp + uC.cw, uC.cap, uC.out, uC.tot, 1);
   }
 
   const nextUnpersistedBySource = { desktop: {}, cli: {} };
   for (const r of recentRequests) {
     if (matchedTranscriptReqs.has(r)) continue;
-    const rInp = Number(r.inputTokens) || 0;
-    const rCap = Number(r.cacheTokens ?? r.cacheReadTokens ?? 0) || 0;
-    const rOut = Number(r.outputTokens) || 0;
-    const rTot = Number(r.totalTokens) || (rInp + rCap + rOut);
+    const uR = getCallTokenBreakdown(r);
+    const rInp = uR.inp + uR.cw;
+    const rCap = uR.cap;
+    const rOut = uR.out;
+    const rTot = uR.tot;
     if (rTot <= 0) continue;
     const rSrc = r.source === 'cli' ? 'cli' : 'desktop';
     accumulateDailyEntry(unionBySource[rSrc], r.date, rInp, rCap, rOut, rTot, 1);
@@ -8114,7 +8194,10 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
   let currentMonthInput = 0, currentMonthOutput = 0, currentMonthCache = 0, currentMonthSteps = 0;
   let archDeskUncovSteps = 0, archDeskUncovTokens = 0;
   let archCliUncovSteps = 0, archCliUncovTokens = 0;
+  let archLegacyUnallocUncovSteps = 0, archLegacyUnallocUncovTokens = 0;
   let archMonthUncovSteps = 0, archMonthUncovTokens = 0;
+  let archMonthDeskUncovSteps = 0, archMonthDeskUncovTokens = 0;
+  let archMonthCliUncovSteps = 0, archMonthCliUncovTokens = 0;
 
   for (const k of Array.from(allDateKeys).sort()) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(k)) continue;
@@ -8180,11 +8263,17 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
     const fuSteps = fU.total > 0 ? Math.max(1, fU.steps || 0) : 0;
     const pudSteps = pUD.total > 0 ? Math.max(1, pUD.steps || 0) : 0;
     const pucSteps = pUC.total > 0 ? Math.max(1, pUC.steps || 0) : 0;
-    archDeskUncovTokens += pUD.total + fD.total + fU.total;
-    archDeskUncovSteps += pudSteps + fdSteps + fuSteps;
+    archDeskUncovTokens += pUD.total + fD.total;
+    archDeskUncovSteps += pudSteps + fdSteps;
     archCliUncovTokens += pUC.total + fC.total;
     archCliUncovSteps += pucSteps + fcSteps;
+    archLegacyUnallocUncovTokens += fU.total;
+    archLegacyUnallocUncovSteps += fuSteps;
     if (k.startsWith(monthPrefix)) {
+      archMonthDeskUncovTokens += pUD.total + fD.total;
+      archMonthDeskUncovSteps += pudSteps + fdSteps;
+      archMonthCliUncovTokens += pUC.total + fC.total;
+      archMonthCliUncovSteps += pucSteps + fcSteps;
       archMonthUncovTokens += pUD.total + pUC.total + fD.total + fC.total + fU.total;
       archMonthUncovSteps += pudSteps + pucSteps + fdSteps + fcSteps + fuSteps;
     }
@@ -8217,10 +8306,10 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
   const deskUnpriced = aggregateUnpriced(desktopRecentUnpriced, archDeskUncovSteps, archDeskUncovTokens);
   const cliUnpriced = aggregateUnpriced(cliRecentUnpriced, archCliUncovSteps, archCliUncovTokens);
 
-  const totalUnpricedCount = deskUnpriced.count + cliUnpriced.count;
-  const totalUnpricedTokens = deskUnpriced.tokens + cliUnpriced.tokens;
+  const totalUnpricedCount = deskUnpriced.count + cliUnpriced.count + archLegacyUnallocUncovSteps;
+  const totalUnpricedTokens = deskUnpriced.tokens + cliUnpriced.tokens + archLegacyUnallocUncovTokens;
   const totalUnpricedReasons = {
-    missingModel: deskUnpriced.reasons.missingModel + cliUnpriced.reasons.missingModel,
+    missingModel: deskUnpriced.reasons.missingModel + cliUnpriced.reasons.missingModel + archLegacyUnallocUncovSteps,
     unsupportedModel: deskUnpriced.reasons.unsupportedModel + cliUnpriced.reasons.unsupportedModel,
     missingUsage: deskUnpriced.reasons.missingUsage + cliUnpriced.reasons.missingUsage
   };
@@ -8239,22 +8328,37 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
     .map(([, c]) => c);
   const currentMonthUnmatchedReqs = unmatchedRecentUnpriced.filter(r => r.date && String(r.date).startsWith(monthPrefix));
   const monthUnpriced = aggregateUnpriced(currentMonthUnmatchedReqs, archMonthUncovSteps, archMonthUncovTokens);
+  const monthDeskUnpriced = aggregateUnpriced(currentMonthUnmatchedReqs.filter(r => r.source === 'desktop'), archMonthDeskUncovSteps, archMonthDeskUncovTokens);
+  const monthCliUnpriced = aggregateUnpriced(currentMonthUnmatchedReqs.filter(r => r.source === 'cli'), archMonthCliUncovSteps, archMonthCliUncovTokens);
   const costEstimateCurrentMonth = summarizeApiCost(
     currentMonthCalls,
     monthUnpriced.count,
     monthUnpriced.reasons,
     monthUnpriced.tokens
   );
+  const costEstimateCurrentMonthDesktop = summarizeApiCost(
+    currentMonthCalls.filter(c => (c.source || 'desktop') === 'desktop'),
+    monthDeskUnpriced.count,
+    monthDeskUnpriced.reasons,
+    monthDeskUnpriced.tokens
+  );
+  const costEstimateCurrentMonthCli = summarizeApiCost(
+    currentMonthCalls.filter(c => c.source === 'cli'),
+    monthCliUnpriced.count,
+    monthCliUnpriced.reasons,
+    monthCliUnpriced.tokens
+  );
 
-  // 9. 参考模型折算（官方标准价格表 2026-11-08）
+  // 9. 参考模型折算（动态本地日期口径，自动遵循 2027-01-01 3.8 Flash 恢复正价与在线价目更新）
   const referenceCostAll = calculateReferenceModelCost({
     inputTokens: totalInputTokens,
     outputTokens: totalOutputTokens,
     cacheTokens: totalCacheTokens,
     totalTokens: grandTotalTokens
   }, 'gemini-3.8-flash', {
-    pricingDate: '2026-11-08',
-    mode: 'all'
+    pricingDate: todayKey,
+    mode: 'all',
+    isAggregate: true
   });
 
   const referenceCostCurrentMonth = calculateReferenceModelCost({
@@ -8263,8 +8367,9 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
     cacheTokens: currentMonthCache,
     totalTokens: monthTokens
   }, 'gemini-3.8-flash', {
-    pricingDate: '2026-11-08',
-    mode: 'all'
+    pricingDate: todayKey,
+    mode: 'all',
+    isAggregate: true
   });
 
   const referenceCostHybrid = calculateReferenceModelCost({
@@ -8273,8 +8378,9 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
     cacheTokens: totalCacheTokens,
     totalTokens: grandTotalTokens
   }, 'gemini-3.8-flash', {
-    pricingDate: '2026-11-09',
+    pricingDate: todayKey,
     mode: 'unpriced_only',
+    isAggregate: true,
     knownUsage: {
       byCategory: costEstimateAll.byCategory,
       costUSD: costEstimateAll.pricedCostUSD
@@ -8287,13 +8393,52 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
     cacheTokens: currentMonthCache,
     totalTokens: monthTokens
   }, 'gemini-3.8-flash', {
-    pricingDate: '2026-11-09',
+    pricingDate: todayKey,
     mode: 'unpriced_only',
+    isAggregate: true,
     knownUsage: {
       byCategory: costEstimateCurrentMonth.byCategory,
       costUSD: costEstimateCurrentMonth.pricedCostUSD
     }
   });
+
+  const sumSourceMapTotals = (srcDailyMap) => {
+    let inp = 0, outp = 0, cap = 0, tot = 0, mInp = 0, mOutp = 0, mCap = 0, mTot = 0;
+    for (const [dk, rec] of Object.entries(srcDailyMap || {})) {
+      if (!rec) continue;
+      inp += Number(rec.input) || 0;
+      outp += Number(rec.output) || 0;
+      cap += Number(rec.cache) || 0;
+      tot += Number(rec.total) || 0;
+      if (dk.startsWith(monthPrefix)) {
+        mInp += Number(rec.input) || 0;
+        mOutp += Number(rec.output) || 0;
+        mCap += Number(rec.cache) || 0;
+        mTot += Number(rec.total) || 0;
+      }
+    }
+    return { inp, outp, cap, tot, mInp, mOutp, mCap, mTot };
+  };
+  const deskTot = sumSourceMapTotals(mergedDesktop);
+  const cliTot = sumSourceMapTotals(mergedCli);
+  const referenceCostBySource = {
+    all: {
+      all: referenceCostAll,
+      currentMonth: referenceCostCurrentMonth,
+      hybrid: referenceCostHybrid,
+      currentMonthHybrid: referenceCostCurrentMonthHybrid
+    },
+    desktop: buildRefCostBundle(
+      deskTot.inp, deskTot.outp, deskTot.cap, deskTot.tot,
+      deskTot.mInp, deskTot.mOutp, deskTot.mCap, deskTot.mTot,
+      costEstimateDesktop, costEstimateCurrentMonthDesktop, todayKey
+    ),
+    cli: buildRefCostBundle(
+      cliTot.inp, cliTot.outp, cliTot.cap, cliTot.tot,
+      cliTot.mInp, cliTot.mOutp, cliTot.mCap, cliTot.mTot,
+      costEstimateCli, costEstimateCurrentMonthCli, todayKey
+    )
+  };
 
   const costEstimate = costEstimateAll;
 
@@ -8364,9 +8509,10 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
     const ingest = (c) => {
       if (!c || typeof c !== 'object') return;
       const inp = Math.max(0, Number(c.inputTokens ?? c.input_tokens ?? c.input ?? 0) || 0);
+      const cw = Math.max(0, Number(c.cacheWriteTokens ?? c.cacheCreationInputTokens ?? c.cache_creation_input_tokens ?? c.cacheWriteInputTokens ?? 0) || 0);
       const cache = Math.max(0, Number(c.cacheReadTokens ?? c.cacheTokens ?? c.cache_read_tokens ?? c.cached ?? 0) || 0);
       const outp = Math.max(0, Number(c.outputTokens ?? c.output_tokens ?? c.output ?? 0) || 0);
-      const tot = inp + cache + outp;
+      const tot = inp + cw + cache + outp;
       if (tot <= 0 && !c.error && c.status !== 'streaming') return;
       const ts = getCallSortTimestamp(c);
       if (!Number.isFinite(ts) || ts <= 0) return;
@@ -8390,7 +8536,7 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
             streamingTps: c.streamingTps ?? liveMatched.streamingTps ?? null
           };
         }
-        byKey.set(key, { c: viewCall, ts, inp, cache, outp, tot });
+        byKey.set(key, { c: viewCall, ts, inp, cw, cache, outp, tot });
       }
     };
     for (const c of mergedCalls) ingest(c);
@@ -8405,7 +8551,7 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
       if (sb !== sa) return sb - sa;
       return String(b.c.callId || '').localeCompare(String(a.c.callId || ''));
     });
-    return sorted.slice(0, 300).map(({ c, ts, inp, cache, outp, tot }) => {
+    return sorted.slice(0, 300).map(({ c, ts, inp, cw, cache, outp, tot }) => {
       const ttftSec = (c.ttftSec != null && Number.isFinite(Number(c.ttftSec)) && Number(c.ttftSec) >= 0)
         ? Number(Number(c.ttftSec).toFixed(4))
         : null;
@@ -8438,31 +8584,31 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
         : ((c.streamingTps != null && Number.isFinite(Number(c.streamingTps)) && Number(c.streamingTps) > 0)
           ? Number(Number(c.streamingTps).toFixed(1))
           : ((outp > 0 && streamingSec !== null && streamingSec > 0) ? Number((outp / streamingSec).toFixed(1)) : null));
-      const totalInput = inp + cache;
+      const totalInput = inp + cw + cache;
       const cacheReadPct = totalInput > 0 ? Number(((cache / totalInput) * 100).toFixed(1)) : null;
       const exactId = c.modelExactId || resolveStableModelId(c, modelConfigs) || null;
-      const modelKey = c.modelKey || normalizeModelId(exactId || c.model || '') || null;
-      let isPriced = Boolean(c.isPriced);
-      let costUSD = (isPriced && Number.isFinite(Number(c.costUSD))) ? Number(c.costUSD) : 0;
-      if (!isPriced && (exactId || c.model || modelKey) && tot > 0) {
-        const calc = calculateRequestApiCost({
-          ...c,
-          model: exactId || c.model || modelKey,
-          modelKey,
-          inputTokens: inp,
-          cacheReadTokens: cache,
-          cacheTokens: cache,
-          outputTokens: outp,
-          totalTokens: tot
-        });
-        if (calc && calc.isPriced) {
-          isPriced = true;
-          costUSD = Number(calc.costUSD || 0);
-        }
-      }
       const status = c.status === 'streaming' ? 'streaming' : 'final';
       const errText = c.error ? String(c.error).slice(0, 200) : null;
       const outcomeStatus = c.outcomeStatus || (errText ? 'failed' : (status === 'streaming' ? 'streaming' : 'success'));
+      const isFailed = isFailedOrCanceledCall({ error: errText, outcomeStatus, status });
+      const liveCalc = calculateRequestApiCost({
+        ...c,
+        model: c.model || exactId || c.modelKey || '',
+        modelExactId: exactId || c.modelExactId,
+        inputTokens: inp,
+        cacheWriteTokens: cw,
+        cacheReadTokens: cache,
+        cacheTokens: cache,
+        outputTokens: outp,
+        totalTokens: tot
+      });
+      const modelKey = liveCalc?.modelKey || c.modelKey || normalizeModelId(exactId || c.model || '') || null;
+      const isPriced = Boolean(liveCalc?.isPriced || c.isPriced);
+      const rawCostUSD = liveCalc?.isPriced
+        ? Number(liveCalc.costUSD || 0)
+        : ((c.isPriced && Number.isFinite(Number(c.costUSD))) ? Number(c.costUSD) : 0);
+      const costUSD = isFailed ? 0 : rawCostUSD;
+      const failedCostUSD = (isFailed && isPriced) ? rawCostUSD : 0;
       const reqMeta = resolveRequestedModelDisplay(
         c.requestedModel || c.requestedModelRaw || null,
         modelConfigs,
@@ -8489,12 +8635,14 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
         accountScopeKey: isValidAccountScopeKey(c.accountScopeKey) ? c.accountScopeKey : null,
         accountAttributionConfidence: c.accountAttributionConfidence || null,
         inputTokens: inp,
+        ...(cw > 0 ? { cacheWriteTokens: cw, cacheCreationInputTokens: cw } : {}),
         cacheReadTokens: cache,
         outputTokens: outp,
         thinkingTokens: Math.max(0, Number(c.thinkingTokens || 0) || 0),
         totalTokens: tot,
         cacheReadPct,
         costUSD: isPriced ? Number(costUSD.toFixed(6)) : null,
+        ...(isFailed ? { isFailed: true, failedCostUSD: Number(failedCostUSD.toFixed(6)) } : {}),
         isPriced,
         ttftSec,
         streamingSec,
@@ -8646,6 +8794,205 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
     },
     now
   });
+  // 构建后端单一权威按日成本账本 (H3 & H10)：
+  // 1) 按调用真实发生日期分段计价，彻底对齐顶栏 / 4 卡 / 热力图 / 汇总条 / 周期实测分析；
+  // 2) 自动剥离失败/超时/取消请求进入 failedCostUSD / failedCallsCount，不虚增有效花费主账；
+  // 3) 计算真实断缓存冷输入损耗 (仅非首步、上下文 >= 20K 且命中 < 80% 的冷重算额外成本)。
+  const buildDailyCostLedgerBySource = () => {
+    const emptyDay = () => ({
+      pricedCostUSD: 0,
+      residualCostUSD: 0,
+      hybridCostUSD: 0,
+      failedCostUSD: 0,
+      failedCallsCount: 0,
+      effectiveCallsCount: 0,
+      unpricedEffectiveCallsCount: 0,
+      pricedTokens: 0,
+      pricedInputTokens: 0,
+      pricedCacheWriteTokens: 0,
+      pricedCacheTokens: 0,
+      pricedOutputTokens: 0,
+      failedInputTokens: 0,
+      failedCacheTokens: 0,
+      failedOutputTokens: 0,
+      coldMissLossUSD: 0,
+      coldMissCallsCount: 0,
+      byCategoryCostUSD: {
+        inputUSD: 0,
+        cacheWriteUSD: 0,
+        cacheReadUSD: 0,
+        outputUSD: 0,
+        hybridInputUSD: 0,
+        hybridCacheWriteUSD: 0,
+        hybridCacheReadUSD: 0,
+        hybridOutputUSD: 0
+      },
+      byModelCostUSD: {}
+    });
+
+    const maps = { all: {}, desktop: {}, cli: {} };
+    const ensureDay = (src, dk) => {
+      if (!maps[src][dk]) maps[src][dk] = emptyDay();
+      return maps[src][dk];
+    };
+
+    const allDatedCalls = [];
+    for (const [ledgerKey, c] of finalCallsEntries) {
+      if (!c) continue;
+      const dKey = resolveLedgerCallDate(ledgerKey, c);
+      if (!dKey || !/^\d{4}-\d{2}-\d{2}$/.test(dKey)) continue;
+      const uC = getCallTokenBreakdown(c);
+      if (uC.tot <= 0) continue;
+      allDatedCalls.push({ c, dKey, u: uC, src: c.source === 'cli' ? 'cli' : 'desktop' });
+    }
+    for (const r of recentRequests) {
+      if (matchedTranscriptReqs.has(r)) continue;
+      const dKey = r.date && /^\d{4}-\d{2}-\d{2}$/.test(String(r.date)) ? String(r.date).slice(0, 10) : null;
+      if (!dKey) continue;
+      const uR = getCallTokenBreakdown(r);
+      if (uR.tot <= 0) continue;
+      allDatedCalls.push({ c: r, dKey, u: uR, src: r.source === 'cli' ? 'cli' : 'desktop' });
+    }
+
+    // 按会话内时间顺序排序，用于精确识别“非首步”真实断缓存调用
+    allDatedCalls.sort((a, b) => {
+      const tsA = getCallSortTimestamp(a.c) || 0;
+      const tsB = getCallSortTimestamp(b.c) || 0;
+      if (tsA !== tsB) return tsA - tsB;
+      return (a.c.stepIndex ?? 0) - (b.c.stepIndex ?? 0);
+    });
+    const seenSessionFirstEffective = new Set();
+
+    const applyToBucket = (day, c, u, calc, isFailed, isColdMiss, coldMissLossUSD, mBucket) => {
+      if (isFailed) {
+        day.failedCallsCount += 1;
+        day.failedInputTokens += u.inp + u.cw;
+        day.failedCacheTokens += u.cap;
+        day.failedOutputTokens += u.out;
+        if (calc.isPriced && Number.isFinite(calc.costUSD)) {
+          day.failedCostUSD += calc.costUSD;
+        }
+        return;
+      }
+      day.effectiveCallsCount += 1;
+      if (calc.isPriced) {
+        day.pricedCostUSD += calc.costUSD;
+        day.byCategoryCostUSD.inputUSD += calc.inputCostUSD || 0;
+        day.byCategoryCostUSD.cacheWriteUSD += calc.cacheWriteCostUSD || 0;
+        day.byCategoryCostUSD.cacheReadUSD += calc.cacheReadCostUSD || 0;
+        day.byCategoryCostUSD.outputUSD += calc.outputCostUSD || 0;
+        day.pricedTokens += calc.totalTokens || u.tot;
+        day.pricedInputTokens += calc.inputTokens || u.inp;
+        day.pricedCacheWriteTokens += calc.cacheWriteTokens || u.cw;
+        day.pricedCacheTokens += calc.cacheReadTokens || u.cap;
+        day.pricedOutputTokens += calc.outputTokens || u.out;
+        const mKey = (mBucket && mBucket.isAttributed && mBucket.variantKey) ? mBucket.variantKey : calc.modelKey;
+        const mLabel = (mBucket && mBucket.isAttributed && mBucket.variantLabel) ? mBucket.variantLabel : (c.modelLabel || calc.modelKey);
+        if (!day.byModelCostUSD[mKey]) {
+          day.byModelCostUSD[mKey] = { costUSD: 0, calls: 0, tokens: 0, modelKey: calc.modelKey, modelLabel: mLabel };
+        }
+        day.byModelCostUSD[mKey].costUSD += calc.costUSD;
+        day.byModelCostUSD[mKey].calls += 1;
+        day.byModelCostUSD[mKey].tokens += calc.totalTokens || u.tot;
+        if (isColdMiss && coldMissLossUSD > 0) {
+          day.coldMissLossUSD += coldMissLossUSD;
+          day.coldMissCallsCount += 1;
+        }
+      } else {
+        day.unpricedEffectiveCallsCount += 1;
+      }
+    };
+
+    for (const item of allDatedCalls) {
+      const { c, dKey, u, src } = item;
+      const calc = calculateRequestApiCost({ ...c, date: dKey });
+      const isFailed = isFailedOrCanceledCall(c);
+      let isColdMiss = false;
+      let coldMissLossUSD = 0;
+      if (!isFailed && calc.isPriced) {
+        const cidKey = c.cascadeId ? `${src}:${String(c.cascadeId).toLowerCase()}` : null;
+        const isFirstInSess = cidKey ? !seenSessionFirstEffective.has(cidKey) : false;
+        if (cidKey) seenSessionFirstEffective.add(cidKey);
+        const totalIn = u.inp + u.cw + u.cap;
+        const hitRatio = totalIn > 0 ? (u.cap / totalIn) : 1;
+        if (!isFirstInSess && totalIn >= 20000 && hitRatio < 0.80 && calc.matchedTier) {
+          const coldRateDelta = Math.max(0, (calc.matchedTier.inputPerMillion || 0) - (calc.matchedTier.cacheReadPerMillion || 0));
+          const extraColdTokens = Math.max(0, (u.inp + u.cw) - totalIn * 0.05);
+          coldMissLossUSD = (extraColdTokens * coldRateDelta) / 1e6;
+          if (coldMissLossUSD > 0) isColdMiss = true;
+        }
+      }
+      const mBucket = resolveModelUsageBucket(c, compactModelConfigs, livePlanStatus?.availableModelDetails || null);
+      applyToBucket(ensureDay('all', dKey), c, u, calc, isFailed, isColdMiss, coldMissLossUSD, mBucket);
+      applyToBucket(ensureDay(src, dKey), c, u, calc, isFailed, isColdMiss, coldMissLossUSD, mBucket);
+    }
+
+    const finalizeSource = (src, srcDailyMap) => {
+      const outMap = {};
+      const dateSet = new Set([...Object.keys(srcDailyMap || {}), ...Object.keys(maps[src])]);
+      for (const dk of Array.from(dateSet).sort()) {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(dk)) continue;
+        const day = maps[src][dk] || emptyDay();
+        const tokRec = srcDailyMap?.[dk] || null;
+        let resInCost = 0, resCapCost = 0, resOutCost = 0, residualCost = 0;
+        if (tokRec && Number(tokRec.total) > 0) {
+          const resIn = Math.max(0, (Number(tokRec.input) || 0) - (day.pricedInputTokens + day.pricedCacheWriteTokens + day.failedInputTokens));
+          const resCap = Math.max(0, (Number(tokRec.cache) || 0) - (day.pricedCacheTokens + day.failedCacheTokens));
+          const resOut = Math.max(0, (Number(tokRec.output) || 0) - (day.pricedOutputTokens + day.failedOutputTokens));
+          if (resIn + resCap + resOut > 0) {
+            const refRes = calculateReferenceModelCost({
+              inputTokens: resIn,
+              cacheTokens: resCap,
+              outputTokens: resOut,
+              totalTokens: resIn + resCap + resOut
+            }, 'gemini-3.8-flash', { pricingDate: dk, mode: 'all', isAggregate: true });
+            resInCost = refRes.inputCostUSD || 0;
+            resCapCost = refRes.cacheCostUSD || 0;
+            resOutCost = refRes.outputCostUSD || 0;
+            residualCost = refRes.totalCostUSD || 0;
+          }
+        }
+        const byModelRounded = {};
+        for (const [mk, mv] of Object.entries(day.byModelCostUSD)) {
+          byModelRounded[mk] = {
+            ...mv,
+            costUSD: Number(mv.costUSD.toFixed(6))
+          };
+        }
+        outMap[dk] = {
+          pricedCostUSD: Number(day.pricedCostUSD.toFixed(6)),
+          residualCostUSD: Number(residualCost.toFixed(6)),
+          hybridCostUSD: Number((day.pricedCostUSD + residualCost).toFixed(6)),
+          failedCostUSD: Number(day.failedCostUSD.toFixed(6)),
+          failedCallsCount: day.failedCallsCount,
+          effectiveCallsCount: day.effectiveCallsCount,
+          unpricedEffectiveCallsCount: day.unpricedEffectiveCallsCount,
+          coldMissLossUSD: Number(day.coldMissLossUSD.toFixed(6)),
+          coldMissCallsCount: day.coldMissCallsCount,
+          byCategoryCostUSD: {
+            inputUSD: Number(day.byCategoryCostUSD.inputUSD.toFixed(6)),
+            cacheWriteUSD: Number(day.byCategoryCostUSD.cacheWriteUSD.toFixed(6)),
+            cacheReadUSD: Number(day.byCategoryCostUSD.cacheReadUSD.toFixed(6)),
+            outputUSD: Number(day.byCategoryCostUSD.outputUSD.toFixed(6)),
+            hybridInputUSD: Number((day.byCategoryCostUSD.inputUSD + resInCost).toFixed(6)),
+            hybridCacheWriteUSD: Number(day.byCategoryCostUSD.cacheWriteUSD.toFixed(6)),
+            hybridCacheReadUSD: Number((day.byCategoryCostUSD.cacheReadUSD + resCapCost).toFixed(6)),
+            hybridOutputUSD: Number((day.byCategoryCostUSD.outputUSD + resOutCost).toFixed(6))
+          },
+          byModelCostUSD: byModelRounded
+        };
+      }
+      return outMap;
+    };
+
+    return {
+      all: finalizeSource('all', dailyMapAll),
+      desktop: finalizeSource('desktop', mergedDesktop),
+      cli: finalizeSource('cli', mergedCli)
+    };
+  };
+  const dailyCostBySource = buildDailyCostLedgerBySource();
+
   const archiveMap = new Map();
   const dailyInsightExtras = new Map();
   for (const [ledgerKey, c] of finalCallsEntries) {
@@ -8655,7 +9002,11 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
     if (!dKey || !/^\d{4}-\d{2}-\d{2}$/.test(dKey)) continue;
     const uC = getCallTokenBreakdown(c);
     if (uC.tot <= 0) continue;
-    const costV = (c.isPriced && Number.isFinite(Number(c.costUSD))) ? Number(c.costUSD) : 0;
+    const isFailedCall = isFailedOrCanceledCall(c);
+    const liveCallCalc = calculateRequestApiCost({ ...c, date: dKey });
+    const costV = (!isFailedCall && liveCallCalc.isPriced && Number.isFinite(Number(liveCallCalc.costUSD)))
+      ? Number(liveCallCalc.costUSD)
+      : 0;
     let de = dailyInsightExtras.get(dKey);
     if (!de) { de = { costUSD: 0, calls: 0, sessions: new Set() }; dailyInsightExtras.set(dKey, de); }
     de.costUSD += costV;
@@ -8787,6 +9138,7 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
     recentRequestLogs,
     crossSessionInsights,
     dynamicPricingCatalog: getDynamicPricingCatalog(),
+    dynamicModelAliases: getDynamicModelAliases(),
     cascadeModelConfigs: compactModelConfigs,
     modelCapabilitiesById: livePlanStatus?.availableModelDetails || null,
     currentPeriod: {
@@ -8823,6 +9175,12 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
       desktop: costEstimateDesktop,
       cli: costEstimateCli
     },
+    costEstimateCurrentMonthBySource: {
+      all: costEstimateCurrentMonth,
+      desktop: costEstimateCurrentMonthDesktop,
+      cli: costEstimateCurrentMonthCli
+    },
+    referenceCostBySource,
     cacheReadStatsBySource: {
       all: cacheReadStatsAll,
       desktop: cacheReadStatsDesktop,
@@ -8873,6 +9231,8 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
       legacyUnallocated: mergedLegacyUnallocated
     },
     dailyModelMapBySource: modelBreakdown.dailyModelMapBySource,
+    dailyCostMap: dailyCostBySource.all,
+    dailyCostBySource,
     modelMetaByKey: modelBreakdown.modelMetaByKey
   };
 
@@ -9370,7 +9730,7 @@ function parseTranscriptForSessionTimeline(transcriptPath, cascadeId, convDir, s
   const subagentLinks = [];
   const rawSteps = [];
   const toolEntries = [];
-  const uuidExtractRe = /"conversationId"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/gi;
+  const uuidExtractRe = /["']?conversationId["']?\s*[:=]\s*["']?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})["']?/gi;
 
   if (!transcriptPath || !fs.existsSync(transcriptPath)) {
     return { turns, calls, subagentLinks, rawSteps, toolEntries };
@@ -9592,12 +9952,12 @@ function parseTranscriptForSessionTimeline(transcriptPath, cascadeId, convDir, s
           error: tc.error || event.error || null,
           durationSec: tc.durationSec ?? tc.duration_sec ?? null
         });
-        if (tc.name === 'invoke_subagent' || tc.name === 'send_message') {
+        if (tc.name === 'invoke_subagent' || tc.name === 'send_message' || tc.name === 'swarm') {
           const cleanArg = (v) => (typeof v === 'string' ? v.replace(/^"|"$/g, '').trim() : '');
-          const roleArg = cleanArg(tc.args?.Role);
-          const typeArg = cleanArg(tc.args?.TypeName);
-          const rcptArg = cleanArg(tc.args?.Recipient);
-          const promptArg = cleanArg(tc.args?.Prompt ?? tc.args?.Message);
+          const roleArg = cleanArg(tc.args?.Role || tc.args?.name);
+          const typeArg = cleanArg(tc.args?.TypeName || (tc.name === 'swarm' ? `swarm:${cleanArg(tc.args?.action) || 'worker'}` : ''));
+          const rcptArg = cleanArg(tc.args?.Recipient || tc.args?.name);
+          const promptArg = cleanArg(tc.args?.Prompt ?? tc.args?.Message ?? tc.args?.brief);
           pendingInvokes.push({
             stepIndex,
             toolName: tc.name,
@@ -9629,7 +9989,7 @@ function parseTranscriptForSessionTimeline(transcriptPath, cascadeId, convDir, s
         let matchedInvoke = null;
         for (let pIdx = pendingInvokes.length - 1; pIdx >= 0; pIdx--) {
           const inv = pendingInvokes[pIdx];
-          if (inv.toolName === 'invoke_subagent' && (stepIndex === null || inv.stepIndex === null || Math.abs(stepIndex - inv.stepIndex) <= 15)) {
+          if ((inv.toolName === 'invoke_subagent' || inv.toolName === 'swarm') && (stepIndex === null || inv.stepIndex === null || Math.abs(stepIndex - inv.stepIndex) <= 15)) {
             matchedInvoke = inv;
             break;
           }
@@ -9662,17 +10022,25 @@ function parseTranscriptForSessionTimeline(transcriptPath, cascadeId, convDir, s
     }
 
     const u = event.chatModel?.usage || null;
-    const hasTokenFields = event.input_tokens != null || event.output_tokens != null || event.cache_read_tokens != null || u != null;
+    const hasTokenFields = event.input_tokens != null || event.cache_creation_input_tokens != null || event.output_tokens != null || event.cache_read_tokens != null || u != null;
     if (!hasTokenFields && !event.error && event.type !== 'PLANNER_RESPONSE') continue;
 
-    const inp = event.input_tokens != null ? Number(event.input_tokens || 0) : (u?.inputTokens != null ? Number(u.inputTokens || 0) : null);
-    const outp = event.output_tokens != null ? Number(event.output_tokens || 0) : (u?.outputTokens != null ? Number(u.outputTokens || 0) : null);
+    const inp = event.input_tokens != null ? Math.max(0, Number(event.input_tokens || 0) || 0) : (u?.inputTokens != null ? Math.max(0, Number(u.inputTokens || 0) || 0) : null);
+    const cw = event.cache_creation_input_tokens != null
+      ? Math.max(0, Number(event.cache_creation_input_tokens || 0) || 0)
+      : (event.cacheCreationInputTokens != null
+        ? Math.max(0, Number(event.cacheCreationInputTokens || 0) || 0)
+        : (u?.cacheCreationInputTokens != null
+          ? Math.max(0, Number(u.cacheCreationInputTokens || 0) || 0)
+          : (u?.cacheWriteTokens != null ? Math.max(0, Number(u.cacheWriteTokens || 0) || 0) : 0)));
+    const outp = event.output_tokens != null ? Math.max(0, Number(event.output_tokens || 0) || 0) : (u?.outputTokens != null ? Math.max(0, Number(u.outputTokens || 0) || 0) : null);
     const cap = event.cache_read_tokens != null
-      ? Number(event.cache_read_tokens || 0)
-      : (u?.cacheReadTokens != null ? Number(u.cacheReadTokens || 0) : (u?.cacheTokens != null ? Number(u.cacheTokens || 0) : null));
-    const thinking = event.thinking_output_tokens != null ? Number(event.thinking_output_tokens || 0) : (u?.thinkingOutputTokens != null ? Number(u.thinkingOutputTokens || 0) : 0);
+      ? Math.max(0, Number(event.cache_read_tokens || 0) || 0)
+      : (u?.cacheReadTokens != null ? Math.max(0, Number(u.cacheReadTokens || 0) || 0) : (u?.cacheTokens != null ? Math.max(0, Number(u.cacheTokens || 0) || 0) : null));
+    const rawThink = event.thinking_output_tokens != null ? Math.max(0, Number(event.thinking_output_tokens || 0) || 0) : (u?.thinkingOutputTokens != null ? Math.max(0, Number(u.thinkingOutputTokens || 0) || 0) : 0);
+    const thinking = (outp !== null && outp > 0) ? Math.min(outp, rawThink) : rawThink;
 
-    const hasUsageNums = inp !== null || cap !== null || outp !== null;
+    const hasUsageNums = inp !== null || cw > 0 || cap !== null || outp !== null;
     const isModelErrorEvent = Boolean(
       event.error && (
         event.type === 'PLANNER_RESPONSE' ||
@@ -9711,12 +10079,13 @@ function parseTranscriptForSessionTimeline(transcriptPath, cascadeId, convDir, s
       ...(modelExactId ? { modelExactId } : {}),
       ...(modelLabel ? { modelLabel } : {}),
       inputTokens: inp,
+      ...(cw > 0 ? { cacheWriteTokens: cw, cacheCreationInputTokens: cw } : {}),
       cacheReadTokens: cap,
       cacheTokens: cap,
       outputTokens: outp,
       thinkingTokens: thinking,
-      totalTokens: hasUsageNums ? ((inp || 0) + (cap || 0) + (outp || 0)) : null,
-      hasInputCacheFields: inp !== null || cap !== null,
+      totalTokens: hasUsageNums ? ((inp || 0) + cw + (cap || 0) + (outp || 0)) : null,
+      hasInputCacheFields: inp !== null || cw > 0 || cap !== null,
       ttftSec: allowDbSpeed ? (dbStep?.ttftSec ?? null) : null,
       streamingSec: allowDbSpeed ? (dbStep?.streamingSec ?? null) : null,
       status: event.status === 'RUNNING' ? 'streaming' : 'final',
@@ -9879,6 +10248,7 @@ function collectVerifiedSubagentCallsForSessionSync({ cascadeId, rootEntries = [
  * 聚合指定会话的按用户轮次请求时间线与可验证子代理调用（仅只读访问，复用现有本地目录与账本）。
  */
 async function collectSessionTimelineCoreAsync(cascadeId, options = {}) {
+  ensurePersistedPricingCatalogReady(options);
   const cid = String(cascadeId || '').trim();
   if (!cid || cid.includes('..') || cid.includes('/') || cid.includes('\\')) {
     return { cascadeId: cid, turns: [], unlinkedSubagentCalls: [], totalCalls: 0, mainCallsCount: 0, subagentCallsCount: 0, cacheSummary: summarizeCacheReadStats([]), latestCall: null, subagentLinks: [] };

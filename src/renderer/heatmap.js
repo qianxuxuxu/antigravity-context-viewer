@@ -894,37 +894,35 @@
     }
 
     const keys = Array.isArray(dateKeys) ? dateKeys.filter(Boolean) : [];
+    const dailyCostMap = ANTIGRAVITY_TOKEN_DATA?.dailyCostMap || null;
     const dmMap = ANTIGRAVITY_TOKEN_DATA?.dailyModelMap || {};
     const dMap = ANTIGRAVITY_TOKEN_DATA?.dailyMap || {};
     const metaMap = ANTIGRAVITY_TOKEN_DATA?.modelMetaByKey || {};
-    const fx = typeof getEffectiveUsdToCnyRate === 'function' ? getEffectiveUsdToCnyRate() : 6.67;
+    const fx = typeof getEffectiveUsdToCnyRate === 'function' ? getEffectiveUsdToCnyRate() : 7.18;
 
     let actualUSD = 0;
-    let tieredOptUSD = 0;
-    let ifAllHydroUSD = 0;
-    let cacheLossUSD = 0;
-    let carbonActualUSD = 0;
-    let neonHighOutSaveUSD = 0;
+    let inputUSD = 0;
+    let cacheWriteUSD = 0;
+    let cacheReadUSD = 0;
+    let outputUSD = 0;
+    let coldMissLossUSD = 0;
+    let coldMissCallsCount = 0;
+    let failedUSD = 0;
+    let failedCallsCount = 0;
+    let effectiveCallsCount = 0;
     let totalTokens = 0;
     let uncachedTokens = 0;
     let cacheTokens = 0;
-    const byModelFamily = new Map();
+    const byModelCost = new Map();
 
     const todayStr = formatLocalYmd(new Date());
-    const liveConfigs = (typeof state !== 'undefined' && Array.isArray(state?.cascadeModelConfigs) && state.cascadeModelConfigs.length)
-      ? state.cascadeModelConfigs
-      : (typeof state !== 'undefined' && Array.isArray(state?.scan?.cascadeModelConfigs) ? state.scan.cascadeModelConfigs : []);
-    let liveGroupedModels = null;
-    try { liveGroupedModels = quotaState?.snapshot?.groupedModels || null; } catch { }
-    const autoRoles = typeof core.resolveAutoRouteRoles === 'function'
-      ? core.resolveAutoRouteRoles(liveConfigs, [], liveGroupedModels)
-      : { fastKey: 'gemini-helium', fastLabel: 'Helium', mainKey: 'gemini-4-neon', mainLabel: 'Neon' };
     const resolveKey = (rawKey) => {
       if (typeof resolveDailyModelKeyForPricing === 'function') {
         return resolveDailyModelKeyForPricing(rawKey, metaMap, 'gemini-3.8-flash');
       }
       const raw = String(rawKey || '').trim();
       if (!raw || raw === '__unattributed__') return 'gemini-3.8-flash';
+      if (raw === 'orchestrator') return 'gemini-4-carbon';
       if (raw.startsWith('orchestrator:')) {
         const sub = raw.slice('orchestrator:'.length).split(':')[0].trim().toLowerCase();
         if (sub === 'helium') return 'gemini-helium';
@@ -935,105 +933,93 @@
 
     for (const dKey of keys) {
       if (dKey > todayStr) continue;
+      const dayTok = dMap[dKey] || null;
+      const authDay = dailyCostMap && typeof dailyCostMap === 'object' ? dailyCostMap[dKey] : null;
+      if (authDay && typeof authDay === 'object') {
+        actualUSD += Number(authDay.hybridCostUSD || 0);
+        const cat = authDay.byCategoryCostUSD || {};
+        inputUSD += Number(cat.hybridInputUSD ?? cat.inputUSD ?? 0);
+        cacheWriteUSD += Number(cat.hybridCacheWriteUSD ?? cat.cacheWriteUSD ?? 0);
+        cacheReadUSD += Number(cat.hybridCacheReadUSD ?? cat.cacheReadUSD ?? 0);
+        outputUSD += Number(cat.hybridOutputUSD ?? cat.outputUSD ?? 0);
+        coldMissLossUSD += Number(authDay.coldMissLossUSD || 0);
+        coldMissCallsCount += Number(authDay.coldMissCallsCount || 0);
+        failedUSD += Number(authDay.failedCostUSD || 0);
+        failedCallsCount += Number(authDay.failedCallsCount || 0);
+        effectiveCallsCount += Number(authDay.effectiveCallsCount || 0);
+        if (dayTok) {
+          totalTokens += Math.max(0, Number(dayTok.total) || 0);
+          uncachedTokens += Math.max(0, Number(dayTok.input) || 0);
+          cacheTokens += Math.max(0, Number(dayTok.cache) || 0);
+        }
+        if (authDay.byModelCostUSD && typeof authDay.byModelCostUSD === 'object') {
+          for (const [mKey, mv] of Object.entries(authDay.byModelCostUSD)) {
+            if (!mv || Number(mv.costUSD || 0) <= 0) continue;
+            const prev = byModelCost.get(mKey) || { label: mv.modelLabel || mKey, usd: 0, calls: 0, tokens: 0 };
+            prev.usd += Number(mv.costUSD || 0);
+            prev.calls += Number(mv.calls || 0);
+            prev.tokens += Number(mv.tokens || 0);
+            byModelCost.set(mKey, prev);
+          }
+        }
+        continue;
+      }
+
       const dayModels = dmMap[dKey];
       if (dayModels && typeof dayModels === 'object' && Object.keys(dayModels).length > 0) {
         for (const [rawKey, rec] of Object.entries(dayModels)) {
           if (!rec || typeof rec !== 'object') continue;
           const inp = Math.max(0, Number(rec.input) || 0);
+          const cw = Math.max(0, Number(rec.cacheWrite) || 0);
+          const pureInp = cw > 0 ? Math.max(0, inp - cw) : inp;
           const ca = Math.max(0, Number(rec.cache) || 0);
           const out = Math.max(0, Number(rec.output) || 0);
           const tot = Math.max(0, Number(rec.total) || (inp + ca + out));
           if (tot <= 0 && inp + ca + out <= 0) continue;
 
-          const usage = { inputTokens: inp, cacheTokens: ca, outputTokens: out, totalTokens: tot };
+          const usage = { inputTokens: pureInp, cacheWriteTokens: cw, cacheTokens: ca, outputTokens: out, totalTokens: tot };
           const mk = resolveKey(rawKey);
-          let cAct = core.calculateReferenceModelCost(usage, mk, { pricingDate: dKey, mode: 'all' });
+          let cAct = core.calculateReferenceModelCost(usage, mk, { pricingDate: dKey, mode: 'all', isAggregate: true });
           if (!cAct || cAct.isPriced === false || cAct.totalCostUSD == null) {
-            cAct = core.calculateReferenceModelCost(usage, 'gemini-3.8-flash', { pricingDate: dKey, mode: 'all' });
+            cAct = core.calculateReferenceModelCost(usage, 'gemini-3.8-flash', { pricingDate: dKey, mode: 'all', isAggregate: true });
           }
           const actUsd = Number(cAct?.totalCostUSD || 0);
           actualUSD += actUsd;
+          inputUSD += Number(cAct?.inputCostUSD || 0);
+          cacheWriteUSD += Number(cAct?.cacheWriteCostUSD || 0);
+          cacheReadUSD += Number(cAct?.cacheCostUSD || 0);
+          outputUSD += Number(cAct?.outputCostUSD || 0);
           totalTokens += tot;
           uncachedTokens += inp;
           cacheTokens += ca;
 
-          const prev = byModelFamily.get(mk) || { tokens: 0, usd: 0 };
-          prev.tokens += tot;
+          const mLbl = metaMap?.[rawKey]?.variantLabel || metaMap?.[rawKey]?.modelLabel || rawKey;
+          const prev = byModelCost.get(rawKey) || { label: mLbl, usd: 0, calls: 0, tokens: 0 };
           prev.usd += actUsd;
-          byModelFamily.set(mk, prev);
-
-          const cHydro = core.calculateReferenceModelCost(usage, autoRoles.fastKey || 'gemini-helium', { pricingDate: dKey, mode: 'all' });
-          const hydroUsd = Number(cHydro?.totalCostUSD || actUsd);
-          const isCheaperThanHydro = (mk === 'gemini-3.8-flash' || mk === 'gemini-3.5-flash-lite' || mk === 'gemini-helium' || mk === 'gemini-4-hydrogen');
-          ifAllHydroUSD += isCheaperThanHydro ? actUsd : Math.min(actUsd, hydroUsd);
-
-          // 分层现实优化估算（不把复杂 Neon 任务盲目等量换算成 Hydrogen）：
-          // 1) Neon High/XHigh -> 降为 Neon Medium（输出约减少 33%，保留高缓存）
-          // 2) Carbon -> 考虑 ~1.65x 思考输出膨胀与 12/1 翻倍，换算为等效 Neon Medium 成本
-          // 3) Opus -> 改用直连 Neon Medium
-          // 4) Hydrogen / Flash -> 保持原低价
-          const rawLower = String(rawKey || '').toLowerCase();
-          if (mk === 'gemini-4-neon' && (rawLower.includes(':high') || rawLower.includes(':xhigh'))) {
-            const medUsage = { inputTokens: inp, cacheTokens: ca, outputTokens: Math.round(out * 0.67), totalTokens: inp + ca + Math.round(out * 0.67) };
-            const medUsd = Number(core.calculateReferenceModelCost(medUsage, 'gemini-4-neon', { pricingDate: dKey, mode: 'all' })?.totalCostUSD || actUsd);
-            tieredOptUSD += Math.min(actUsd, medUsd);
-            neonHighOutSaveUSD += Math.max(0, actUsd - medUsd);
-          } else if (mk === 'gemini-4-carbon') {
-            carbonActualUSD += actUsd;
-            const eqNeonOut = Math.round(out / 1.65);
-            const eqNeonUsage = { inputTokens: inp, cacheTokens: ca, outputTokens: eqNeonOut, totalTokens: inp + ca + eqNeonOut };
-            const eqNeonUsd = Number(core.calculateReferenceModelCost(eqNeonUsage, 'gemini-4-neon', { pricingDate: dKey, mode: 'all' })?.totalCostUSD || actUsd);
-            tieredOptUSD += Math.min(actUsd, eqNeonUsd);
-          } else if (mk === 'claude-opus-5-5') {
-            const eqNeonUsd = Number(core.calculateReferenceModelCost(usage, 'gemini-4-neon', { pricingDate: dKey, mode: 'all' })?.totalCostUSD || actUsd);
-            tieredOptUSD += Math.min(actUsd, eqNeonUsd);
-          } else {
-            tieredOptUSD += actUsd;
-          }
-
-          // 以直连单模型 90% 理想缓存命中为基准，核算因跨模/乒乓/超时导致的 20 倍冷输入额外损耗
-          const tier = cAct?.matchedTier;
-          if (tier && inp + ca > 0) {
-            const targetUncached = (inp + ca) * 0.10;
-            if (inp > targetUncached) {
-              const extraUncached = inp - targetUncached;
-              const diffPerM = Math.max(0, Number(tier.inputPerMillion || 0) - Number(tier.cacheReadPerMillion || 0));
-              cacheLossUSD += (extraUncached * diffPerM) / 1e6;
-            }
-          }
+          prev.calls += Number(rec.steps || 0);
+          prev.tokens += tot;
+          byModelCost.set(rawKey, prev);
         }
-      } else if (dMap[dKey] && Number(dMap[dKey].total) > 0) {
-        const dr = dMap[dKey];
-        const inp = Math.max(0, Number(dr.input) || 0);
-        const ca = Math.max(0, Number(dr.cache) || 0);
-        const out = Math.max(0, Number(dr.output) || 0);
-        const tot = Math.max(0, Number(dr.total) || (inp + ca + out));
+      } else if (dayTok && Number(dayTok.total) > 0) {
+        const inp = Math.max(0, Number(dayTok.input) || 0);
+        const ca = Math.max(0, Number(dayTok.cache) || 0);
+        const out = Math.max(0, Number(dayTok.output) || 0);
+        const tot = Math.max(0, Number(dayTok.total) || (inp + ca + out));
         const usage = { inputTokens: inp, cacheTokens: ca, outputTokens: out, totalTokens: tot };
-        const cAct = core.calculateReferenceModelCost(usage, 'gemini-3.8-flash', { pricingDate: dKey, mode: 'all' });
-        const actUsd = Number(cAct?.totalCostUSD || 0);
-        actualUSD += actUsd;
-        tieredOptUSD += actUsd;
-        ifAllHydroUSD += actUsd;
+        const cAct = core.calculateReferenceModelCost(usage, 'gemini-3.8-flash', { pricingDate: dKey, mode: 'all', isAggregate: true });
+        actualUSD += Number(cAct?.totalCostUSD || 0);
+        inputUSD += Number(cAct?.inputCostUSD || 0);
+        cacheReadUSD += Number(cAct?.cacheCostUSD || 0);
+        outputUSD += Number(cAct?.outputCostUSD || 0);
         totalTokens += tot;
         uncachedTokens += inp;
         cacheTokens += ca;
       }
     }
 
-    if (totalTokens <= 0 || actualUSD <= 0) {
+    if (totalTokens <= 0 && actualUSD <= 0 && failedCallsCount <= 0) {
       card.hidden = true;
       return;
-    }
-
-    // 月度视图对齐当月后端权威混合总价锚点
-    if (viewType === 'monthly' && heatMonthOffset === 0) {
-      const authMonthUsd = Number(ANTIGRAVITY_TOKEN_DATA?.referenceCost?.currentMonthHybrid?.hybrid?.combinedTotalUSD || 0);
-      if (authMonthUsd > 0 && Math.abs(authMonthUsd - actualUSD) > 0.01) {
-        const scale = authMonthUsd / Math.max(0.0001, actualUSD);
-        actualUSD = authMonthUsd;
-        tieredOptUSD = tieredOptUSD * scale;
-        ifAllHydroUSD = ifAllHydroUSD * scale;
-      }
     }
 
     card.hidden = false;
@@ -1048,70 +1034,81 @@
       cum: '累计区间'
     };
     const pLabel = periodNames[viewType] || '当前所选周期';
-    titleEl.textContent = `所选周期总结省钱建议 · ${pLabel}`;
+    titleEl.textContent = `所选周期消耗实测分析 · ${pLabel}`;
 
     const fmtCny = (usd) => {
       const cny = Number(usd || 0) * fx;
+      if (cny <= 0) return '¥0.00';
       return cny < 0.01 ? '<¥0.01' : `¥${cny.toFixed(2)}`;
     };
 
-    const tieredSaveUSD = Math.max(0, actualUSD - tieredOptUSD);
-    const hydroSaveUSD = Math.max(0, actualUSD - ifAllHydroUSD);
-    const topFamilies = Array.from(byModelFamily.entries())
-      .sort((a, b) => b[1].usd - a[1].usd)
+    const sortedModels = Array.from(byModelCost.values()).sort((a, b) => b.usd - a.usd);
+    const topModel = sortedModels[0] || null;
+    const topFamilies = sortedModels
       .slice(0, 3)
-      .map(([k, v]) => `${k.replace(/^gemini-4-/, '').replace(/^gemini-3\.8-/, '3.8-').replace(/^gemini-/, '')} ${Math.round((v.usd / Math.max(0.0001, actualUSD)) * 100)}%`)
+      .map(v => `${String(v.label || '').replace(/^Gemini 4 /i, '').replace(/^Gemini /i, '')} ${Math.round((v.usd / Math.max(0.0001, actualUSD)) * 100)}%`)
       .join(' · ');
     const hitPctAll = (uncachedTokens + cacheTokens) > 0 ? ((cacheTokens / (uncachedTokens + cacheTokens)) * 100).toFixed(1) : '0.0';
 
-    const saveCnyTiered = tieredSaveUSD * fx;
-    const cacheLossCny = cacheLossUSD * fx;
-    const totalActionableSaveCny = saveCnyTiered + cacheLossCny;
-    if (totalActionableSaveCny >= 1) {
+    const totalCatUSD = Math.max(0.000001, inputUSD + cacheWriteUSD + cacheReadUSD + outputUSD);
+    const inPct = Math.round(((inputUSD + cacheWriteUSD) / totalCatUSD) * 100);
+    const cachePct = Math.round((cacheReadUSD / totalCatUSD) * 100);
+    const outPct = Math.max(0, 100 - inPct - cachePct);
+
+    const coldLossCny = coldMissLossUSD * fx;
+    const failedCny = failedUSD * fx;
+    if (failedCallsCount > 0 && failedCny >= 1) {
       badgeEl.setAttribute('data-tone', 'save');
-      badgeEl.textContent = `保缓存+降档约省 ¥${totalActionableSaveCny.toFixed(2)}`;
+      badgeEl.textContent = `已剔除 ${failedCallsCount} 次失败/超时 (${fmtCny(failedUSD)})`;
+    } else if (coldLossCny >= 1) {
+      badgeEl.setAttribute('data-tone', 'save');
+      badgeEl.textContent = `断缓存冷读损耗 ${fmtCny(coldMissLossUSD)}`;
     } else {
       badgeEl.setAttribute('data-tone', 'good');
-      badgeEl.textContent = '当前周期路由与缓存健康';
+      badgeEl.textContent = `周期实测命中 ${hitPctAll}%`;
     }
 
     if (reasonEl) {
-      const parts = [`本周期实花 ${fmtCny(actualUSD)}（平均命中 ${hitPctAll}%${topFamilies ? ` · 支出占比 ${topFamilies}` : ''}）。`];
-      if (cacheLossCny >= 1) {
-        parts.push(`冷输入为缓存价 20 倍，因跨模切换/Orchestrator 乒乓或断档低于 90% 命中多付约 ${fmtCny(cacheLossUSD)}；`);
+      const parts = [`本周期有效花费 ${fmtCny(actualUSD)}（共 ${fmtYi(totalTokens)} Token · 加权缓存命中 ${hitPctAll}%${topFamilies ? ` · 主要支出 ${topFamilies}` : ''}）。`];
+      if (coldMissCallsCount > 0 && coldMissLossUSD > 0) {
+        parts.push(`非首步大上下文（≥20K）低命中（<80%）共 ${coldMissCallsCount} 次，实测产生冷输入损耗 ${fmtCny(coldMissLossUSD)}。`);
       }
-      if (saveCnyTiered >= 0.5) {
-        parts.push(`将 ${autoRoles.mainLabel || 'Neon'} High 降为 Medium 及替换超高耗模型可再省约 ${fmtCny(tieredSaveUSD)}。`);
-      }
-      if (carbonActualUSD > 0 && todayStr <= '2026-11-30') {
-        parts.push(`提示：Carbon 5折于 11/30 截止，12/1 起翻倍至 $4/$20，日常主力建议用直连 ${autoRoles.mainLabel || 'Neon'} Medium。`);
+      if (failedCallsCount > 0) {
+        parts.push(`另已自动剥离 ${failedCallsCount} 次失败/超时/取消请求（约 ${fmtCny(failedUSD)} 不计入有效花费）。`);
       }
       reasonEl.textContent = parts.join('');
     }
 
+    const breakdownMeta = [
+      `冷输入 ${fmtCny(inputUSD)}`,
+      ...(cacheWriteUSD > 0 ? [`缓存写 ${fmtCny(cacheWriteUSD)}`] : []),
+      `缓存读 ${fmtCny(cacheReadUSD)}`,
+      `输出 ${fmtCny(outputUSD)}`
+    ].join(' · ');
+
     const cards = [
       {
-        lbl: '本周期实际花费',
+        lbl: '本周期有效花费',
         val: fmtCny(actualUSD),
-        meta: `${fmtYi(totalTokens)} Token · ${topFamilies || '混合计价'}`,
-        best: totalActionableSaveCny < 1
+        meta: `${fmtYi(totalTokens)} Token · ${effectiveCallsCount > 0 ? `${effectiveCallsCount} 次有效调用` : '混合计价'}`,
+        best: coldLossCny < 1 && failedCallsCount === 0
       },
       {
-        lbl: `直连 ${autoRoles.mainLabel || 'Neon'} Med 分层优化`,
-        val: fmtCny(tieredOptUSD),
-        meta: saveCnyTiered >= 0.01 ? `降思考档/去重耗约省 ${fmtCny(tieredSaveUSD)}` : '模型档位已较合理',
-        best: saveCnyTiered >= 0.5
-      },
-      {
-        lbl: '掉缓存额外损耗(20×)',
-        val: fmtCny(cacheLossUSD),
-        meta: `当前命中 ${hitPctAll}% vs 90% 直连基准`,
+        lbl: '费用构成（入/缓/出）',
+        val: `${inPct}% / ${cachePct}% / ${outPct}%`,
+        meta: breakdownMeta,
         best: false
       },
       {
-        lbl: `轻量全直连 ${autoRoles.fastLabel || 'Helium'}`,
-        val: fmtCny(ifAllHydroUSD),
-        meta: `小改动理论下限(省${fmtCny(hydroSaveUSD)} · 难Bug易试错)`,
+        lbl: '高耗模型 / 档位分布',
+        val: topModel ? `${String(topModel.label || '').replace(/^Gemini 4 /i, '').replace(/^Gemini /i, '')} ${fmtCny(topModel.usd)}` : '—',
+        meta: topFamilies || '暂无分模型计价记录',
+        best: false
+      },
+      {
+        lbl: '断缓存损耗与异常剔除',
+        val: fmtCny(coldMissLossUSD),
+        meta: `${coldMissCallsCount > 0 ? `${coldMissCallsCount} 次断缓存` : '无大上下文断缓存'}${failedCallsCount > 0 ? ` · 剔除 ${failedCallsCount} 异常(${fmtCny(failedUSD)})` : ' · 0 失败剔除'}`,
         best: false
       }
     ];

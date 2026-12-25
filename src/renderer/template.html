@@ -166,13 +166,13 @@
         </section>
       </div>
 
-      <!-- 项目 4（暂缓保留）：单会话省钱路由顾问 -->
-      <section id="ctx-route-advisor-card" class="ctx-route-advisor-card" aria-label="模型路由省钱建议">
+      <!-- 项目 4：本会话消耗实测诊断（100% 纯实测，零经验倍率假设） -->
+      <section id="ctx-route-advisor-card" class="ctx-route-advisor-card" aria-label="本会话消耗实测诊断">
         <div class="ctx-ra-hdr">
-          <span class="ctx-ra-title">路由省钱建议</span>
-          <span id="ctx-ra-badge" class="ctx-ra-badge">计算中</span>
+          <span class="ctx-ra-title">本会话消耗实测诊断</span>
+          <span id="ctx-ra-badge" class="ctx-ra-badge">统计中</span>
         </div>
-        <div id="ctx-ra-reason" class="ctx-ra-reason">根据当前上下文长度、缓存命中率与当日生效费率实时估算下一轮成本。</div>
+        <div id="ctx-ra-reason" class="ctx-ra-reason">基于本会话真实请求展示费用构成、主要开销模型、断缓存冷读损耗及超时失败剔除统计。</div>
         <div id="ctx-ra-grid" class="ctx-ra-grid"></div>
         <div id="ctx-ra-rule" class="ctx-ra-rule"></div>
       </section>
@@ -607,10 +607,10 @@
             <span id="h-sum-active-avg" class="heat-sum-val" data-i18n="tokens.heat.activeAvgPlaceholder">$0.00 (0天)</span>
           </div>
         </div>
-        <!-- 项目 6（暂缓保留）：所选周期总结省钱建议 -->
-        <section id="h-period-advisor-card" class="h-period-advisor-card" hidden aria-label="所选周期总结省钱建议">
+        <!-- 项目 6：所选周期消耗实测分析（100% 纯实测，零经验倍率假设） -->
+        <section id="h-period-advisor-card" class="h-period-advisor-card" hidden aria-label="所选周期消耗实测分析">
           <div class="h-pa-hdr">
-            <span id="h-pa-title" class="h-pa-title">所选周期省钱建议</span>
+            <span id="h-pa-title" class="h-pa-title">所选周期消耗实测分析</span>
             <span id="h-pa-badge" class="h-pa-badge">分析中</span>
           </div>
           <div id="h-pa-reason" class="h-pa-reason"></div>
