@@ -2152,7 +2152,11 @@ async function main() {
       console.log('     * 运行中加载: ⏳ 未连接到支持热挂载的运行中窗口（如客户端未使用调试端口启动），请重启客户端后生效');
     }
 
-    console.log('   - 🧹 精简模式: 已移除客户端汉化补丁、免 TUN 代理、内核增强与压缩 Hook，仅保留上下文与 Token 消耗监控');
+    console.log('   - 🇨🇳 客户端界面汉化: ⚪ 已永久移除（使用官方原生中文）');
+    console.log('   - 🌐 免 TUN 网络直连 (本地代理):');
+    console.log(`     * 配置状态: [配置: ${cfg.modules.proxy.enabled ? '已开启' : '已关闭'}] (代理: ${redactProxyUrl(cfg.modules.proxy.proxyUrl) || '未配置'})`);
+    console.log(`     * 磁盘组件: ${disk.proxyReady ? '✅ 已注入（支持 Session 代理与环境变量拦截）' : (disk.proxy ? '⚠️ 磁盘注入不完整' : '⚪ 未注入')}`);
+    console.log(`     * 生效说明: ${cfg.modules.proxy.enabled ? '🔍 需通过 node cli.js proxy:test 测试连通性' : '⚪ 跟随系统默认网络栈，可在客户端面板中随时配置并开启'}`);
     console.log(`✅ 运行中窗口热挂载状态: ${manifest.liveInjected ? (backendAligned ? '已即时生效（无需重启）' : '界面已挂载但后台需重启对齐') : '将在下次启动 Antigravity 时自动生效'}`);
     if (process.env.AG_EMIT_INSTALL_META === '1') {
       console.log('__AG_INSTALL_META__=' + JSON.stringify({

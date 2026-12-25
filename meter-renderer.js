@@ -17855,11 +17855,11 @@
               data-i18n="settings.nav.appearance">🎨 外观与停靠</button>
             <button class="ctx-seg-btn" type="button" data-nav-target="settings-accounts-card"
               data-i18n="settings.nav.accounts">👤 账号切号</button>
-            <button class="ctx-seg-btn" type="button" data-nav-target="enhance-preset-card" hidden
+            <button class="ctx-seg-btn" type="button" data-nav-target="enhance-preset-card"
               data-i18n="settings.nav.preset">✨ 推荐配置</button>
-            <button class="ctx-seg-btn" type="button" data-nav-target="rehydrate-hook-card" hidden
+            <button class="ctx-seg-btn" type="button" data-nav-target="rehydrate-hook-card"
               data-i18n="settings.nav.rehydrate">🧠 压缩与恢复</button>
-            <button class="ctx-seg-btn" type="button" data-nav-target="proxy-notun-drawer" hidden
+            <button class="ctx-seg-btn" type="button" data-nav-target="proxy-notun-drawer"
               data-i18n="settings.nav.proxy">🌐 免 TUN 代理</button>
             <button class="ctx-seg-btn" type="button" data-nav-target="settings-about-update-card"
               data-i18n="settings.nav.update">📦 版本通道</button>
@@ -18214,8 +18214,8 @@
           </div>
         </div>
 
-        <!-- 2. 一键推荐配置与总览（已精简隐藏，仅保留 Token 与上下文监控） -->
-        <div class="ctx-settings-card" id="enhance-preset-card" hidden>
+        <!-- 2. 一键推荐配置与总览（默认不自动应用，需用户预览勾选并确认） -->
+        <div class="ctx-settings-card" id="enhance-preset-card">
           <div class="ctx-settings-card-hdr">
             <div class="ctx-settings-card-title" data-i18n="enhance.preset.title">✨ 一键推荐配置（按需勾选预览）</div>
             <span id="enhance-global-badge" class="key-pill pill-muted" data-i18n="settings.common.reading">读取中…</span>
@@ -18238,7 +18238,7 @@
                 <span data-i18n="enhance.preset.itemTitleSub">新会话自动生成简体中文标题（等长替换指令文本，不破坏结构）。</span>
               </div>
             </label>
-            <label class="ctx-preset-check-item">
+            <label class="ctx-preset-check-item" hidden>
               <input id="chk-rec-lang" type="checkbox">
               <div class="ctx-preset-check-meta">
                 <strong data-i18n="enhance.preset.itemLang">客户端简体中文界面（Antigravity 本身）</strong>
@@ -18324,8 +18324,8 @@
           </div>
         </div>
 
-        <!-- 3. 回答与工具使用规则（已精简隐藏） -->
-        <div class="ctx-settings-card" id="enhance-prompt-card" hidden>
+        <!-- 3. 回答与工具使用规则 (原防幻觉档位) 与自动中文标题 -->
+        <div class="ctx-settings-card" id="enhance-prompt-card">
           <div class="ctx-settings-card-hdr">
             <div class="ctx-settings-card-title" data-i18n="enhance.prompt.title">🧠 回答与工具使用规则</div>
             <span id="enhance-prompt-badge" class="key-pill pill-muted" data-i18n="settings.common.reading">读取中…</span>
@@ -18450,8 +18450,8 @@
           </div>
         </div>
 
-        <!-- 4. 改善 AGY 有损压缩（已精简隐藏） -->
-        <div class="ctx-settings-card" id="rehydrate-hook-card" hidden>
+        <!-- 4. 改善 AGY 有损压缩 (Post-Compact Rehydration Hook) -->
+        <div class="ctx-settings-card" id="rehydrate-hook-card">
           <div class="ctx-settings-card-hdr">
             <div class="ctx-settings-card-title" data-i18n="rehydrate.card.title">🩹 改善 AGY 有损压缩</div>
             <span id="rehydrate-badge" class="key-pill pill-muted" data-i18n="settings.common.reading">读取中…</span>
@@ -18541,8 +18541,8 @@
           <div id="chinese-drawer-body" style="display:none;"><span id="chinese-drawer-arrow"></span></div>
         </div>
 
-        <!-- 5. 免 TUN 网络直连（已精简隐藏） -->
-        <div class="tech-drawer" id="proxy-notun-drawer" hidden>
+        <!-- 5. 免 TUN 网络直连 (AntigravityProxyNoTun) -->
+        <div class="tech-drawer" id="proxy-notun-drawer">
           <button id="btn-toggle-proxy" class="drawer-trigger" aria-expanded="false" type="button">
             <span class="drawer-trigger-left">
               <span data-i18n="settings.proxy.title">🌐 免 TUN 网络直连（本地代理）</span>
@@ -70969,7 +70969,7 @@ if (typeof dismissNextPromptSuggestion === 'function') dismissNextPromptSuggesti
   }
 
   globalThis.__AGContextMeter = {
-    buildId: '49a6b6768a89ac38',
+    buildId: 'a3b2f1a2cdf7c8fd',
     version: METER_RENDERER_VERSION,
     ensureAlive: () => {
       if (state.disposed) return false;

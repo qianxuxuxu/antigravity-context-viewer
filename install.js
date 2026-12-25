@@ -490,12 +490,12 @@ async function install(options = {}) {
       }
     }
 
-    // 3. 模块配置解析与状态管理（纯净版：仅保留上下文与 Token 监控，强制关闭客户端汉化与免 TUN 代理补丁）
+    // 3. 模块配置解析与状态管理（已永久移除客户端中文汉化补丁，其余可选模块按配置/参数控制）
     const modulesConfig = loadModulesConfig({ stateDir });
-    if (options.modules?.meter) {
-      Object.assign(modulesConfig.modules.meter, options.modules.meter);
+    if (options.modules) {
+      if (options.modules.meter) Object.assign(modulesConfig.modules.meter, options.modules.meter);
+      if (options.modules.proxy) Object.assign(modulesConfig.modules.proxy, options.modules.proxy);
     }
-    modulesConfig.modules.meter.enabled = true;
     modulesConfig.modules.chinese = {
       ...(modulesConfig.modules.chinese || {}),
       enabled: false,
@@ -504,14 +504,12 @@ async function install(options = {}) {
       desktopOnly: true,
       lastUpdated: new Date().toISOString()
     };
-    modulesConfig.modules.proxy = {
-      ...(modulesConfig.modules.proxy || {}),
-      enabled: false
-    };
-    modulesConfig.modules.rehydrate = {
-      ...(modulesConfig.modules.rehydrate || {}),
-      enabled: false
-    };
+    if (process.argv.includes('--enable-proxy')) modulesConfig.modules.proxy.enabled = true;
+    if (process.argv.includes('--disable-proxy')) modulesConfig.modules.proxy.enabled = false;
+    const proxyUrlIdx = process.argv.indexOf('--proxy-url');
+    if (proxyUrlIdx >= 0 && process.argv[proxyUrlIdx + 1]) {
+      modulesConfig.modules.proxy.proxyUrl = process.argv[proxyUrlIdx + 1];
+    }
     try { saveModulesConfig(modulesConfig, { stateDir }); } catch { }
     const version = JSON.parse(extractAsarFile(sourceArchive, 'package.json').toString('utf8')).version;
     const stamp = new Date().toISOString().replace(/[:.]/g, '-') + '-' + Math.random().toString(36).slice(2, 8);
@@ -567,7 +565,17 @@ async function install(options = {}) {
       let finalUtils = cleanUtils;
       let finalPreload = cleanPreload;
 
-      // 6. 纯净版仅挂载 Context Meter (上下文与 Token 监控)，彻底不注入客户端汉化补丁与免 TUN 代理
+      // 6. 仅挂载已启用的可选模块（客户端中文汉化补丁已永久移除）
+      const isPureMeterOnly = Boolean(options.pureMeterOnly || process.argv.includes('--pure-meter-only'));
+
+      // 模块 A: Proxy NoTun (免 TUN 代理组件注入)
+      const shouldInjectProxy = !isPureMeterOnly && (modulesConfig.modules.proxy.enabled || options.injectProxy === true);
+      if (shouldInjectProxy) {
+        const proxyCode = generateProxyUtilsCode(modulesConfig.modules.proxy);
+        finalUtils = proxyCode + '\n' + finalUtils;
+      }
+
+      // 模块 B: Context Meter (上下文与 Token 监控)
       if (modulesConfig.modules.meter.enabled) {
         const meterUtils = generateMeterUtilsCode();
         finalUtils = finalUtils
@@ -653,12 +661,23 @@ async function install(options = {}) {
         }
       }
 
-      // 清理旧版残留的客户端汉化与有损压缩补丁目录，不再向 ASAR 写入非 Token 监控资源
-      for (const obsoleteDir of ['i18n', 'rehydrate']) {
-        const p = path.join(staging, 'dist', obsoleteDir);
-        if (fs.existsSync(p)) {
-          try { fs.rmSync(p, { recursive: true, force: true }); } catch { }
-        }
+      // 清理旧版残留的客户端汉化补丁目录，不再向 ASAR 写入客户端汉化资源
+      const obsoleteI18nDir = path.join(staging, 'dist', 'i18n');
+      if (fs.existsSync(obsoleteI18nDir)) {
+        try { fs.rmSync(obsoleteI18nDir, { recursive: true, force: true }); } catch { }
+      }
+
+      // 拷贝 Post-Compact Rehydration 恢复 Hook 脚本至 ASAR 内部，确保客户端面板可直接离线部署与校验
+      const rehydrateSrcCandidates = [
+        path.join(__dirname, 'rehydrate', 'rehydrate_after_compact.py'),
+        path.join(__dirname, 'dist', 'rehydrate', 'rehydrate_after_compact.py'),
+        path.join(__dirname, '..', 'rehydrate', 'rehydrate_after_compact.py')
+      ];
+      const rehydrateSrcP = rehydrateSrcCandidates.find(p => fs.existsSync(p));
+      if (rehydrateSrcP) {
+        const rehydrateDstDir = path.join(staging, 'dist', 'rehydrate');
+        fs.mkdirSync(rehydrateDstDir, { recursive: true });
+        fs.copyFileSync(rehydrateSrcP, path.join(rehydrateDstDir, 'rehydrate_after_compact.py'));
       }
 
       fs.writeFileSync(path.join(staging, 'dist', 'meter-manifest.json'), JSON.stringify({
@@ -692,9 +711,7 @@ async function install(options = {}) {
         try { before = asar.statFile(sourceArchive, name); } catch {}
         try { after = asar.statFile(packed, name); } catch {}
         if (!before || before.files || before.link) continue;
-        const isRemovedObsolete =
-          name.startsWith('dist' + path.sep + 'i18n' + path.sep) ||
-          name.startsWith('dist' + path.sep + 'rehydrate' + path.sep);
+        const isRemovedObsolete = name.startsWith('dist' + path.sep + 'i18n' + path.sep);
         if (isRemovedObsolete) continue;
         if (!after) throw new Error(`Target missing file after pack: ${name}`);
         if (!!before.unpacked !== !!after.unpacked) throw new Error(`Unpack flag changed: ${name}`);
