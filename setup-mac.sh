@@ -1,11 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ZH_CN=0
 DRY_RUN=0
 for arg in "$@"; do
   case "$arg" in
-    --zh-cn) ZH_CN=1 ;;
     --dry-run) DRY_RUN=1 ;;
   esac
 done
@@ -35,8 +33,5 @@ fi
 
 node cli.js check || true
 node cli.js install
-if [ "$ZH_CN" -eq 1 ]; then
-  node cli.js enhance --lang zh-CN
-fi
 
-echo "[Setup] 安装完成！请完全退出并重新打开 Antigravity 客户端即可生效。"
+echo "[Setup] 安装完成（纯净上下文与 Token 监控版）！请完全退出并重新打开 Antigravity 客户端即可生效。"

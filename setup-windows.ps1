@@ -1,5 +1,4 @@
 ﻿param(
-  [switch]$ZhCN,
   [switch]$DryRun
 )
 
@@ -95,7 +94,6 @@ Write-Host "[Setup] Node.js 就绪: $nodeVer ($nodeExe)" -ForegroundColor Green
 
 if ($DryRun) {
   Write-Host "[DryRun] 跳过实际安装。正式运行将执行: `"$nodeExe`" cli.js check 与 cli.js install"
-  if ($ZhCN) { Write-Host "[DryRun] 以及: `"$nodeExe`" cli.js enhance --lang zh-CN" }
   exit 0
 }
 
@@ -112,9 +110,4 @@ if ($LASTEXITCODE -ne 0) {
   exit $LASTEXITCODE
 }
 
-if ($ZhCN) {
-  Write-Host '[Setup] 正在开启桌面端界面中文汉化 (不改动提示词档位与上下文上限)...'
-  & $nodeExe cli.js enhance --lang zh-CN
-}
-
-Write-Host '[Setup] 安装完成！请右键系统托盘中的 Antigravity 图标 -> 退出，然后重新打开客户端即可生效。' -ForegroundColor Cyan
+Write-Host '[Setup] 安装完成（纯净上下文与 Token 监控版）！请右键系统托盘中的 Antigravity 图标 -> 退出，然后重新打开客户端即可生效。' -ForegroundColor Cyan

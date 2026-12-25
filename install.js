@@ -490,32 +490,29 @@ async function install(options = {}) {
       }
     }
 
-    // 3. 模块配置解析与状态管理
+    // 3. 模块配置解析与状态管理（纯净版：仅保留上下文与 Token 监控，强制关闭客户端汉化与免 TUN 代理补丁）
     const modulesConfig = loadModulesConfig({ stateDir });
-    if (options.modules) {
-      if (options.modules.meter) Object.assign(modulesConfig.modules.meter, options.modules.meter);
-      if (options.modules.chinese) {
-        Object.assign(modulesConfig.modules.chinese, options.modules.chinese);
-        if (options.modules.chinese.language === undefined && typeof options.modules.chinese.enabled === 'boolean') {
-          modulesConfig.modules.chinese.language = options.modules.chinese.enabled ? 'zh-CN' : 'en';
-        }
-      }
-      if (options.modules.proxy) Object.assign(modulesConfig.modules.proxy, options.modules.proxy);
+    if (options.modules?.meter) {
+      Object.assign(modulesConfig.modules.meter, options.modules.meter);
     }
-    if (process.argv.includes('--enable-chinese')) {
-      modulesConfig.modules.chinese.enabled = true;
-      modulesConfig.modules.chinese.language = 'zh-CN';
-    }
-    if (process.argv.includes('--disable-chinese')) {
-      modulesConfig.modules.chinese.enabled = false;
-      modulesConfig.modules.chinese.language = 'en';
-    }
-    if (process.argv.includes('--enable-proxy')) modulesConfig.modules.proxy.enabled = true;
-    if (process.argv.includes('--disable-proxy')) modulesConfig.modules.proxy.enabled = false;
-    const proxyUrlIdx = process.argv.indexOf('--proxy-url');
-    if (proxyUrlIdx >= 0 && process.argv[proxyUrlIdx + 1]) {
-      modulesConfig.modules.proxy.proxyUrl = process.argv[proxyUrlIdx + 1];
-    }
+    modulesConfig.modules.meter.enabled = true;
+    modulesConfig.modules.chinese = {
+      ...(modulesConfig.modules.chinese || {}),
+      enabled: false,
+      language: 'en',
+      brandTitle: 'english',
+      desktopOnly: true,
+      lastUpdated: new Date().toISOString()
+    };
+    modulesConfig.modules.proxy = {
+      ...(modulesConfig.modules.proxy || {}),
+      enabled: false
+    };
+    modulesConfig.modules.rehydrate = {
+      ...(modulesConfig.modules.rehydrate || {}),
+      enabled: false
+    };
+    try { saveModulesConfig(modulesConfig, { stateDir }); } catch { }
     const version = JSON.parse(extractAsarFile(sourceArchive, 'package.json').toString('utf8')).version;
     const stamp = new Date().toISOString().replace(/[:.]/g, '-') + '-' + Math.random().toString(36).slice(2, 8);
     const backupDir = path.join(stateDir, 'backups');
@@ -570,18 +567,7 @@ async function install(options = {}) {
       let finalUtils = cleanUtils;
       let finalPreload = cleanPreload;
 
-      // 6. 仅挂载已启用的可选模块。发行包资源留作手动启用时使用。
-      // 若用户或测试显式传入 pureMeterOnly: true 或 --pure-meter-only，则仅注入上下文监控
-      const isPureMeterOnly = Boolean(options.pureMeterOnly || process.argv.includes('--pure-meter-only'));
-
-      // 模块 A: Proxy NoTun (免 TUN 代理组件注入)
-      const shouldInjectProxy = !isPureMeterOnly && (modulesConfig.modules.proxy.enabled || options.injectProxy === true);
-      if (shouldInjectProxy) {
-        const proxyCode = generateProxyUtilsCode(modulesConfig.modules.proxy);
-        finalUtils = proxyCode + '\n' + finalUtils;
-      }
-
-      // 模块 B: Context Meter (上下文与 Token 监控)
+      // 6. 纯净版仅挂载 Context Meter (上下文与 Token 监控)，彻底不注入客户端汉化补丁与免 TUN 代理
       if (modulesConfig.modules.meter.enabled) {
         const meterUtils = generateMeterUtilsCode();
         finalUtils = finalUtils
@@ -602,41 +588,6 @@ async function install(options = {}) {
         }
 
         finalPreload += generateMeterPreloadCode();
-      }
-
-      // 模块 C: Chinese (桌面端界面汉化组件注入)
-      const shouldInjectChinese = !isPureMeterOnly && (modulesConfig.modules.chinese.enabled ||
-        modulesConfig.modules.chinese.brandTitle !== 'english' || options.injectChinese === true);
-      if (shouldInjectChinese) {
-        const homeDir = os.homedir();
-        const localAppDir = process.platform === 'win32'
-          ? (process.env.LOCALAPPDATA || path.join(homeDir, 'AppData', 'Local'))
-          : (process.platform === 'darwin'
-            ? path.join(homeDir, 'Library', 'Application Support')
-            : path.join(homeDir, '.local', 'state'));
-        const dictCandidates = [
-          path.join(__dirname, 'i18n', 'zh-CN.json'),
-          path.join(__dirname, 'src', 'i18n', 'zh-CN.json'),
-          path.join(__dirname, 'dist', 'i18n', 'zh-CN.json'),
-          path.join(__dirname, '..', 'i18n', 'zh-CN.json'),
-          path.join(localAppDir, 'AntigravityContextMeter', 'i18n', 'zh-CN.json')
-        ];
-        const runtimeCandidates = [
-          path.join(__dirname, 'i18n', 'i18n-runtime.js'),
-          path.join(__dirname, 'src', 'i18n', 'i18n-runtime.js'),
-          path.join(__dirname, 'dist', 'i18n', 'i18n-runtime.js'),
-          path.join(__dirname, '..', 'i18n', 'i18n-runtime.js'),
-          path.join(localAppDir, 'AntigravityContextMeter', 'i18n', 'i18n-runtime.js')
-        ];
-        const dictP = dictCandidates.find(p => fs.existsSync(p));
-        const rtP = runtimeCandidates.find(p => fs.existsSync(p));
-        if (dictP && rtP) {
-          const dictContent = fs.readFileSync(dictP, 'utf8');
-          const runtimeContent = fs.readFileSync(rtP, 'utf8');
-          finalPreload += generateChinesePreloadCode(dictContent, runtimeContent);
-        } else {
-          throw new Error('未找到客户端汉化字典 (zh-CN.json) 或运行时脚本 (i18n-runtime.js)，拒绝在缺少必要资源时完成安装。');
-        }
       }
 
       // 7. 写回前对最终 JavaScript 语法做严格校验断言
@@ -702,28 +653,12 @@ async function install(options = {}) {
         }
       }
 
-      // 拷贝 i18n 资源文件至 ASAR 内部，确保运行中客户端可离线切换汉化
-      const i18nSrcDir = path.join(__dirname, 'i18n');
-      if (fs.existsSync(i18nSrcDir)) {
-        const i18nDstDir = path.join(staging, 'dist', 'i18n');
-        fs.mkdirSync(i18nDstDir, { recursive: true });
-        for (const item of ['zh-CN.json', 'i18n-runtime.js']) {
-          const itemP = path.join(i18nSrcDir, item);
-          if (fs.existsSync(itemP)) fs.copyFileSync(itemP, path.join(i18nDstDir, item));
+      // 清理旧版残留的客户端汉化与有损压缩补丁目录，不再向 ASAR 写入非 Token 监控资源
+      for (const obsoleteDir of ['i18n', 'rehydrate']) {
+        const p = path.join(staging, 'dist', obsoleteDir);
+        if (fs.existsSync(p)) {
+          try { fs.rmSync(p, { recursive: true, force: true }); } catch { }
         }
-      }
-
-      // 拷贝 Post-Compact Rehydration 恢复 Hook 脚本至 ASAR 内部，确保客户端面板可直接离线部署与校验
-      const rehydrateSrcCandidates = [
-        path.join(__dirname, 'rehydrate', 'rehydrate_after_compact.py'),
-        path.join(__dirname, 'dist', 'rehydrate', 'rehydrate_after_compact.py'),
-        path.join(__dirname, '..', 'rehydrate', 'rehydrate_after_compact.py')
-      ];
-      const rehydrateSrcP = rehydrateSrcCandidates.find(p => fs.existsSync(p));
-      if (rehydrateSrcP) {
-        const rehydrateDstDir = path.join(staging, 'dist', 'rehydrate');
-        fs.mkdirSync(rehydrateDstDir, { recursive: true });
-        fs.copyFileSync(rehydrateSrcP, path.join(rehydrateDstDir, 'rehydrate_after_compact.py'));
       }
 
       fs.writeFileSync(path.join(staging, 'dist', 'meter-manifest.json'), JSON.stringify({
@@ -757,6 +692,10 @@ async function install(options = {}) {
         try { before = asar.statFile(sourceArchive, name); } catch {}
         try { after = asar.statFile(packed, name); } catch {}
         if (!before || before.files || before.link) continue;
+        const isRemovedObsolete =
+          name.startsWith('dist' + path.sep + 'i18n' + path.sep) ||
+          name.startsWith('dist' + path.sep + 'rehydrate' + path.sep);
+        if (isRemovedObsolete) continue;
         if (!after) throw new Error(`Target missing file after pack: ${name}`);
         if (!!before.unpacked !== !!after.unpacked) throw new Error(`Unpack flag changed: ${name}`);
         const isAllowed =
