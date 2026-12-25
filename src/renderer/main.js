@@ -6794,6 +6794,8 @@
   const rehydrateStatScript = el('rehydrate-stat-script');
   const rehydrateStatPython = el('rehydrate-stat-python');
   const rehydrateStatSiblings = el('rehydrate-stat-siblings');
+  const rehydrateStatMode = el('rehydrate-stat-mode');
+  const rehydrateStatLast = el('rehydrate-stat-last');
   const btnRehydrateSwitch = el('btn-rehydrate-switch');
   const btnRehydrateInstallPython = el('btn-rehydrate-install-python');
   const btnRehydrateRefresh = el('btn-rehydrate-refresh');
@@ -6887,6 +6889,54 @@
       else if (d.hooksFileValid === false) rehydrateStatSiblings.textContent = t('rehydrate.state.siblingsBlocked');
       else if (Array.isArray(d.otherHookNames) && d.otherHookNames.length > 0) rehydrateStatSiblings.textContent = t('rehydrate.state.siblingsList', { names: d.otherHookNames.join(', ') });
       else rehydrateStatSiblings.textContent = t('rehydrate.state.siblingsNone');
+    }
+    if (rehydrateStatMode) {
+      if (unread) rehydrateStatMode.textContent = t('rehydrate.status.unread');
+      else rehydrateStatMode.textContent = d.mode === 'legacy' ? t('rehydrate.mode.legacy') : t('rehydrate.mode.structured');
+    }
+    if (rehydrateStatLast) {
+      if (unread) {
+        rehydrateStatLast.textContent = t('rehydrate.status.unread');
+      } else {
+        const cpState = d.lastCheckpointState || 'idle';
+        const hasActivity = Boolean(
+          d.lastCompactionAt ||
+          d.lastInjectedBytes != null ||
+          d.lastSkipReason ||
+          d.lastFailureReason ||
+          (cpState && cpState !== 'idle')
+        );
+        if (!hasActivity) {
+          rehydrateStatLast.textContent = t('rehydrate.obs.idle');
+        } else {
+          const stateKeyMap = {
+            pending: 'rehydrate.obs.statePending',
+            sent: 'rehydrate.obs.stateSent',
+            confirmed: 'rehydrate.obs.stateConfirmed',
+            skipped: 'rehydrate.obs.stateSkipped',
+            failed: 'rehydrate.obs.stateFailed'
+          };
+          const parts = [t(stateKeyMap[cpState] || 'rehydrate.obs.idle')];
+          if (Number.isFinite(Number(d.lastInjectedBytes)) && Number(d.lastInjectedBytes) >= 0) {
+            const b = Number(d.lastInjectedBytes);
+            const sizeStr = b >= 1024 ? `${(b / 1024).toFixed(1)} KB` : `${b} B`;
+            const tokStr = Number.isFinite(Number(d.lastInjectedTokensEst)) && Number(d.lastInjectedTokensEst) > 0
+              ? ` (~${Number(d.lastInjectedTokensEst)} tok)`
+              : '';
+            parts.push(`${sizeStr}${tokStr}`);
+          }
+          if (typeof d.lastCompactionAt === 'string' && d.lastCompactionAt) {
+            const shortTs = d.lastCompactionAt.replace('T', ' ').replace(/Z$/, '').slice(5, 16);
+            parts.push(shortTs || d.lastCompactionAt);
+          }
+          if (Array.isArray(d.lastExternalChangedFiles) && d.lastExternalChangedFiles.length > 0) {
+            parts.push(t('rehydrate.obs.extChanged', { n: d.lastExternalChangedFiles.length }));
+          }
+          const reason = d.lastFailureReason || d.lastSkipReason;
+          if (reason) parts.push(String(reason));
+          rehydrateStatLast.textContent = parts.join(' · ');
+        }
+      }
     }
     if (rehydratePathsMeta && d && (d.hooksJsonPath || d.deployedScriptPath)) {
       rehydratePathsMeta.textContent = t('rehydrate.paths.summary', { hooksJson: d.hooksJsonPath || '~/.gemini/config/hooks.json', script: d.deployedScriptPath || '~/.gemini/config/hooks/rehydrate_after_compact.py' });

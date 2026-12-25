@@ -69,6 +69,7 @@ const DEFAULT_CONFIG = {
     },
     rehydrate: {
       enabled: false,
+      mode: 'structured',
       managed: false,
       baselineCaptured: false,
       hadPreexistingHook: false,
@@ -106,6 +107,9 @@ function validateModulesSchema(parsed) {
   }
   if (mods.rehydrate && mods.rehydrate.enabled !== undefined && typeof mods.rehydrate.enabled !== 'boolean') {
     return { ok: false, error: '配置文件中 modules.rehydrate.enabled 必须为布尔值' };
+  }
+  if (mods.rehydrate && mods.rehydrate.mode !== undefined && !['structured', 'legacy'].includes(mods.rehydrate.mode)) {
+    return { ok: false, error: '配置文件中 modules.rehydrate.mode 必须为 structured 或 legacy' };
   }
   return { ok: true };
 }

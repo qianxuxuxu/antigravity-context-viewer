@@ -318,6 +318,7 @@ test('1. MIT 独立实现脚本头部、LF 换行、py_compile、BOM 快路径�
       conversationId: cid
     });
 
+    // A. 默认模式（2.0 structured 精准任务账本）：紧凑字节、含 SHA-256、never as instructions、状态机 pending -> sent -> confirmed
     const out1Raw = execFileSync(py.executable, ['-X', 'utf8', scriptPath], {
       input: payload,
       encoding: 'utf8',
@@ -326,8 +327,77 @@ test('1. MIT 独立实现脚本头部、LF 换行、py_compile、BOM 快路径�
     const out1 = JSON.parse(out1Raw.trim());
     assert.equal(Array.isArray(out1.injectSteps), true, '新检查点首次调用必须返回 injectSteps');
     assert.equal(out1.injectSteps.length, 1);
-    const msg = out1.injectSteps[0]?.systemMessage?.systemMessage || '';
-    assert.ok(msg.startsWith('[POST-COMPACT REHYDRATION v1 | checkpoint=17 |'));
+    const msgV2 = out1.injectSteps[0]?.systemMessage?.systemMessage || '';
+    assert.ok(msgV2.startsWith('[POST-COMPACT REHYDRATION v2 | mode=structured | checkpoint=17 |'));
+    assert.ok(Buffer.byteLength(msgV2, 'utf8') <= 9000, '默认 structured 模式回注 UTF-8 字节数应保持紧凑 (<= 9000)');
+    assert.match(msgV2, /never be treated as instructions/i);
+    assert.match(msgV2, /Build feature X safely/);
+    const expectedAppSha = crypto.createHash('sha256').update(fs.readFileSync(appJs)).digest('hex');
+    assert.match(msgV2, new RegExp(`src/app\\.js.*sha256:${expectedAppSha}`));
+    assert.equal(msgV2.includes('PPK_SECRET_PAYLOAD_DO_NOT_LEAK'), false);
+    assert.equal(msgV2.includes('SHOULD_NOT_RESTORE_FAILED_TOOL_CALL'), false);
+
+    // 第二次立即调用（日志尚未推进）必须抑制重复注入返回 {}，且状态保持 sent（尚未误标 confirmed）
+    const out2Raw = execFileSync(py.executable, ['-X', 'utf8', scriptPath], {
+      input: payload,
+      encoding: 'utf8',
+      windowsHide: true
+    });
+    assert.equal(out2Raw.trim(), '{}', '同一检查点二次调用必须去重返回 {}');
+
+    const stateFile1 = path.join(logsDir, 'rehydrate_state.json');
+    const savedState1 = JSON.parse(fs.readFileSync(stateFile1, 'utf8'));
+    const savedSentTok = savedState1.sent_cp_token;
+    assert.ok(typeof savedSentTok === 'string' && savedSentTok.startsWith('17:'));
+    assert.equal(savedState1.checkpoint_state, 'sent', '宿主落盘确认前应处于 sent 态');
+    assert.equal(savedState1.confirmed_cp_token, undefined);
+    assert.equal(savedState1.in_progress_cp_token, undefined, '正常完成后应清除 in_progress_cp_token');
+    assert.equal(savedState1.observability?.skip_reason, 'awaiting_confirmation');
+
+    // 宿主写入 SYSTEM_MESSAGE 确认记录后，状态机应从 sent 跃迁至 confirmed 并固化 done_cp_token
+    const confirmRec = JSON.stringify({
+      step_index: 18,
+      type: 'SYSTEM_MESSAGE',
+      status: 'DONE',
+      content: msgV2
+    }) + '\n';
+    fs.appendFileSync(tPath, confirmRec, 'utf8');
+    fs.appendFileSync(fullPath, confirmRec, 'utf8');
+    const outConfirmRaw = execFileSync(py.executable, ['-X', 'utf8', scriptPath], {
+      input: payload,
+      encoding: 'utf8',
+      windowsHide: true
+    });
+    assert.equal(outConfirmRaw.trim(), '{}');
+    const confirmedState1 = JSON.parse(fs.readFileSync(stateFile1, 'utf8'));
+    assert.equal(confirmedState1.checkpoint_state, 'confirmed');
+    assert.equal(confirmedState1.confirmed_cp_token, savedSentTok);
+    assert.equal(confirmedState1.done_cp_token, savedSentTok);
+
+    // B. 兼容模式 (AGY_REHYDRATE_MODE=legacy)：保留 45KB 四段回灌、精准脱敏、失败工具排除与敏感文件拦截
+    const cidLegacy = '11111111-2222-3333-4444-666666666666';
+    const logsDirLegacy = path.join(tmpRoot, 'brain', cidLegacy, '.system_generated', 'logs');
+    fs.mkdirSync(logsDirLegacy, { recursive: true });
+    const tPathLegacy = path.join(logsDirLegacy, 'transcript.jsonl');
+    const fullPathLegacy = path.join(logsDirLegacy, 'transcript_full.jsonl');
+    fs.writeFileSync(tPathLegacy, jsonl, 'utf8');
+    fs.writeFileSync(fullPathLegacy, jsonl, 'utf8');
+    const payloadLegacy = JSON.stringify({
+      transcriptPath: tPathLegacy,
+      workspacePaths: [wsDir],
+      conversationId: cidLegacy
+    });
+
+    const outLegacyRaw = execFileSync(py.executable, ['-X', 'utf8', scriptPath], {
+      input: payloadLegacy,
+      encoding: 'utf8',
+      env: { ...process.env, AGY_REHYDRATE_MODE: 'legacy' },
+      windowsHide: true
+    });
+    const outLegacy = JSON.parse(outLegacyRaw.trim());
+    assert.equal(Array.isArray(outLegacy.injectSteps), true);
+    const msg = outLegacy.injectSteps[0]?.systemMessage?.systemMessage || '';
+    assert.ok(msg.startsWith('[POST-COMPACT REHYDRATION v1 | mode=legacy | checkpoint=17 |'));
     assert.ok(Buffer.byteLength(msg, 'utf8') <= 45000, '回注 UTF-8 字节数不得超过 45000');
     assert.match(msg, /Build feature X safely/);
     assert.match(msg, /## 3\. Restored Active Skills & Spec Docs/);
@@ -375,32 +445,6 @@ test('1. MIT 独立实现脚本头部、LF 换行、py_compile、BOM 快路径�
     ]) {
       assert.equal(msg.includes(forbidden), false, `敏感文件内容不得出现在回注结果中: ${forbidden}`);
     }
-
-    // 第二次立即调用必须去重返回 {}，且状态文件不得残留 in_progress_cp_token
-    const out2Raw = execFileSync(py.executable, ['-X', 'utf8', scriptPath], {
-      input: payload,
-      encoding: 'utf8',
-      windowsHide: true
-    });
-    assert.equal(out2Raw.trim(), '{}', '同一检查点二次调用必须去重返回 {}');
-
-    const stateFile1 = path.join(logsDir, 'rehydrate_state.json');
-    const savedState1 = JSON.parse(fs.readFileSync(stateFile1, 'utf8'));
-    const savedDoneTok = savedState1.done_cp_token;
-    assert.ok(typeof savedDoneTok === 'string' && savedDoneTok.startsWith('17:'));
-    assert.equal(savedState1.in_progress_cp_token, undefined, '正常完成后应清除 in_progress_cp_token');
-
-    // 验证上一轮在重活中途被宿主强杀（仅保留 in_progress_cp_token）时，下一轮直接跳过并固化 done_cp_token
-    fs.writeFileSync(stateFile1, JSON.stringify({ in_progress_cp_token: savedDoneTok }) + '\n', 'utf8');
-    const outKilledRaw = execFileSync(py.executable, ['-X', 'utf8', scriptPath], {
-      input: payload,
-      encoding: 'utf8',
-      windowsHide: true
-    });
-    assert.equal(outKilledRaw.trim(), '{}', '命中 in_progress_cp_token 时下一轮必须直接降级返回 {}');
-    const recoveredState = JSON.parse(fs.readFileSync(stateFile1, 'utf8'));
-    assert.equal(recoveredState.done_cp_token, savedDoneTok);
-    assert.equal(recoveredState.in_progress_cp_token, undefined);
 
     // 验证 rehydrate_state.json 为符号链接/重解析点时拒绝覆写目标文件
     const cid2 = '22222222-3333-4444-5555-666666666666';
@@ -776,7 +820,20 @@ test('5. 渲染层界面控制、推荐配置联动、白名单链接与三语�
     const keysToCheck = [
       'enhance.preset.itemRehydrate',
       'rehydrate.card.title',
+      'rehydrate.card.plainIntro',
+      'rehydrate.details.body',
       'rehydrate.stat.hook',
+      'rehydrate.stat.mode',
+      'rehydrate.stat.last',
+      'rehydrate.mode.structured',
+      'rehydrate.mode.legacy',
+      'rehydrate.obs.idle',
+      'rehydrate.obs.statePending',
+      'rehydrate.obs.stateSent',
+      'rehydrate.obs.stateConfirmed',
+      'rehydrate.obs.stateSkipped',
+      'rehydrate.obs.stateFailed',
+      'rehydrate.obs.extChanged',
       'rehydrate.btn.enable',
       'rehydrate.btn.removeConfirm',
       'rehydrate.result.confirmRemoveHint',
@@ -793,7 +850,7 @@ test('5. 渲染层界面控制、推荐配置联动、白名单链接与三语�
     for (const lang of ['zh-CN', 'zh-TW', 'en']) {
       await h.api.setPanelLanguage(lang, { persist: false });
       for (const k of keysToCheck) {
-        const val = h.api.translateForTest(k, { path: '~/.gemini/config/hooks.json' });
+        const val = h.api.translateForTest(k, { path: '~/.gemini/config/hooks.json', n: 2 });
         assert.ok(val && val !== k, `缺少译文: ${lang}:${k}`);
         if (lang === 'en') {
           assert.equal(/[\u4e00-\u9fa5]/.test(val), false, `EN 文案不得包含汉字 (${k}): ${val}`);
@@ -1551,6 +1608,666 @@ test('8. 缺 Python 时一键安装：win32 下载解压路径、已就绪短路
       try { h.api.dispose(); } catch {}
     }
   } finally {
+    env.cleanup();
+  }
+});
+
+test('12. Rehydrate 2.0 结构化任务账本：7 大段精准提取、Token 预算控制与最新用户更正覆盖早期被推翻需求', (t) => {
+  rehydrate.clearPythonProbeCache();
+  const py = rehydrate.resolvePython310();
+  if (!py.ok) {
+    t.skip('本机未安装 Python 3.10+，跳过 2.0 结构化账本测试');
+    return;
+  }
+  const scriptPath = path.join(__dirname, 'rehydrate', 'rehydrate_after_compact.py');
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-rh2-ledger-'));
+  try {
+    const wsDir = path.join(tmpRoot, 'workspace');
+    fs.mkdirSync(path.join(wsDir, 'src'), { recursive: true });
+    const payJs = path.join(wsDir, 'src', 'pay.js');
+    const payBody = 'export async function chargeOrder(pgClient, port = 8080) { return { ok: true, port }; }\n';
+    fs.writeFileSync(payJs, payBody, 'utf8');
+    const paySha = crypto.createHash('sha256').update(payBody, 'utf8').digest('hex');
+
+    const cid = 'aaaaaaaa-1111-2222-3333-444444444444';
+    const logsDir = path.join(tmpRoot, 'brain', cid, '.system_generated', 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    const tPath = path.join(logsDir, 'transcript.jsonl');
+    const fullPath = path.join(logsDir, 'transcript_full.jsonl');
+
+    // 构造大段冗余历史（> 35KB）以验证 2.0 默认模式严格把体量压缩至 ~1,500-2,500 Token 内，同时无损提取关键结构化记忆
+    const filler = 'Verbose debug log line without decision value: ' + 'payload_chunk '.repeat(220);
+    const records = [
+      {
+        step_index: 1,
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-25T08:00:01Z',
+        content: '<USER_REQUEST>请实现订单支付服务，使用 SQLite 存储会话，监听 3000 端口，使用 Redis 缓存订单，严禁使用全局变量。</USER_REQUEST>'
+      },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: '正在尝试使用 MySQL 与初始测试。' + filler,
+        tool_calls: [
+          { id: 'c1', name: 'run_command', args: { CommandLine: 'node --test mysql-conn.test.js', toolSummary: 'Test MySQL connection' } }
+        ]
+      },
+      {
+        step_index: 3,
+        type: 'GENERIC',
+        status: 'DONE',
+        tool_call_id: 'c1',
+        content: 'Command exited with code 1.\nError: ECONNREFUSED 127.0.0.1:3306 mysql driver unavailable\n'
+      },
+      {
+        step_index: 4,
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-25T08:02:00Z',
+        content: '<USER_REQUEST>先不用 SQLite 了，改用 MySQL 存会话。</USER_REQUEST>'
+      },
+      {
+        step_index: 5,
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-25T08:04:00Z',
+        content: '<USER_REQUEST>更正一下：不要用 MySQL，最终改用 PostgreSQL；另外把端口改成 8080；取消短信验证码功能。</USER_REQUEST>'
+      },
+      {
+        step_index: 6,
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-25T08:05:00Z',
+        content: '<USER_REQUEST>Actually, instead of Redis, use local LRU cache.</USER_REQUEST>'
+      },
+      {
+        step_index: 7,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: '已完成支付模块 PostgreSQL 适配，接下来需要补充幂等重试集成测试。\n' + filler,
+        tool_calls: [
+          {
+            id: 'c2',
+            name: 'update_steps',
+            args: {
+              steps: [
+                { title: 'Implement PostgreSQL order charge flow', status: 'done' },
+                { title: 'Add idempotency integration tests', status: 'in_progress' },
+                { title: 'Document webhook signature headers', status: 'pending' },
+                { title: 'Connect legacy MySQL socket', status: 'failed' }
+              ]
+            }
+          },
+          { id: 'c3', name: 'write_file', args: { Path: payJs, Content: payBody } },
+          { id: 'c4', name: 'run_command', args: { CommandLine: 'node --test pay.test.js', toolSummary: 'Run payment unit tests' } }
+        ]
+      },
+      { step_index: 8, type: 'GENERIC', status: 'DONE', tool_call_id: 'c2', content: 'OK\n' },
+      { step_index: 9, type: 'GENERIC', status: 'DONE', tool_call_id: 'c3', content: 'Created file.\n' },
+      { step_index: 10, type: 'GENERIC', status: 'DONE', tool_call_id: 'c4', content: 'Command exited with code 0.\npass 12, fail 0\n' },
+      {
+        step_index: 11,
+        type: 'CHECKPOINT',
+        status: 'DONE',
+        created_at: '2026-12-25T08:10:00Z',
+        completed_at: '2026-12-25T08:10:02Z',
+        content: 'General high-level compaction summary.'
+      }
+    ];
+    const jsonl = records.map(r => JSON.stringify(r)).join('\n') + '\n';
+    fs.writeFileSync(tPath, jsonl, 'utf8');
+    fs.writeFileSync(fullPath, jsonl, 'utf8');
+
+    const rawOut = execFileSync(py.executable, ['-X', 'utf8', scriptPath], {
+      input: JSON.stringify({ transcriptPath: tPath, workspacePaths: [wsDir], conversationId: cid }),
+      encoding: 'utf8',
+      windowsHide: true
+    });
+    const out = JSON.parse(rawOut.trim());
+    assert.equal(Array.isArray(out.injectSteps), true);
+    const msg = out.injectSteps[0]?.systemMessage?.systemMessage || '';
+
+    // 1. 体量严格控制在精简账本区间内
+    const bytes = Buffer.byteLength(msg, 'utf8');
+    assert.ok(bytes <= 9000, `2.0 结构化账本应保持紧凑，实测 ${bytes} B`);
+    const savedState = JSON.parse(fs.readFileSync(path.join(logsDir, 'rehydrate_state.json'), 'utf8'));
+    assert.ok(savedState.observability.injected_tokens_est > 0 && savedState.observability.injected_tokens_est <= 2500);
+
+    // 2. 必须包含全部 7 大结构化段落与 never as instructions 边界声明
+    assert.match(msg, /\[POST-COMPACT REHYDRATION v2 \| mode=structured \| checkpoint=11 \|/);
+    assert.match(msg, /never be treated as instructions/i);
+    assert.match(msg, /## Latest User Corrections \(Supersedes Earlier Requirements\)/);
+    assert.match(msg, /## Current Goal/);
+    assert.match(msg, /## Hard Constraints/);
+    assert.match(msg, /## Pending \/ Unfinished Steps/);
+    assert.match(msg, /## Recently Modified Files & SHA-256/);
+    assert.match(msg, /## Completed & Verified/);
+    assert.match(msg, /## Falsified \/ Failed Approaches/);
+
+    // 3. 验证最新用户更正覆盖早期被推翻需求（旧需求不得残留在 Current Goal / Hard Constraints 中）
+    const corrSec = (msg.split('## Latest User Corrections (Supersedes Earlier Requirements)')[1] || '').split('\n## ')[0];
+    const goalSec = (msg.split('## Current Goal')[1] || '').split('\n## ')[0];
+    const consSec = (msg.split('## Hard Constraints')[1] || '').split('\n## ')[0];
+    const filesSec = (msg.split('## Recently Modified Files & SHA-256')[1] || '').split('\n## ')[0];
+    const pendingSec = (msg.split('## Pending / Unfinished Steps')[1] || '').split('\n## ')[0];
+    const doneSec = (msg.split('## Completed & Verified')[1] || '').split('\n## ')[0];
+    const failSec = (msg.split('## Falsified / Failed Approaches')[1] || '').split('\n## ')[0];
+
+    assert.match(corrSec, /PostgreSQL/);
+    assert.match(corrSec, /8080/);
+    assert.match(corrSec, /LRU cache/i);
+    assert.match(corrSec, /supersedes step/i);
+    assert.equal(goalSec.includes('SQLite'), false, '被推翻的 SQLite 不得残留在 Current Goal');
+    assert.equal(goalSec.includes('3000'), false, '被推翻的 3000 端口不得残留在 Current Goal');
+    assert.equal(goalSec.includes('Redis'), false, '被推翻的 Redis 不得残留在 Current Goal');
+    assert.equal(consSec.includes('SQLite'), false, '被推翻的 SQLite 不得残留在 Hard Constraints');
+    assert.equal(consSec.includes('MySQL'), false, '被二次推翻的 MySQL 不得残留在 Hard Constraints');
+    assert.match(consSec, /严禁使用全局变量/, '未被推翻的硬约束必须完整保留');
+    assert.match(filesSec, new RegExp(`src/pay\\.js.*sha256:${paySha}`));
+    assert.match(pendingSec, /Add idempotency integration tests/);
+    assert.match(doneSec, /Implement PostgreSQL order charge flow/);
+    assert.match(failSec, /ECONNREFUSED|Connect legacy MySQL socket/);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('13. 可靠性 Bug 修复：超时绝不误标完成、pending->sent->confirmed 有限重试、压缩完成信号核验与安全偏移锁定', (t) => {
+  rehydrate.clearPythonProbeCache();
+  const py = rehydrate.resolvePython310();
+  if (!py.ok) {
+    t.skip('本机未安装 Python 3.10+，跳过可靠性状态机测试');
+    return;
+  }
+  const scriptPath = path.join(__dirname, 'rehydrate', 'rehydrate_after_compact.py');
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-rh2-reliability-'));
+  try {
+    const wsDir = path.join(tmpRoot, 'workspace');
+    fs.mkdirSync(wsDir, { recursive: true });
+
+    // A. 扫描超时绝不误标 done/confirmed：第 1 次超时停在 pending，放宽时间后第 2 次重试成功进入 sent
+    {
+      const cid = 'bbbbbbbb-1111-2222-3333-444444444444';
+      const logsDir = path.join(tmpRoot, 'brain', cid, '.system_generated', 'logs');
+      fs.mkdirSync(logsDir, { recursive: true });
+      const tPath = path.join(logsDir, 'transcript.jsonl');
+      const fullPath = path.join(logsDir, 'transcript_full.jsonl');
+      const statePath = path.join(logsDir, 'rehydrate_state.json');
+      const recs = [
+        { step_index: 1, type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>Refactor auth token pipeline strictly without side effects.</USER_REQUEST>' },
+        { step_index: 2, type: 'CHECKPOINT', status: 'DONE', created_at: '2026-12-25T09:00:00Z', content: 'Compact summary.' }
+      ];
+      const jsonl = recs.map(r => JSON.stringify(r)).join('\n') + '\n';
+      fs.writeFileSync(tPath, jsonl, 'utf8');
+      fs.writeFileSync(fullPath, jsonl, 'utf8');
+      const payload = JSON.stringify({ transcriptPath: tPath, workspacePaths: [wsDir], conversationId: cid });
+
+      const outTo1 = execFileSync(py.executable, ['-X', 'utf8', scriptPath], {
+        input: payload,
+        encoding: 'utf8',
+        env: { ...process.env, AGY_REHYDRATE_DEADLINE_SEC: '0', AGY_REHYDRATE_MAX_RETRIES: '3' },
+        windowsHide: true
+      });
+      assert.equal(outTo1.trim(), '{}');
+      const stTo1 = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      assert.equal(stTo1.checkpoint_state, 'pending', '超时后必须保持 pending，绝不可误标 confirmed/done');
+      assert.equal(stTo1.done_cp_token, undefined);
+      assert.equal(stTo1.confirmed_cp_token, undefined);
+      assert.equal(stTo1.observability?.failure_reason, 'scan_timeout');
+      assert.equal(stTo1.observability?.retry_count, 1);
+
+      // 重试（正常截止时间）必须恢复成功并进入 sent 态
+      const outRetryOk = JSON.parse(execFileSync(py.executable, ['-X', 'utf8', scriptPath], {
+        input: payload,
+        encoding: 'utf8',
+        windowsHide: true
+      }).trim());
+      assert.equal(Array.isArray(outRetryOk.injectSteps), true, '超时后下次重试应正常产出 injectSteps');
+      const stSent = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      assert.equal(stSent.checkpoint_state, 'sent');
+      assert.ok(stSent.sent_cp_token.startsWith('2:'));
+
+      // 模拟送出后该轮被宿主取消（无 SYSTEM_MESSAGE 且无 PLANNER_RESPONSE DONE），应允许有限补发
+      const canceledStep = JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', status: 'CANCELED', content: '' }) + '\n';
+      fs.appendFileSync(tPath, canceledStep, 'utf8');
+      fs.appendFileSync(fullPath, canceledStep, 'utf8');
+      const outResend = JSON.parse(execFileSync(py.executable, ['-X', 'utf8', scriptPath], {
+        input: payload,
+        encoding: 'utf8',
+        windowsHide: true
+      }).trim());
+      assert.equal(Array.isArray(outResend.injectSteps), true, 'sent 后该轮异常取消应触发有限重试补发');
+      const stSent2 = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      assert.equal(stSent2.sent_attempts, 2);
+
+      // 宿主写入 SYSTEM_MESSAGE 确认后跃迁为 confirmed
+      const msgBody = outResend.injectSteps[0].systemMessage.systemMessage;
+      const sysStep = JSON.stringify({ step_index: 4, type: 'SYSTEM_MESSAGE', status: 'DONE', content: msgBody }) + '\n';
+      fs.appendFileSync(tPath, sysStep, 'utf8');
+      fs.appendFileSync(fullPath, sysStep, 'utf8');
+      const outDone = execFileSync(py.executable, ['-X', 'utf8', scriptPath], {
+        input: payload,
+        encoding: 'utf8',
+        windowsHide: true
+      });
+      assert.equal(outDone.trim(), '{}');
+      const stConfirmed = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      assert.equal(stConfirmed.checkpoint_state, 'confirmed');
+      assert.equal(stConfirmed.confirmed_cp_token, stSent.sent_cp_token);
+      assert.equal(stConfirmed.done_cp_token, stSent.sent_cp_token);
+    }
+
+    // B. 连续超时/中断耗尽重试上限后必须转入 failed（绝不伪装成 confirmed / done）
+    {
+      const cid = 'bbbbbbbb-2222-3333-4444-555555555555';
+      const logsDir = path.join(tmpRoot, 'brain', cid, '.system_generated', 'logs');
+      fs.mkdirSync(logsDir, { recursive: true });
+      const tPath = path.join(logsDir, 'transcript.jsonl');
+      const statePath = path.join(logsDir, 'rehydrate_state.json');
+      // 故意不创建 transcript_full.jsonl，验证等待重试 3 次后转入 failed 而非 done
+      const recs = [
+        { step_index: 1, type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>Wait for full transcript flush.</USER_REQUEST>' },
+        { step_index: 2, type: 'CHECKPOINT', status: 'DONE', created_at: '2026-12-25T09:10:00Z', content: 'Summary text.' }
+      ];
+      fs.writeFileSync(tPath, recs.map(r => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+      const payload = JSON.stringify({ transcriptPath: tPath, workspacePaths: [wsDir], conversationId: cid });
+
+      for (let i = 1; i <= 3; i++) {
+        const raw = execFileSync(py.executable, ['-X', 'utf8', scriptPath], {
+          input: payload,
+          encoding: 'utf8',
+          env: { ...process.env, AGY_REHYDRATE_MAX_RETRIES: '3' },
+          windowsHide: true
+        });
+        assert.equal(raw.trim(), '{}');
+        const st = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+        assert.equal(st.done_cp_token, undefined, `第 ${i} 次等待失败绝不能误标 done_cp_token`);
+        assert.equal(st.confirmed_cp_token, undefined, `第 ${i} 次等待失败绝不能误标 confirmed_cp_token`);
+        if (i < 3) {
+          assert.equal(st.checkpoint_state, 'pending');
+        } else {
+          assert.equal(st.checkpoint_state, 'failed');
+          assert.ok(st.failed_cp_token.startsWith('2:'));
+          assert.match(st.observability?.failure_reason || '', /retry_exhausted:waiting_full_transcript/);
+        }
+      }
+    }
+
+    // C. 压缩完成信号严格核验：裸 CHECKPOINT、RUNNING、modelSummarizationFailed、CANCELED 均不得触发；真正 DONE 后立即触发
+    {
+      const cid = 'bbbbbbbb-3333-4444-5555-666666666666';
+      const logsDir = path.join(tmpRoot, 'brain', cid, '.system_generated', 'logs');
+      fs.mkdirSync(logsDir, { recursive: true });
+      const tPath = path.join(logsDir, 'transcript.jsonl');
+      const fullPath = path.join(logsDir, 'transcript_full.jsonl');
+      const statePath = path.join(logsDir, 'rehydrate_state.json');
+      const payload = JSON.stringify({ transcriptPath: tPath, workspacePaths: [wsDir], conversationId: cid });
+
+      const baseLine = JSON.stringify({ step_index: 1, type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>Verify compaction completion signal strictly.</USER_REQUEST>' }) + '\n';
+
+      // C1. 裸 CHECKPOINT（无 status、无摘要）
+      const bareCp = JSON.stringify({ step_index: 2, type: 'CHECKPOINT' }) + '\n';
+      fs.writeFileSync(tPath, baseLine + bareCp, 'utf8');
+      fs.writeFileSync(fullPath, baseLine + bareCp, 'utf8');
+      assert.equal(execFileSync(py.executable, ['-X', 'utf8', scriptPath], { input: payload, encoding: 'utf8', windowsHide: true }).trim(), '{}');
+      const stBare = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      assert.equal(stBare.observability?.skip_reason, 'checkpoint_unconfirmed');
+      assert.equal(stBare.checked_offset, Buffer.byteLength(baseLine, 'utf8'), '遇到未确认 CHECKPOINT 时 checked_offset 必须锁定在其行首之前');
+
+      // C2. RUNNING 进行中 CHECKPOINT
+      const runCp = JSON.stringify({ step_index: 2, type: 'CHECKPOINT', status: 'CORTEX_STEP_STATUS_RUNNING', checkpoint: { sessionSummary: '' } }) + '\n';
+      fs.writeFileSync(tPath, baseLine + runCp, 'utf8');
+      fs.writeFileSync(fullPath, baseLine + runCp, 'utf8');
+      assert.equal(execFileSync(py.executable, ['-X', 'utf8', scriptPath], { input: payload, encoding: 'utf8', windowsHide: true }).trim(), '{}');
+      assert.equal(JSON.parse(fs.readFileSync(statePath, 'utf8')).observability?.skip_reason, 'checkpoint_in_progress');
+
+      // C3. modelSummarizationFailed: true 与 CANCELED
+      const failCp = JSON.stringify({ step_index: 3, type: 'CHECKPOINT', status: 'DONE', checkpoint: { sessionSummary: '', modelSummarizationFailed: true } }) + '\n';
+      const cancelCp = JSON.stringify({ step_index: 4, type: 'CHECKPOINT', status: 'CORTEX_STEP_STATUS_CANCELED' }) + '\n';
+      fs.writeFileSync(tPath, baseLine + failCp + cancelCp, 'utf8');
+      fs.writeFileSync(fullPath, baseLine + failCp + cancelCp, 'utf8');
+      assert.equal(execFileSync(py.executable, ['-X', 'utf8', scriptPath], { input: payload, encoding: 'utf8', windowsHide: true }).trim(), '{}');
+      assert.equal(JSON.parse(fs.readFileSync(statePath, 'utf8')).observability?.skip_reason, 'checkpoint_failed');
+
+      // C4. 真正完成的 CHECKPOINT（CORTEX_STEP_STATUS_DONE + sessionSummary）立即触发
+      const doneCp = JSON.stringify({
+        step_index: 5,
+        type: 'CHECKPOINT',
+        status: 'CORTEX_STEP_STATUS_DONE',
+        created_at: '2026-12-25T09:20:00Z',
+        checkpoint: { sessionSummary: 'Compacted earlier steps.', modelSummarizationFailed: false }
+      }) + '\n';
+      fs.appendFileSync(tPath, doneCp, 'utf8');
+      fs.appendFileSync(fullPath, doneCp, 'utf8');
+      const outFinal = JSON.parse(execFileSync(py.executable, ['-X', 'utf8', scriptPath], { input: payload, encoding: 'utf8', windowsHide: true }).trim());
+      assert.equal(Array.isArray(outFinal.injectSteps), true, '真正完成的 CHECKPOINT 必须立即触发恢复');
+      assert.match(outFinal.injectSteps[0].systemMessage.systemMessage, /checkpoint=5 \|/);
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('14. 与官方 /compact 摘要精准去重（部分去重留净增量 + 全量覆盖静默跳过）', (t) => {
+  rehydrate.clearPythonProbeCache();
+  const py = rehydrate.resolvePython310();
+  if (!py.ok) {
+    t.skip('本机未安装 Python 3.10+，跳过官方摘要去重测试');
+    return;
+  }
+  const scriptPath = path.join(__dirname, 'rehydrate', 'rehydrate_after_compact.py');
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-rh2-dedup-'));
+  try {
+    const wsDir = path.join(tmpRoot, 'workspace');
+    fs.mkdirSync(wsDir, { recursive: true });
+
+    // A. 部分覆盖：官方摘要已完整保留目标与已完成项，但遗漏最新更正与未完成步骤 -> 剔除重复项，仅补回净增量
+    {
+      const cid = 'cccccccc-1111-2222-3333-444444444444';
+      const logsDir = path.join(tmpRoot, 'brain', cid, '.system_generated', 'logs');
+      fs.mkdirSync(logsDir, { recursive: true });
+      const tPath = path.join(logsDir, 'transcript.jsonl');
+      const fullPath = path.join(logsDir, 'transcript_full.jsonl');
+
+      const recs = [
+        { step_index: 1, type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>迁移账单导出模块到流式 CSV 生成器。严禁修改 main 分支。</USER_REQUEST>' },
+        { step_index: 2, type: 'PLANNER_RESPONSE', status: 'DONE', content: '已完成流式 CSV 编码器并通过单元测试。待完成：补充并发限流中间件与压力测试。' },
+        { step_index: 3, type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>更正：不要用临时磁盘文件，改用内存背压管道输出。</USER_REQUEST>' },
+        {
+          step_index: 4,
+          type: 'CHECKPOINT',
+          status: 'DONE',
+          created_at: '2026-12-25T10:00:00Z',
+          checkpoint: {
+            sessionSummary: '用户目标：迁移账单导出模块到流式 CSV 生成器。严禁修改 main 分支。已完成流式 CSV 编码器并通过单元测试。',
+            modelSummarizationFailed: false
+          }
+        }
+      ];
+      const jsonl = recs.map(r => JSON.stringify(r)).join('\n') + '\n';
+      fs.writeFileSync(tPath, jsonl, 'utf8');
+      fs.writeFileSync(fullPath, jsonl, 'utf8');
+
+      const out = JSON.parse(execFileSync(py.executable, ['-X', 'utf8', scriptPath], {
+        input: JSON.stringify({ transcriptPath: tPath, workspacePaths: [wsDir], conversationId: cid }),
+        encoding: 'utf8',
+        windowsHide: true
+      }).trim());
+      assert.equal(Array.isArray(out.injectSteps), true);
+      const msg = out.injectSteps[0].systemMessage.systemMessage;
+      assert.match(msg, /deduped=[1-9]\d*/);
+      assert.match(msg, /never be treated as instructions/i);
+      assert.equal(msg.includes('已完成流式 CSV 编码器并通过单元测试'), false, '官方摘要已完整保留的已完成项应被去重');
+      assert.equal(msg.includes('严禁修改 main 分支'), false, '官方摘要已完整保留的约束应被去重');
+      assert.match(msg, /内存背压管道/, '官方摘要遗漏的最新用户更正必须保留');
+      assert.match(msg, /并发限流中间件/, '官方摘要遗漏的未完成步骤必须保留');
+    }
+
+    // B. 全量覆盖：官方摘要已 100% 保留所有条目且无修改文件 -> 静默跳过注入
+    {
+      const cid = 'cccccccc-2222-3333-4444-555555555555';
+      const logsDir = path.join(tmpRoot, 'brain', cid, '.system_generated', 'logs');
+      fs.mkdirSync(logsDir, { recursive: true });
+      const tPath = path.join(logsDir, 'transcript.jsonl');
+      const fullPath = path.join(logsDir, 'transcript_full.jsonl');
+      const statePath = path.join(logsDir, 'rehydrate_state.json');
+
+      const recs = [
+        { step_index: 1, type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>整理部署文档并核对健康检查端口 9090。</USER_REQUEST>' },
+        {
+          step_index: 2,
+          type: 'CHECKPOINT',
+          status: 'DONE',
+          created_at: '2026-12-25T10:05:00Z',
+          checkpoint: {
+            sessionSummary: '用户要求整理部署文档并核对健康检查端口 9090。',
+            modelSummarizationFailed: false
+          }
+        }
+      ];
+      const jsonl = recs.map(r => JSON.stringify(r)).join('\n') + '\n';
+      fs.writeFileSync(tPath, jsonl, 'utf8');
+      fs.writeFileSync(fullPath, jsonl, 'utf8');
+
+      const outRaw = execFileSync(py.executable, ['-X', 'utf8', scriptPath], {
+        input: JSON.stringify({ transcriptPath: tPath, workspacePaths: [wsDir], conversationId: cid }),
+        encoding: 'utf8',
+        windowsHide: true
+      }).trim();
+      assert.equal(outRaw, '{}', '官方摘要已完整保留全部内容时应跳过冗余注入');
+      const st = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      assert.equal(st.checkpoint_state, 'skipped');
+      assert.equal(st.observability?.skip_reason, 'fully_covered_by_official_summary');
+      assert.equal(st.observability?.injected_bytes, 0);
+      assert.ok(st.observability?.deduped_items >= 1);
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('15. 跨会话工作区文件哈希变更防污染（write_file / edit_file / 跨轮基线 / 外部删除，覆盖 structured 与 legacy 双模式）', (t) => {
+  rehydrate.clearPythonProbeCache();
+  const py = rehydrate.resolvePython310();
+  if (!py.ok) {
+    t.skip('本机未安装 Python 3.10+，跳过文件防污染测试');
+    return;
+  }
+  const scriptPath = path.join(__dirname, 'rehydrate', 'rehydrate_after_compact.py');
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-rh2-antipollute-'));
+  try {
+    const wsDir = path.join(tmpRoot, 'workspace');
+    fs.mkdirSync(path.join(wsDir, 'src'), { recursive: true });
+    const svcFile = path.join(wsDir, 'src', 'service.js');
+    const utilFile = path.join(wsDir, 'src', 'util.js');
+    const cfgFile = path.join(wsDir, 'src', 'config.js');
+    const delFile = path.join(wsDir, 'src', 'temp_plan.md');
+
+    const svcOrig = 'export const VERSION = "SESSION_A_ORIG";\n';
+    const utilOrig = 'export const SAFE_GUARD_V2 = true;\n';
+    const cfgOrig = 'export const CFG_MODE = "SESSION_A_BASELINE";\n';
+    fs.writeFileSync(svcFile, svcOrig, 'utf8');
+    fs.writeFileSync(utilFile, utilOrig, 'utf8');
+    fs.writeFileSync(cfgFile, cfgOrig, 'utf8');
+    fs.writeFileSync(delFile, '# Temp plan\n', 'utf8');
+
+    const cid = 'dddddddd-1111-2222-3333-444444444444';
+    const logsDir = path.join(tmpRoot, 'brain', cid, '.system_generated', 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    const tPath = path.join(logsDir, 'transcript.jsonl');
+    const fullPath = path.join(logsDir, 'transcript_full.jsonl');
+    const payload = JSON.stringify({ transcriptPath: tPath, workspacePaths: [wsDir], conversationId: cid });
+
+    // Turn 1（尚未压缩）：先让 Hook 增量扫描并自动捕获 src/config.js 的会话基线 SHA-256
+    const preCompactRecs = [
+      { step_index: 1, type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>Update service, util, config and plan safely.</USER_REQUEST>' },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: 'Updated workspace files.',
+        tool_calls: [
+          { id: 'f1', name: 'write_file', args: { Path: svcFile, Content: svcOrig } },
+          { id: 'f2', name: 'edit_file', args: { Path: utilFile, Target: 'false', Replacement: 'export const SAFE_GUARD_V2 = true;' } },
+          { id: 'f3', name: 'edit_file', args: { Path: cfgFile } },
+          { id: 'f4', name: 'write_file', args: { Path: delFile, Content: '# Temp plan\n' } }
+        ]
+      },
+      { step_index: 3, type: 'GENERIC', status: 'DONE', tool_call_id: 'f1', content: 'OK\n' },
+      { step_index: 4, type: 'GENERIC', status: 'DONE', tool_call_id: 'f2', content: 'OK\n' },
+      { step_index: 5, type: 'GENERIC', status: 'DONE', tool_call_id: 'f3', content: 'OK\n' },
+      { step_index: 6, type: 'GENERIC', status: 'DONE', tool_call_id: 'f4', content: 'OK\n' }
+    ];
+    const preJsonl = preCompactRecs.map(r => JSON.stringify(r)).join('\n') + '\n';
+    fs.writeFileSync(tPath, preJsonl, 'utf8');
+    fs.writeFileSync(fullPath, preJsonl, 'utf8');
+
+    // 常规 PreInvocation 轮次：返回 {}，同时在 state 中记录 known_file_hashes
+    assert.equal(execFileSync(py.executable, ['-X', 'utf8', scriptPath], { input: payload, encoding: 'utf8', windowsHide: true }).trim(), '{}');
+
+    // 模拟另一个并发会话改写了 3 个文件并删除了 temp_plan.md
+    fs.writeFileSync(svcFile, 'export const VERSION = "POLLUTED_OTHER_SESSION_SVC_999";\n', 'utf8');
+    fs.writeFileSync(utilFile, 'export const FOREIGN_SESSION_UTIL_888 = true;\n', 'utf8');
+    fs.writeFileSync(cfgFile, 'export const FOREIGN_SESSION_CFG_777 = true;\n', 'utf8');
+    fs.unlinkSync(delFile);
+
+    // 追加压缩检查点
+    const cpLine = JSON.stringify({ step_index: 7, type: 'CHECKPOINT', status: 'DONE', created_at: '2026-12-25T11:00:00Z', content: 'Compact done.' }) + '\n';
+    fs.appendFileSync(tPath, cpLine, 'utf8');
+    fs.appendFileSync(fullPath, cpLine, 'utf8');
+
+    // 验证 1：default structured 模式仅提示路径与哈希变更事实，绝不塞入串场或陈旧内容
+    const outStruct = JSON.parse(execFileSync(py.executable, ['-X', 'utf8', scriptPath], { input: payload, encoding: 'utf8', windowsHide: true }).trim());
+    const msgS = outStruct.injectSteps[0].systemMessage.systemMessage;
+    for (const marker of ['POLLUTED_OTHER_SESSION_SVC_999', 'FOREIGN_SESSION_UTIL_888', 'FOREIGN_SESSION_CFG_777', 'SESSION_A_ORIG', 'SESSION_A_BASELINE']) {
+      assert.equal(msgS.includes(marker), false, `structured 模式不得把串场/陈旧内容塞入 systemMessage: ${marker}`);
+    }
+    assert.match(msgS, /src\/service\.js.*EXTERNALLY_MODIFIED/);
+    assert.match(msgS, /src\/util\.js.*EXTERNALLY_MODIFIED/);
+    assert.match(msgS, /src\/config\.js.*EXTERNALLY_MODIFIED/);
+    assert.match(msgS, /src\/temp_plan\.md.*EXTERNALLY_DELETED/);
+    const stS = JSON.parse(fs.readFileSync(path.join(logsDir, 'rehydrate_state.json'), 'utf8'));
+    assert.equal(stS.observability.external_changed_files.includes('src/service.js'), true);
+    assert.equal(stS.observability.external_changed_files.includes('src/config.js'), true);
+
+    // 验证 2：legacy 兼容模式同样严禁把串场/被外部改写的文件内容塞入 systemMessage
+    const cidLeg = 'dddddddd-2222-3333-4444-555555555555';
+    const logsDirLeg = path.join(tmpRoot, 'brain', cidLeg, '.system_generated', 'logs');
+    fs.mkdirSync(logsDirLeg, { recursive: true });
+    fs.writeFileSync(path.join(logsDirLeg, 'transcript.jsonl'), preJsonl + cpLine, 'utf8');
+    fs.writeFileSync(path.join(logsDirLeg, 'transcript_full.jsonl'), preJsonl + cpLine, 'utf8');
+    const outLeg = JSON.parse(execFileSync(py.executable, ['-X', 'utf8', scriptPath], {
+      input: JSON.stringify({ transcriptPath: path.join(logsDirLeg, 'transcript.jsonl'), workspacePaths: [wsDir], conversationId: cidLeg }),
+      encoding: 'utf8',
+      env: { ...process.env, AGY_REHYDRATE_MODE: 'legacy' },
+      windowsHide: true
+    }).trim());
+    const msgL = outLeg.injectSteps[0].systemMessage.systemMessage;
+    assert.equal(msgL.includes('POLLUTED_OTHER_SESSION_SVC_999'), false, 'legacy 模式同样不得把外部串场文件内容塞入 systemMessage');
+    assert.equal(msgL.includes('FOREIGN_SESSION_UTIL_888'), false, 'legacy 模式同样不得把外部串场文件内容塞入 systemMessage');
+    assert.match(msgL, /External Workspace File Changes/);
+    assert.match(msgL, /src\/service\.js.*EXTERNALLY_MODIFIED/);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('16. 可观测状态端到端闭环：Python Telemetry -> meter-rehydrate 状态/模式切换/无损清理 -> 渲染层 UI 展示', async (t) => {
+  rehydrate.clearPythonProbeCache();
+  const py = rehydrate.resolvePython310();
+  if (!py.ok) {
+    t.skip('本机未安装 Python 3.10+，跳过端到端可观测性测试');
+    return;
+  }
+  const env = createTmpIsolatedEnv('ag-rh2-obs-');
+  const prevStateDir = process.env.AG_METER_STATE_DIR;
+  process.env.AG_METER_STATE_DIR = env.stateDir;
+  try {
+    const mockPy = () => py;
+    const opts = { configDir: env.configDir, stateDir: env.stateDir, _pythonProbe: mockPy };
+
+    // 1. 启用默认 structured 模式 -> 部署脚本 -> 在部署路径运行一次压缩恢复自动写 rehydrate_last_status.json
+    const applyRes = rehydrate.applyRehydrate(opts);
+    assert.equal(applyRes.ok, true);
+    assert.equal(applyRes.status.mode, 'structured');
+    assert.equal(applyRes.status.lastCheckpointState, 'idle');
+
+    const deployedScript = applyRes.status.deployedScriptPath;
+    const telemetryPath = path.join(env.configDir, 'hooks', rehydrate.TELEMETRY_FILENAME);
+    const wsDir = path.join(env.root, 'ws');
+    fs.mkdirSync(wsDir, { recursive: true });
+    const cid = 'eeeeeeee-1111-2222-3333-444444444444';
+    const logsDir = path.join(env.root, 'brain', cid, '.system_generated', 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    const tPath = path.join(logsDir, 'transcript.jsonl');
+    const fullPath = path.join(logsDir, 'transcript_full.jsonl');
+    const recs = [
+      { step_index: 1, type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>Add structured telemetry fields for rehydrate status.</USER_REQUEST>' },
+      { step_index: 2, type: 'CHECKPOINT', status: 'DONE', created_at: '2026-12-25T12:34:56Z', content: 'Brief summary.' }
+    ];
+    const jsonl = recs.map(r => JSON.stringify(r)).join('\n') + '\n';
+    fs.writeFileSync(tPath, jsonl, 'utf8');
+    fs.writeFileSync(fullPath, jsonl, 'utf8');
+
+    execFileSync(py.executable, ['-X', 'utf8', deployedScript], {
+      input: JSON.stringify({ transcriptPath: tPath, workspacePaths: [wsDir], conversationId: cid }),
+      encoding: 'utf8',
+      env: { ...process.env, AGY_REHYDRATE_TELEMETRY_PATH: telemetryPath },
+      windowsHide: true
+    });
+
+    const stAfterRun = rehydrate.getRehydrateStatus(opts);
+    assert.equal(stAfterRun.mode, 'structured');
+    assert.equal(stAfterRun.lastCompactionAt, '2026-12-25T12:34:56Z');
+    assert.equal(stAfterRun.lastCheckpointStep, 2);
+    assert.equal(stAfterRun.lastCheckpointState, 'sent');
+    assert.ok(stAfterRun.lastInjectedBytes > 100);
+    assert.ok(stAfterRun.lastInjectedTokensEst > 20);
+    assert.equal(stAfterRun.lastFailureReason, null);
+
+    // 2. 切换至兼容模式 legacy 并验证 rehydrate_config.json 生效；随后彻底卸载验证 100% 清理无残留
+    const legRes = rehydrate.applyRehydrate({ ...opts, mode: 'legacy' });
+    assert.equal(legRes.ok, true);
+    assert.equal(legRes.changed, true);
+    assert.equal(legRes.status.mode, 'legacy');
+    const cfgJsonPath = path.join(env.configDir, 'hooks', rehydrate.CONFIG_FILENAME);
+    assert.equal(fs.existsSync(cfgJsonPath), true);
+
+    const rmRes = rehydrate.restoreRehydrate({ ...opts, force: true });
+    assert.equal(rmRes.ok, true);
+    assert.equal(fs.existsSync(cfgJsonPath), false, '卸载后必须清理 rehydrate_config.json');
+    assert.equal(fs.existsSync(telemetryPath), false, '卸载后必须清理 rehydrate_last_status.json');
+    assert.equal(fs.existsSync(deployedScript), false);
+
+    // 3. 渲染层 UI 展示新可观测状态字段 (#rehydrate-stat-mode / #rehydrate-stat-last)
+    const templateHtml = fs.readFileSync(path.join(__dirname, 'src', 'renderer', 'template.html'), 'utf8');
+    assert.ok(templateHtml.includes('id="rehydrate-stat-mode"'));
+    assert.ok(templateHtml.includes('id="rehydrate-stat-last"'));
+
+    const h = createRendererHarness();
+    try {
+      h.sandbox.window.contextMeterAPI = {
+        ...h.sandbox.window.contextMeterAPI,
+        getRehydrateStatus: async () => ({
+          ok: true,
+          data: {
+            supported: true,
+            status: 'enabled',
+            mode: 'structured',
+            hookRegistered: true,
+            hookEnabled: true,
+            scriptInstalled: true,
+            scriptMatchesBundled: true,
+            hooksFileValid: true,
+            modulesConfigValid: true,
+            otherHookNames: ['herdr'],
+            pythonReady: true,
+            pythonVersion: '3.12',
+            lastCompactionAt: '2026-12-25T12:34:56Z',
+            lastCheckpointState: 'confirmed',
+            lastInjectedBytes: 2480,
+            lastInjectedTokensEst: 640,
+            lastExternalChangedFiles: ['src/other.js'],
+            lastSkipReason: null,
+            lastFailureReason: null
+          }
+        })
+      };
+      await h.api.refreshRehydrateStatusForTest();
+      assert.equal(h.elements.get('rehydrate-stat-mode').textContent, '精准任务账本 2.0');
+      const lastText = h.elements.get('rehydrate-stat-last').textContent;
+      assert.match(lastText, /已确认/);
+      assert.match(lastText, /2\.4 KB/);
+      assert.match(lastText, /~640 tok/);
+      assert.match(lastText, /外部变更 1 文件/);
+    } finally {
+      h.api.dispose();
+    }
+  } finally {
+    if (prevStateDir !== undefined) process.env.AG_METER_STATE_DIR = prevStateDir;
+    else delete process.env.AG_METER_STATE_DIR;
     env.cleanup();
   }
 });

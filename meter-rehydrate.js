@@ -22,11 +22,23 @@ const { loadModulesConfig, saveModulesConfig } = require('./modules-config');
 
 const HOOK_NAME = 'post-compact-rehydrate';
 const SCRIPT_FILENAME = 'rehydrate_after_compact.py';
+const CONFIG_FILENAME = 'rehydrate_config.json';
+const TELEMETRY_FILENAME = 'rehydrate_last_status.json';
+const REHYDRATE_MODES = Object.freeze(['structured', 'legacy']);
+const DEFAULT_REHYDRATE_MODE = 'structured';
 const REHYDRATE_AUTHOR_INFO = {
   name: 'AGY Post-Compact Rehydration 方案',
   url: 'https://agy-rehydrate.pages.dev/',
   credit: '思路参考：AGY Post-Compact Rehydration（本仓库脚本按 MIT 独立实现）'
 };
+
+function normalizeRehydrateMode(raw) {
+  const val = String(raw || '').trim().toLowerCase();
+  if (val === 'legacy' || val === 'v1' || val === 'full' || val === 'verbatim') {
+    return 'legacy';
+  }
+  return DEFAULT_REHYDRATE_MODE;
+}
 
 const PY_CHECK_CODE =
   "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}|{sys.executable}'); raise SystemExit(0 if sys.version_info >= (3, 10) else 1)";
@@ -321,6 +333,14 @@ function sanitizeRehydrateRendererOptions(rawOptions, action = 'status') {
   if (action === 'restore' && rawOptions && typeof rawOptions === 'object' && rawOptions.force === true) {
     return { force: true };
   }
+  if (
+    action === 'apply' &&
+    rawOptions &&
+    typeof rawOptions === 'object' &&
+    (rawOptions.mode === 'structured' || rawOptions.mode === 'legacy')
+  ) {
+    return { mode: rawOptions.mode };
+  }
   return {};
 }
 
@@ -487,6 +507,7 @@ function readRehydrateModuleState(options = {}) {
   const cfg = loadModulesConfig(getRehydrateCfgOpts(options));
   const state = {
     enabled: false,
+    mode: DEFAULT_REHYDRATE_MODE,
     managed: false,
     baselineCaptured: false,
     hadPreexistingHook: false,
@@ -512,6 +533,7 @@ function writeRehydrateModuleState(patch, options = {}) {
   if (!cfg.modules) cfg.modules = {};
   cfg.modules.rehydrate = {
     enabled: false,
+    mode: DEFAULT_REHYDRATE_MODE,
     managed: false,
     baselineCaptured: false,
     hadPreexistingHook: false,
@@ -523,6 +545,110 @@ function writeRehydrateModuleState(patch, options = {}) {
     lastUpdated: new Date().toISOString()
   };
   saveModulesConfig(cfg, cfgOpts);
+}
+
+function normalizeTelemetryObject(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const pickStr = (a, b) => {
+    const v = raw[a] !== undefined ? raw[a] : raw[b];
+    return typeof v === 'string' && v.trim() ? v.trim() : null;
+  };
+  const pickInt = (a, b) => {
+    const v = raw[a] !== undefined ? raw[a] : raw[b];
+    return Number.isInteger(v) ? v : null;
+  };
+  const extRaw = raw.external_changed_files !== undefined ? raw.external_changed_files : raw.externalChangedFiles;
+  const externalChangedFiles = Array.isArray(extRaw)
+    ? extRaw.filter(x => typeof x === 'string' && x.trim()).map(x => x.trim())
+    : [];
+  const rawMode = pickStr('mode', 'mode');
+  return {
+    lastCompactionAt: pickStr('last_compaction_at', 'lastCompactionAt'),
+    lastRunAt: pickStr('last_run_at', 'lastRunAt'),
+    mode: rawMode ? normalizeRehydrateMode(rawMode) : null,
+    checkpointStep: pickInt('checkpoint_step', 'checkpointStep'),
+    checkpointState: pickStr('checkpoint_state', 'checkpointState') || 'idle',
+    injectedBytes: pickInt('injected_bytes', 'injectedBytes'),
+    injectedTokensEst: pickInt('injected_tokens_est', 'injectedTokensEst'),
+    dedupedItems: pickInt('deduped_items', 'dedupedItems'),
+    externalChangedFiles,
+    skipReason: pickStr('skip_reason', 'skipReason'),
+    failureReason: pickStr('failure_reason', 'failureReason'),
+    retryCount: pickInt('retry_count', 'retryCount') ?? 0,
+    conversationId: pickStr('conversation_id', 'conversationId')
+  };
+}
+
+function readRehydrateConfigMode(configDir, modState) {
+  const hooksDir = path.join(configDir, 'hooks');
+  const cfgPath = path.join(hooksDir, CONFIG_FILENAME);
+  if (!hasAnySymlink([configDir, hooksDir, cfgPath]) && fs.existsSync(cfgPath)) {
+    try {
+      if (fs.statSync(cfgPath).isFile()) {
+        const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8').replace(/^\uFEFF/, ''));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.mode === 'string' && parsed.mode.trim()) {
+          return normalizeRehydrateMode(parsed.mode);
+        }
+      }
+    } catch {}
+  }
+  return normalizeRehydrateMode(modState?.mode || DEFAULT_REHYDRATE_MODE);
+}
+
+function readRehydrateTelemetrySafe(configDir, options = {}) {
+  const hooksDir = path.join(configDir, 'hooks');
+  const defaultTelemetryPath = path.join(hooksDir, TELEMETRY_FILENAME);
+  const targetPath = options && typeof options.telemetryPath === 'string' && options.telemetryPath.trim()
+    ? path.resolve(options.telemetryPath.trim())
+    : defaultTelemetryPath;
+
+  if (!hasAnySymlink([configDir, hooksDir, targetPath]) && fs.existsSync(targetPath)) {
+    try {
+      if (fs.statSync(targetPath).isFile()) {
+        const parsed = JSON.parse(fs.readFileSync(targetPath, 'utf8').replace(/^\uFEFF/, ''));
+        const norm = normalizeTelemetryObject(parsed);
+        if (norm) return norm;
+      }
+    } catch {}
+  }
+
+  // Optional fallback: scan recent per-session rehydrate_state.json when brainDir is explicitly provided (or non-test mode)
+  const brainDirs = [];
+  if (options && typeof options.brainDir === 'string' && options.brainDir.trim()) {
+    brainDirs.push(path.resolve(options.brainDir.trim()));
+  } else if (!isTestModeActive()) {
+    const home = options && typeof options.homeDir === 'string' && options.homeDir.trim()
+      ? path.resolve(options.homeDir.trim())
+      : os.homedir();
+    for (const host of ['antigravity', 'antigravity-cli', 'antigravity-ide']) {
+      brainDirs.push(path.join(home, '.gemini', host, 'brain'));
+    }
+  }
+
+  let bestObs = null;
+  let bestSortKey = -1;
+  for (const bDir of brainDirs) {
+    if (isSymlinkPath(bDir) || !fs.existsSync(bDir)) continue;
+    try {
+      const entries = fs.readdirSync(bDir, { withFileTypes: true }).slice(0, 60);
+      for (const ent of entries) {
+        if (!ent.isDirectory()) continue;
+        const stPath = path.join(bDir, ent.name, '.system_generated', 'logs', 'rehydrate_state.json');
+        if (isSymlinkPath(stPath) || !fs.existsSync(stPath)) continue;
+        try {
+          const st = fs.statSync(stPath);
+          if (!st.isFile() || st.mtimeMs <= bestSortKey) continue;
+          const parsed = JSON.parse(fs.readFileSync(stPath, 'utf8').replace(/^\uFEFF/, ''));
+          const obs = normalizeTelemetryObject(parsed?.observability);
+          if (obs) {
+            bestObs = obs;
+            bestSortKey = st.mtimeMs;
+          }
+        } catch {}
+      }
+    } catch {}
+  }
+  return bestObs;
 }
 
 function isPluginManagedHookEntry(entry) {
@@ -609,9 +735,13 @@ function buildRehydrateStatus(options = {}, pyInfo) {
     error = CORRUPT_MODULES_CFG_ERR;
   }
 
+  const effectiveMode = readRehydrateConfigMode(configDir, modState);
+  const telemetry = readRehydrateTelemetrySafe(configDir, options);
+
   return {
     supported: true,
     status,
+    mode: effectiveMode,
     hookName: HOOK_NAME,
     hookRegistered,
     hookEnabled,
@@ -630,6 +760,18 @@ function buildRehydrateStatus(options = {}, pyInfo) {
     pythonVersion: pyInfo?.version || null,
     pythonCommand: pyInfo?.command || null,
     command: currentCommand,
+    lastCompactionAt: telemetry?.lastCompactionAt || null,
+    lastRunAt: telemetry?.lastRunAt || null,
+    lastCheckpointStep: telemetry?.checkpointStep ?? null,
+    lastCheckpointState: telemetry?.checkpointState || 'idle',
+    lastInjectedBytes: telemetry?.injectedBytes ?? null,
+    lastInjectedTokensEst: telemetry?.injectedTokensEst ?? null,
+    lastDedupedCount: telemetry?.dedupedItems ?? null,
+    lastExternalChangedFiles: telemetry?.externalChangedFiles || [],
+    lastSkipReason: telemetry?.skipReason || null,
+    lastFailureReason: telemetry?.failureReason || null,
+    lastRetryCount: telemetry?.retryCount ?? 0,
+    telemetry: telemetry || null,
     errorKey,
     error,
     author: REHYDRATE_AUTHOR_INFO
@@ -692,7 +834,9 @@ function executeApplyRehydrate(options = {}, pyInfo) {
   }
   const bakDefault = `${deployedScriptPath}.bak`;
   const prePluginBakDefault = `${deployedScriptPath}.pre-plugin.bak`;
-  const guardBackups = [bakDefault, prePluginBakDefault];
+  const configFilePath = path.join(hooksDir, CONFIG_FILENAME);
+  const telemetryFilePath = path.join(hooksDir, TELEMETRY_FILENAME);
+  const guardBackups = [bakDefault, prePluginBakDefault, configFilePath, telemetryFilePath];
   if (typeof prevModState.preexistingScriptBackupPath === 'string' && prevModState.preexistingScriptBackupPath) {
     guardBackups.push(prevModState.preexistingScriptBackupPath);
   }
@@ -787,8 +931,30 @@ function executeApplyRehydrate(options = {}, pyInfo) {
     writeFileAtomic(hooksJsonPath, JSON.stringify(hooksObj, null, 2) + '\n');
   }
 
+  const targetMode = (options && typeof options.mode === 'string' && options.mode.trim())
+    ? normalizeRehydrateMode(options.mode)
+    : normalizeRehydrateMode(prevModState.mode || DEFAULT_REHYDRATE_MODE);
+  const prevEffectiveMode = readRehydrateConfigMode(configDir, prevModState);
+  let modeChanged = targetMode !== prevEffectiveMode || targetMode !== normalizeRehydrateMode(prevModState.mode || DEFAULT_REHYDRATE_MODE);
+
+  if (targetMode !== DEFAULT_REHYDRATE_MODE) {
+    const cfgPayload = JSON.stringify({ mode: targetMode }, null, 2) + '\n';
+    let curCfg = null;
+    try { if (fs.existsSync(configFilePath)) curCfg = fs.readFileSync(configFilePath, 'utf8'); } catch {}
+    if (curCfg !== cfgPayload) {
+      writeFileAtomic(configFilePath, cfgPayload);
+      modeChanged = true;
+    }
+  } else if (fs.existsSync(configFilePath) && !isSymlinkPath(configFilePath)) {
+    try {
+      fs.unlinkSync(configFilePath);
+      modeChanged = true;
+    } catch {}
+  }
+
   writeRehydrateModuleState({
     enabled: true,
+    mode: targetMode,
     managed: true,
     baselineCaptured: true,
     ...nextManagedMeta
@@ -796,7 +962,7 @@ function executeApplyRehydrate(options = {}, pyInfo) {
 
   return {
     ok: true,
-    changed: Boolean(scriptChanged || hookChanged || !hooksRead.exists || prevModState.managed !== true),
+    changed: Boolean(scriptChanged || hookChanged || modeChanged || !hooksRead.exists || prevModState.managed !== true),
     backupPath,
     status: buildRehydrateStatus(options, pyInfo)
   };
@@ -1002,8 +1168,20 @@ function executeRestoreRehydrate(options = {}, pyInfo) {
     }
 
     const restoredEnabled = Boolean(modState.hadPreexistingHook && modState.preexistingHook?.enabled !== false);
+    const configFilePath = path.join(hooksDir, CONFIG_FILENAME);
+    const telemetryFilePath = path.join(hooksDir, TELEMETRY_FILENAME);
+    for (const auxPath of [configFilePath, telemetryFilePath]) {
+      try {
+        if (fs.existsSync(auxPath) && !isSymlinkPath(auxPath) && fs.statSync(auxPath).isFile()) {
+          fs.unlinkSync(auxPath);
+          changed = true;
+        }
+      } catch {}
+    }
+
     writeRehydrateModuleState({
       enabled: restoredEnabled,
+      mode: DEFAULT_REHYDRATE_MODE,
       managed: false,
       baselineCaptured: false,
       hadPreexistingHook: false,
@@ -1066,9 +1244,21 @@ function executeRestoreRehydrate(options = {}, pyInfo) {
     };
   }
 
+  const configFilePath = path.join(hooksDir, CONFIG_FILENAME);
+  const telemetryFilePath = path.join(hooksDir, TELEMETRY_FILENAME);
+  for (const auxPath of [configFilePath, telemetryFilePath]) {
+    try {
+      if (fs.existsSync(auxPath) && !isSymlinkPath(auxPath) && fs.statSync(auxPath).isFile()) {
+        fs.unlinkSync(auxPath);
+        changed = true;
+      }
+    } catch {}
+  }
+
   if (!modState._configCorrupted) {
     writeRehydrateModuleState({
       enabled: false,
+      mode: DEFAULT_REHYDRATE_MODE,
       managed: false,
       baselineCaptured: false,
       hadPreexistingHook: false,
@@ -1353,7 +1543,12 @@ async function installPythonRuntimeAsync(options = {}) {
 module.exports = {
   HOOK_NAME,
   SCRIPT_FILENAME,
+  CONFIG_FILENAME,
+  TELEMETRY_FILENAME,
+  REHYDRATE_MODES,
+  DEFAULT_REHYDRATE_MODE,
   REHYDRATE_AUTHOR_INFO,
+  normalizeRehydrateMode,
   sanitizeRehydrateRendererOptions,
   resolveGeminiConfigDir,
   getManagedPythonDir,

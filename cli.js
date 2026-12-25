@@ -2253,16 +2253,34 @@ async function main() {
   } else if (cmd === 'rehydrate-status') {
     const { getRehydrateStatus } = require('./meter-rehydrate');
     const st = getRehydrateStatus();
-    console.log('🩹 改善 AGY 有损压缩 (Post-Compact Rehydration):');
+    console.log('🩹 改善 AGY 有损压缩 2.0 (Post-Compact Rehydration):');
     console.log(`   - 状态: ${st.status}`);
+    console.log(`   - 恢复模式: ${st.mode === 'legacy' ? 'legacy (兼容整段回灌)' : 'structured (精准结构化任务账本)'}`);
     console.log(`   - Hook 注册: ${st.hookRegistered ? '已注册' : '未注册'}`);
     console.log(`   - 恢复脚本: ${st.scriptInstalled ? '已部署' : '未部署'}`);
     console.log(`   - Python 3.10+: ${st.pythonReady ? `就绪 (${st.pythonVersion || '可用'})` : '未就绪'}`);
+    console.log(`   - 最近压缩时间: ${st.lastCompactionAt || '暂无记录'}`);
+    console.log(`   - 检查点状态: ${st.lastCheckpointState || 'idle'}${st.lastCheckpointStep != null ? ` (step #${st.lastCheckpointStep})` : ''}`);
+    if (st.lastInjectedBytes != null) {
+      const tokPart = st.lastInjectedTokensEst != null ? ` (~${st.lastInjectedTokensEst} tok)` : '';
+      const dedupPart = st.lastDedupedCount > 0 ? ` · 官方摘要去重 ${st.lastDedupedCount} 项` : '';
+      console.log(`   - 最近注入体量: ${st.lastInjectedBytes} B${tokPart}${dedupPart}`);
+    }
+    if (Array.isArray(st.lastExternalChangedFiles) && st.lastExternalChangedFiles.length > 0) {
+      console.log(`   - 外部变更隔离文件: ${st.lastExternalChangedFiles.join(', ')}`);
+    }
+    if (st.lastSkipReason || st.lastFailureReason) {
+      const reason = st.lastFailureReason || st.lastSkipReason;
+      const retryNote = st.lastRetryCount > 0 ? ` (retries=${st.lastRetryCount})` : '';
+      console.log(`   - 跳过/失败原因: ${reason}${retryNote}`);
+    }
   } else if (cmd === 'rehydrate:enable') {
     const { applyRehydrate } = require('./meter-rehydrate');
-    const res = applyRehydrate();
+    const modeIdx = process.argv.indexOf('--mode');
+    const reqMode = modeIdx >= 0 && process.argv[modeIdx + 1] ? process.argv[modeIdx + 1] : undefined;
+    const res = applyRehydrate(reqMode ? { mode: reqMode } : {});
     if (!res.ok) throw new Error(res.error);
-    console.log('✅ 已成功开启「改善 AGY 有损压缩」！');
+    console.log(`✅ 已成功开启「改善 AGY 有损压缩」(mode=${res.status?.mode || 'structured'})！`);
   } else if (cmd === 'rehydrate:disable') {
     const { disableRehydrate } = require('./meter-rehydrate');
     const res = disableRehydrate();
