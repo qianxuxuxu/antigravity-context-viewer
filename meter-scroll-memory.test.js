@@ -553,13 +553,26 @@ test('在底部不打扰 (距底部 <= 40px 记为 wasAtBottom=true)，切回不
   assert.equal(convBottomBack.scroller.scrollTop, 2800, '必须保持底部，不干扰流式输出');
   convBottomBack.view.remove();
 
-  // 2. 长会话停在最顶部 scrollTop = 0（距底部 2400px > 40px）-> wasAtBottom = false，切回必须从宿主拉回顶部 0
-  const convTop = dom.mountConversation(routeTop, {
+  // 2a. 未经用户滚动的初始挂载态 scrollTop = 0（长会话尚未完成宿主自动滚到底）绝不可污染为“停在顶部 0”
+  const convMountZero = dom.mountConversation(routeTop, {
     scrollTop: 0,
     scrollHeight: 3000,
     clientHeight: 600
   });
   ctrl.onRouteChange(routeBottom, routeTop);
+  ctrl.onRouteChange(routeTop, routeOther);
+  assert.equal(ctrl.getRecord(routeTop), null, '未经用户滚动的初始挂载 scrollTop=0 不得落盘污染历史记录');
+  convMountZero.view.remove();
+
+  // 2b. 用户主动滚回长会话顶部（如滚轮/Home 键）-> wasAtBottom = false，切回必须从宿主拉回顶部 0
+  const convTop = dom.mountConversation(routeTop, {
+    scrollTop: 0,
+    scrollHeight: 3000,
+    clientHeight: 600
+  });
+  ctrl.onRouteChange(routeOther, routeTop);
+  dom.doc.dispatch('wheel', { target: convTop.scroller, deltaY: -120 });
+  dom.doc.dispatch('scroll', { target: convTop.scroller });
   ctrl.onRouteChange(routeTop, routeOther);
   assert.equal(ctrl.getRecord(routeTop).wasAtBottom, false);
   assert.equal(ctrl.getRecord(routeTop).scrollTop, 0);
@@ -571,8 +584,237 @@ test('在底部不打扰 (距底部 <= 40px 记为 wasAtBottom=true)，切回不
     clientHeight: 600
   });
   ctrl.onRouteChange(routeOther, routeTop);
-  assert.equal(convTopBack.scroller.scrollTop, 0, '停在长会话顶部离开时，切回必须恢复到顶部 0');
+  assert.equal(convTopBack.scroller.scrollTop, 0, '用户主动停在长会话顶部离开时，切回必须恢复到顶部 0');
 
+  ctrl.dispose();
+});
+
+test('Antigravity v2.43.1 真实 DOM 拓扑：conversation-view(overflow-y-auto, 891px) + conversation-navigator([data-turn-index]) 绝不抢占 autoscroll-viewport', () => {
+  const clock = createFakeClock();
+  const storage = createFakeStorage();
+  const dom = createFakeDom();
+  const routeA = '99998f16-f7ee-4de2-8171-b8217b852ad7';
+  const routeB = '1b6fd0f3-540e-4377-aeeb-4450377e06bf';
+
+  function mountRealAntigravityView(routeId, { includeViewport = true, scrollTop = 0, scrollHeight = 7536, clientHeight = 793, overflowAnchor = 'auto' } = {}) {
+    // 复刻实测 Antigravity v2.43.1 DOM：外层 conversation-view 自身带 overflow-y-auto 且 891x891 永不滚动
+    const view = dom.makeEl('DIV', {
+      className: 'w-full flex h-full min-h-0 flex-col items-center relative isolate outline-none overflow-y-auto',
+      attrs: { 'data-testid': 'conversation-view', 'data-cascade-id': routeId },
+      scrollTop: 0,
+      scrollHeight: 891,
+      clientHeight: 891
+    });
+    // 左侧浮动轮次导航点：17 个携带 data-turn-index 的按钮，位于 autoscroll-viewport 之外！
+    const navWrap = dom.makeEl('DIV', { attrs: { 'data-testid': 'conversation-navigator' } });
+    for (let i = 0; i < 17; i++) {
+      navWrap.appendChild(dom.makeEl('BUTTON', {
+        attrs: { 'data-testid': 'conversation-navigator-turn', 'data-turn-index': String(i) }
+      }));
+    }
+    view.appendChild(navWrap);
+
+    let viewport = null;
+    let mdRoot = null;
+    if (includeViewport) {
+      const overlayHost = dom.makeEl('DIV', { attrs: { 'data-autoscroll-overlay-host': 'true' } });
+      viewport = dom.makeEl('DIV', {
+        className: 'h-full overflow-y-auto overscroll-y-none min-h-0 w-full scrollbar-hide pl-4',
+        attrs: { 'data-testid': 'autoscroll-viewport' },
+        style: { overflowY: 'auto', overflowAnchor },
+        scrollTop,
+        scrollHeight,
+        clientHeight,
+        isScroller: true
+      });
+      const qroot = dom.makeEl('DIV', { attrs: { 'data-quotable-root': 'true' } });
+      const userMsg = dom.makeEl('DIV', {
+        attrs: { 'data-testid': 'user-message' },
+        offsetTop: 1,
+        offsetHeight: 200,
+        textContent: '您说请分析为什么切回历史会话时滚到了最顶部'
+      });
+      userMsg.appendChild(dom.makeEl('SPAN', { className: 'sr-only', textContent: '您说' }));
+      userMsg.appendChild(dom.makeEl('DIV', {
+        attrs: { 'data-testid': 'user-message-content' },
+        offsetTop: 34,
+        offsetHeight: 126,
+        textContent: '请分析为什么切回历史会话时滚到了最顶部'
+      }));
+      qroot.appendChild(userMsg);
+
+      const agentResp = dom.makeEl('DIV', {
+        attrs: { 'data-testid': 'agent-response' },
+        offsetTop: 220,
+        offsetHeight: 3400
+      });
+      mdRoot = dom.makeEl('DIV', {
+        attrs: { 'data-markdown-root': '' },
+        offsetTop: 240,
+        offsetHeight: 3300,
+        textContent: '第一段总览 第二段核心根因定位：外层外壳误匹配与细粒度段落锚点 第三段收尾结论'
+      });
+      mdRoot.appendChild(dom.makeEl('P', {
+        offsetTop: 240,
+        offsetHeight: 80,
+        textContent: '第一段总览：这里只是开场背景描述信息'
+      }));
+      mdRoot.appendChild(dom.makeEl('H3', {
+        offsetTop: 1620,
+        offsetHeight: 28,
+        textContent: '第二段核心根因定位：外层外壳误匹配与细粒度段落锚点'
+      }));
+      const ul = dom.makeEl('UL', { offsetTop: 1660, offsetHeight: 200 });
+      ul.appendChild(dom.makeEl('LI', {
+        offsetTop: 1660,
+        offsetHeight: 90,
+        textContent: '列表细粒度锚点：验证不会退化为整块 3300px markdown-root 负偏移'
+      }));
+      mdRoot.appendChild(ul);
+      agentResp.appendChild(mdRoot);
+      qroot.appendChild(agentResp);
+      viewport.appendChild(qroot);
+      overlayHost.appendChild(viewport);
+      view.appendChild(overlayHost);
+    }
+    dom.doc.body.appendChild(view);
+    return { view, viewport, mdRoot, navWrap };
+  }
+
+  const ctrl = createScrollPositionMemoryController({
+    document: dom.doc,
+    window: dom.win,
+    storage,
+    now: clock.now,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    setInterval: clock.setInterval,
+    clearInterval: clock.clearInterval,
+    MutationObserver: dom.FakeMutationObserver,
+    maxRestoreWindowMs: 1500,
+    restoreSettleMs: 300,
+    restoreRetryIntervalMs: 80
+  });
+
+  // 1. 挂载真实结构并停留在中间 1639px，必须精准命中 autoscroll-viewport 且拾取细粒度 H3/LI 锚点
+  const liveA = mountRealAntigravityView(routeA, { scrollTop: 1639, scrollHeight: 7536, clientHeight: 793 });
+  assert.equal(ctrl.findScrollContainer(routeA), liveA.viewport, '必须命中 autoscroll-viewport，绝不能命中 conversation-view');
+  ctrl.onRouteChange(null, routeA);
+  ctrl.onRouteChange(routeA, routeB);
+  const recA = ctrl.getRecord(routeA);
+  assert.ok(recA, '离开时必须保存 routeA');
+  assert.equal(recA.scrollTop, 1639);
+  assert.equal(recA.scrollHeight, 7536, 'scrollHeight 必须是 autoscroll-viewport 高度而非外壳 891px');
+  assert.equal(recA.wasAtBottom, false);
+  assert.equal(recA.anchorText, '第二段核心根因定位：外层外壳误匹配与细粒度段落锚点', '必须拾取细粒度可见标题/段落而非整块 3300px wrapper');
+  assert.equal(recA.anchorOffset, -19);
+  liveA.view.remove();
+
+  // 2. 切回 routeA：初始处于加载态（仅有 conversation-view 外壳，尚无 autoscroll-viewport）
+  const loadingA = mountRealAntigravityView(routeA, { includeViewport: false });
+  assert.equal(ctrl.findScrollContainer(routeA), null, '加载态尚无 autoscroll-viewport 时必须返回 null 等待，绝不可命中外壳 891px');
+  ctrl.onRouteChange(routeB, routeA);
+  assert.ok(ctrl.getStateForTest().activeRestore, '加载态应保持恢复任务等待 viewport 挂载');
+
+  // 120ms 后 React 挂载 autoscroll-viewport，且宿主 AutoScroll (YO) 处于 overflowAnchor='none' 自动跟随底部状态
+  clock.advance(120);
+  loadingA.view.remove();
+  const mountedA = mountRealAntigravityView(routeA, {
+    includeViewport: true,
+    scrollTop: 6743, // 宿主初始拉到底部
+    scrollHeight: 7536,
+    clientHeight: 793,
+    overflowAnchor: 'none'
+  });
+  for (const ob of dom.observers) ob.trigger([{ type: 'childList', target: dom.doc.body }]);
+  clock.advance(20);
+  assert.equal(mountedA.viewport.scrollTop, 1639, 'autoscroll-viewport 挂载后必须立即精准恢复到 1639');
+  assert.equal(ctrl.getStateForTest().activeRestore.anchorMatched, true);
+
+  // 超过 300ms 稳定窗但宿主 overflowAnchor 仍为 'none'：不得提前解除守卫，宿主延迟拉回底部时仍能立即反制
+  clock.advance(350);
+  assert.ok(ctrl.getStateForTest().activeRestore, '宿主仍处于 overflowAnchor=none 跟随态时不得过早结束守卫');
+  mountedA.viewport.scrollTop = 6743;
+  dom.doc.dispatch('scroll', { target: mountedA.viewport });
+  assert.equal(mountedA.viewport.scrollTop, 1639, '延迟反拉回底部必须立即反制回 1639');
+
+  // 宿主退出自动跟随（overflowAnchor 恢复 'auto'），等待 300ms 稳定窗优雅收尾
+  mountedA.viewport.style.overflowAnchor = 'auto';
+  clock.advance(450);
+  assert.equal(ctrl.getStateForTest().activeRestore, null);
+  assert.equal(ctrl.getStateForTest().lastFinishReason, 'settled');
+  mountedA.view.remove();
+
+  ctrl.dispose();
+});
+
+test('旧版 v1 污染记录自动清洗 + 侧栏点击取消未完成恢复时不覆盖旧记录 + 锚点防误跳回 0 保护', () => {
+  const clock = createFakeClock();
+  const routePoisoned = '69201ee4-a664-49da-a234-469aea4015ce';
+  const routeValid = '0135bbbc-76b4-479e-8599-5f37cc47fa87';
+  const routeBottom = 'baf0cc8a-feb8-4f81-b907-9f00e16aa61a';
+  const routeOther = '29f4f7f6-543c-4991-81a7-8ce88722681a';
+
+  // 1. 预埋旧版 v1 数据：含被误写的 scrollTop=0/wasAtBottom=false 污染条目，以及正常中间/底部条目
+  const storage = createFakeStorage({
+    ag_scroll_position_memory_v1: JSON.stringify({
+      version: 1,
+      entries: {
+        [routePoisoned]: { scrollTop: 0, scrollHeight: 1664, anchorText: '您说请先阅读...', anchorOffset: 1, wasAtBottom: false, updatedAt: 1000 },
+        [routeValid]: { scrollTop: 4500, scrollHeight: 7532, anchorText: '总结', anchorOffset: 200, wasAtBottom: false, updatedAt: 2000 },
+        [routeBottom]: { scrollTop: 4031, scrollHeight: 4824, anchorText: '末尾回复', anchorOffset: -20, wasAtBottom: true, updatedAt: 3000 }
+      }
+    })
+  });
+  const dom = createFakeDom();
+  const ctrl = createScrollPositionMemoryController({
+    document: dom.doc,
+    window: dom.win,
+    storage,
+    now: clock.now,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    setInterval: clock.setInterval,
+    clearInterval: clock.clearInterval,
+    MutationObserver: dom.FakeMutationObserver
+  });
+
+  // 迁移后：污染条目必须被清洗，有效中间条目与底部条目完整保留
+  assert.equal(ctrl.getRecord(routePoisoned), null, '旧版 v1 scrollTop=0 & wasAtBottom=false 污染记录必须被自动清洗');
+  assert.equal(ctrl.getRecord(routeValid).scrollTop, 4500);
+  assert.equal(ctrl.getRecord(routeBottom).wasAtBottom, true);
+
+  // 2. 锚点防误跳回顶部保护：routeValid 的锚点是短词“总结”且在顶部 offsetTop=20 处也出现过（20 - 200 < 0 会截成 0）
+  const convValid = dom.mountConversation(routeValid, {
+    scrollTop: 6900,
+    scrollHeight: 7532,
+    clientHeight: 600,
+    messages: [
+      { offsetTop: 20, offsetHeight: 40, text: '总结' }, // 顶部重复短词，绝不可误匹配拉回 0！
+      { offsetTop: 6500, offsetHeight: 120, text: '底部无关段落文本内容' }
+    ]
+  });
+  ctrl.onRouteChange(null, routeValid);
+  assert.equal(convValid.scroller.scrollTop, 4500, '重复短词/负截断锚点绝不可误跳回 0，必须稳妥回退到 saved.scrollTop=4500');
+  convValid.view.remove();
+
+  // 3. 切入 routeValid 尚在异步恢复中（scrollHeight 未撑开），此时用户点击侧栏会话条目切往 routeOther
+  const sidebarRow = dom.makeEl('DIV', {
+    attrs: { 'data-testid': 'conversation-row-sidebar', 'data-cascade-id': routeOther }
+  });
+  dom.doc.body.appendChild(sidebarRow);
+
+  const convLoading = dom.mountConversation(routeValid, { scrollTop: 0, scrollHeight: 600, clientHeight: 600 });
+  ctrl.onRouteChange(routeOther, routeValid);
+  assert.ok(ctrl.getStateForTest().activeRestore, '应处于异步恢复等待中');
+
+  // 先触发侧栏 pointerdown（取消了未完成恢复），紧接着路由切走触发 onRouteChange(routeValid, routeOther)
+  dom.doc.dispatch('pointerdown', { target: sidebarRow });
+  assert.equal(ctrl.getStateForTest().activeRestore, null);
+  ctrl.onRouteChange(routeValid, routeOther);
+  assert.equal(ctrl.getRecord(routeValid).scrollTop, 4500, '侧栏点击打断未完成恢复后，onRouteChange 绝不可用半加载 0 覆盖旧记录 4500');
+
+  convLoading.view.remove();
   ctrl.dispose();
 });
 

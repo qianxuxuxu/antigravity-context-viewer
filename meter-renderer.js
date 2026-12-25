@@ -24872,6 +24872,7 @@ var cumLockedKey = null;
     const STORAGE_KEY = typeof options.storageKey === 'string' && options.storageKey
       ? options.storageKey
       : 'ag_scroll_position_memory_v1';
+    const STORAGE_VERSION = 2;
     const MAX_ENTRIES = Number.isInteger(options.maxEntries) && options.maxEntries > 0
       ? options.maxEntries
       : 200;
@@ -24915,9 +24916,16 @@ var cumLockedKey = null;
     const EXCLUDED_SELECTOR = [
       '#ag-context-meter',
       '.surface-composer',
+      '[data-testid="agent-input-box"]',
       '[role="dialog"]',
       '.settings-modal-container',
       '[data-testid="conversation-row-sidebar"]',
+      '[data-testid="conversation-list-sidebar"]',
+      '[data-sidebar-scroll-container]',
+      '[data-testid="conversation-navigator"]',
+      '[data-testid="overlay-scrollbar"]',
+      '[data-overlay-scrollbar-track]',
+      '[data-testid="load-older-messages-button"]',
       '[data-testid="title-menu-bar"]',
       'pre',
       'code',
@@ -24932,31 +24940,38 @@ var cumLockedKey = null;
 
     const SIDEBAR_NAV_SELECTOR = '[data-testid="conversation-row-sidebar"], [data-tab-id]';
 
+    // Antigravity v2.43.1 真实消息区节点（严禁使用裸 [data-turn-index]，它仅挂在 conversation-navigator 导航点上）
     const MESSAGE_NODE_SELECTOR = [
       '[data-markdown-block-index]',
       '[data-markdown-root]',
       '[data-testid="user-message-content"]',
       '[data-testid="user-message"]',
+      '[data-testid="agent-response"]',
+      '[data-testid="planner-response-text"]',
+      '[data-step-index]',
       '[data-testid="user-input"]',
       '[data-testid="chat-message-user"]',
       '[data-message-id]',
-      '[data-turn-index]',
       '[data-bubble-side]',
       '[data-testid="cascade-system-message-toolbar"]'
     ].join(', ');
 
     const ANCHOR_NODE_SELECTOR = [
       '[data-markdown-block-index]',
-      '[data-markdown-root]',
       '[data-testid="user-message-content"]',
       '[data-testid="user-message"]',
+      '[data-testid="planner-response-text"]',
+      '[data-step-index]',
+      '[data-markdown-root]',
+      '[data-testid="agent-response"]',
       '[data-testid="user-input"]',
       '[data-testid="chat-message-user"]',
       '[data-message-id]',
-      '[data-turn-index]',
       '[data-bubble-side]'
     ].join(', ');
 
+    const MARKDOWN_LEAF_TAGS = new Set(['P', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'LI', 'BLOCKQUOTE']);
+    const MARKDOWN_LIST_TAGS = new Set(['UL', 'OL']);
     const ALWAYS_CANCEL_KEYS = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End']);
     const EDITABLE_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT']);
     const EXCLUDED_TAGS = new Set(['PRE', 'CODE', 'TEXTAREA', 'INPUT', 'SELECT']);
@@ -24973,10 +24988,21 @@ var cumLockedKey = null;
     let lastCancelReason = null;
     let lastFinishReason = null;
 
+    // 每次进入会话的交互状态：用于区分“用户主动滚到顶部 0”与“挂载初期/未滚动/宿主重置产生的瞬态 0”
+    let visitRouteKey = '';
+    let visitEnteredAt = 0;
+    let visitHadUserScrollIntent = false;
+    let visitHadObservedNonZeroScroll = false;
+
+    // 防止点击侧栏时先取消恢复/预保存后，紧随其后的 onRouteChange 用卸载中的空壳 DOM 覆盖记录
+    let skipNextLeaveSaveRouteKey = '';
+    let lastPreNavSave = { routeKey: '', at: 0 };
+
     const entriesMap = new Map();
     const debounceTimers = new Map();
     const pendingLiveByRoute = new Map();
     const scrollerByRoute = new Map();
+    const lastScrollEventAtByRoute = new Map();
 
     function normalizeRouteKey(routeId) {
       if (routeId === null || routeId === undefined) return '';
@@ -25025,22 +25051,35 @@ var cumLockedKey = null;
         const raw = storage.getItem(STORAGE_KEY);
         if (!raw) return;
         const parsed = JSON.parse(raw);
+        const schemaVersion = (parsed && typeof parsed === 'object' && Number.isFinite(Number(parsed.version)))
+          ? Number(parsed.version)
+          : 1;
         const rawEntries = (parsed && typeof parsed === 'object' && parsed.entries && typeof parsed.entries === 'object')
           ? parsed.entries
           : (parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null);
         if (!rawEntries) return;
         const now = nowFn();
         const items = [];
+        let migratedDirty = false;
         for (const [k, v] of Object.entries(rawEntries)) {
           const nk = normalizeRouteKey(k);
           if (!nk) continue;
           const clean = sanitizeRecord(v, now);
-          if (clean) items.push([nk, clean]);
+          if (!clean) continue;
+          // 清理旧版 v1 因误命中 conversation-view / 挂载初态 0 写入的污染记录（scrollTop=0 且 wasAtBottom=false）
+          if (schemaVersion < STORAGE_VERSION && clean.scrollTop === 0 && !clean.wasAtBottom) {
+            migratedDirty = true;
+            continue;
+          }
+          items.push([nk, clean]);
         }
         items.sort((a, b) => (a[1].updatedAt - b[1].updatedAt));
         const startIdx = items.length > MAX_ENTRIES ? items.length - MAX_ENTRIES : 0;
         for (let i = startIdx; i < items.length; i++) {
           entriesMap.set(items[i][0], items[i][1]);
+        }
+        if (migratedDirty) {
+          persistStore();
         }
       } catch {
         entriesMap.clear();
@@ -25054,7 +25093,7 @@ var cumLockedKey = null;
         for (const [k, v] of entriesMap.entries()) {
           entries[k] = v;
         }
-        return JSON.stringify({ version: 1, entries });
+        return JSON.stringify({ version: STORAGE_VERSION, entries });
       };
       try {
         storage.setItem(STORAGE_KEY, serialize());
@@ -25102,6 +25141,23 @@ var cumLockedKey = null;
         return { ...touched };
       }
       return { ...rec };
+    }
+
+    function getTestId(node) {
+      if (!node || typeof node.getAttribute !== 'function') return '';
+      return String(node.getAttribute('data-testid') || '');
+    }
+
+    function isAutoscrollViewportNode(node) {
+      return getTestId(node) === 'autoscroll-viewport';
+    }
+
+    function isOuterShellWrapper(node) {
+      if (!node || typeof node.getAttribute !== 'function') return false;
+      const dtid = getTestId(node);
+      if (dtid === 'conversation-view' || dtid === 'overview-panel-host') return true;
+      if (node.hasAttribute?.('data-tiling-pane') || node.hasAttribute?.('data-pane-id')) return true;
+      return false;
     }
 
     function isNodeExcluded(node) {
@@ -25166,6 +25222,7 @@ var cumLockedKey = null;
 
     function hasExplicitScrollMarker(node) {
       if (!node) return false;
+      if (isAutoscrollViewportNode(node)) return true;
       const ov = readOverflowY(node);
       if (ov === 'auto' || ov === 'scroll' || ov === 'overlay') return true;
       if (typeof node.hasAttribute === 'function' && node.hasAttribute('data-radix-scroll-area-viewport')) return true;
@@ -25173,7 +25230,7 @@ var cumLockedKey = null;
         ? node.className
         : (typeof node.getAttribute === 'function' ? String(node.getAttribute('class') || '') : '');
       if (/\boverflow-y-(auto|scroll|overlay)\b|\boverflow-(auto|scroll)\b/.test(cls)) return true;
-      const testId = typeof node.getAttribute === 'function' ? String(node.getAttribute('data-testid') || '') : '';
+      const testId = getTestId(node);
       if (/scroll/i.test(testId)) return true;
       return false;
     }
@@ -25208,8 +25265,8 @@ var cumLockedKey = null;
       let steps = 0;
       while (cur && steps < 25) {
         steps++;
-        const dtid = typeof cur.getAttribute === 'function' ? String(cur.getAttribute('data-testid') || '') : '';
-        if (dtid === 'conversation-row-sidebar') return null;
+        const dtid = getTestId(cur);
+        if (dtid === 'conversation-row-sidebar' || dtid === 'conversation-list-sidebar') return null;
         const cid = getNodeCascadeId(cur);
         if (cid) return cid;
         cur = cur.parentElement || null;
@@ -25223,6 +25280,15 @@ var cumLockedKey = null;
         return Array.from(root.querySelectorAll(selector) || []);
       } catch {
         return [];
+      }
+    }
+
+    function queryOneSafe(root, selector) {
+      if (!root || typeof root.querySelector !== 'function') return null;
+      try {
+        return root.querySelector(selector);
+      } catch {
+        return null;
       }
     }
 
@@ -25244,6 +25310,16 @@ var cumLockedKey = null;
       return out;
     }
 
+    function getDepthFromAncestor(ancestor, node) {
+      let depth = 0;
+      let cur = node;
+      while (cur && cur !== ancestor && depth < 40) {
+        cur = cur.parentElement;
+        depth++;
+      }
+      return cur === ancestor ? depth : 0;
+    }
+
     function findConversationRoot(routeId, { strict = false } = {}) {
       if (!doc) return null;
       const targetKey = normalizeRouteKey(routeId);
@@ -25262,7 +25338,7 @@ var cumLockedKey = null;
         const cascadeNodes = queryAllSafe(doc, '[data-cascade-id]');
         for (const n of cascadeNodes) {
           if (!n || isNodeInsidePlugin(n)) continue;
-          const dtid = typeof n.getAttribute === 'function' ? String(n.getAttribute('data-testid') || '') : '';
+          const dtid = getTestId(n);
           if (dtid === 'conversation-row-sidebar') continue;
           if (normalizeRouteKey(getNodeCascadeId(n)) === targetKey) return n;
         }
@@ -25286,7 +25362,9 @@ var cumLockedKey = null;
         const sideViews = queryAllSafe(doc, '[data-testid="side-question-tab-conversation"]').filter(v => v && !isNodeInsidePlugin(v));
         if (sideViews.length > 0) return sideViews[0];
 
-        // 5. 兜底回退：若宿主版本变更移除了 data-testid="conversation-view"，从真实消息节点反推会话容器
+        // 5. 兜底回退：若宿主版本变更移除了 data-testid="conversation-view"，优先从 autoscroll-viewport 或真实消息节点反推
+        const directVp = queryOneSafe(doc, '[data-testid="autoscroll-viewport"]');
+        if (directVp && !isNodeExcluded(directVp)) return directVp;
         const msgs = queryAllSafe(doc, MESSAGE_NODE_SELECTOR).filter(n => n && !isNodeExcluded(n));
         if (msgs.length > 0) {
           let cur = msgs[0].parentElement;
@@ -25318,9 +25396,26 @@ var cumLockedKey = null;
       return false;
     }
 
+    function hasInnerAutoscrollViewport(el) {
+      if (!el || isAutoscrollViewportNode(el)) return false;
+      const vp = queryOneSafe(el, '[data-testid="autoscroll-viewport"], [data-autoscroll-overlay-host]');
+      return Boolean(vp && vp !== el);
+    }
+
     function isValidConversationScroller(el, routeId, strict = false) {
       if (!el || !isNodeConnected(el) || isNodeExcluded(el)) return false;
       if (el === doc?.body || el === doc?.documentElement) return false;
+
+      // 严禁将外层壳节点（如带 overflow-y-auto 但永不滚动的 conversation-view / tiling-pane）当成消息滚动容器
+      if (isOuterShellWrapper(el)) {
+        if (hasInnerAutoscrollViewport(el)) return false;
+        const sh = Number(el.scrollHeight) || 0;
+        const ch = Number(el.clientHeight) || 0;
+        if (sh <= ch + 2) return false;
+      } else if (hasInnerAutoscrollViewport(el)) {
+        return false;
+      }
+
       const targetKey = normalizeRouteKey(routeId);
       const ownerCid = normalizeRouteKey(resolveRouteIdForElement(el, ''));
       if (targetKey && ownerCid && ownerCid !== targetKey) return false;
@@ -25345,7 +25440,7 @@ var cumLockedKey = null;
         if (cached && isValidConversationScroller(cached, routeId, strict)) {
           const sh = Number(cached.scrollHeight) || 0;
           const ch = Number(cached.clientHeight) || 0;
-          if (sh > ch + 2 || hasExplicitScrollMarker(cached)) {
+          if (isAutoscrollViewportNode(cached) || sh > ch + 2 || hasExplicitScrollMarker(cached)) {
             return cached;
           }
         } else {
@@ -25356,8 +25451,40 @@ var cumLockedKey = null;
       const root = convRoot || findConversationRoot(routeId, { strict });
       if (!root) return null;
 
-      // 策略 A：自底向上，从真实消息节点反推最近的共同滚动祖先（避免误命中代码块 <pre> 等内部滚动区）
+      // 策略 0（最高优先级）：直接命中 Antigravity 真实消息滚动视口 [data-testid="autoscroll-viewport"]
+      if (isAutoscrollViewportNode(root) && isValidConversationScroller(root, routeId, strict)) {
+        return root;
+      }
+      const viewports = queryAllSafe(root, '[data-testid="autoscroll-viewport"]')
+        .filter(vp => vp && !isNodeExcluded(vp) && isValidConversationScroller(vp, routeId, strict));
+      if (viewports.length > 0) {
+        let bestVp = viewports[0];
+        let bestVpScore = -1;
+        for (const vp of viewports) {
+          const sh = Number(vp.scrollHeight) || 0;
+          const ch = Number(vp.clientHeight) || 0;
+          const score = (sh > ch + 2 ? 100000 : 0) + Math.min(ch, 3000) + Math.min(sh, 20000) * 0.01;
+          if (score > bestVpScore) {
+            bestVpScore = score;
+            bestVp = vp;
+          }
+        }
+        return bestVp;
+      }
+
+      // 若对话视图刚挂载仍在展示加载态（未挂载 autoscroll-viewport 且无真实消息且本身无溢出），返回 null 等待异步挂载
       const msgNodes = queryAllSafe(root, MESSAGE_NODE_SELECTOR).filter(n => n && !isNodeExcluded(n));
+      if (isOuterShellWrapper(root) && msgNodes.length === 0) {
+        const rootSh = Number(root.scrollHeight) || 0;
+        const rootCh = Number(root.clientHeight) || 0;
+        // 若内部已经出现 overlay host 或其他内部滚动容器，允许进入策略 B 扫描子节点；否则绝不误选 conversation-view 外壳
+        const innerExplicit = walkDescendants(root, 200).some(n => n !== root && !isOuterShellWrapper(n) && !isNodeExcluded(n) && isScrollableY(n));
+        if (!innerExplicit && rootSh <= rootCh + 2) {
+          return null;
+        }
+      }
+
+      // 策略 A：自底向上，从真实消息节点反推最内层的共同滚动祖先（避免命中外层 conversation-view 壳或代码块）
       if (msgNodes.length > 0) {
         const sampleIndices = Array.from(new Set([
           0,
@@ -25374,16 +25501,14 @@ var cumLockedKey = null;
           while (cur && hops < 24) {
             hops++;
             if (cur === doc?.body || cur === doc?.documentElement) break;
-            if (!isNodeExcluded(cur) && isScrollableY(cur)) {
-              // 若走到 root 外层，仅允许直接包裹单会话视图的父滚动容器
+            if (!isNodeExcluded(cur) && isValidConversationScroller(cur, routeId, strict)) {
               if (containsDescendant(root, cur) || (containsDescendant(cur, root) && queryAllSafe(cur, '[data-testid="conversation-view"]').length <= 1)) {
                 candidateSet.add(cur);
               }
             }
             if (cur === root) {
-              // 也检查 root.parentElement 作为单层外包滚动壳的兜底，之后停止
               const parent = root.parentElement;
-              if (parent && parent !== doc?.body && parent !== doc?.documentElement && !isNodeExcluded(parent) && isScrollableY(parent)) {
+              if (parent && parent !== doc?.body && parent !== doc?.documentElement && !isOuterShellWrapper(parent) && isValidConversationScroller(parent, routeId, strict)) {
                 if (queryAllSafe(parent, '[data-testid="conversation-view"]').length <= 1) {
                   candidateSet.add(parent);
                 }
@@ -25402,8 +25527,12 @@ var cumLockedKey = null;
           }
           const sh = Number(cand.scrollHeight) || 0;
           const ch = Number(cand.clientHeight) || 0;
-          const score = contained * 10000
-            + (sh > ch + 2 ? 2000 : 0)
+          const depth = getDepthFromAncestor(root, cand);
+          const score = (sh > ch + 2 ? 100000 : 0)
+            + (isAutoscrollViewportNode(cand) ? 50000 : 0)
+            + contained * 10000
+            + (isOuterShellWrapper(cand) ? -40000 : 0)
+            + depth * 200
             + (hasExplicitScrollMarker(cand) ? 600 : 0)
             + Math.min(ch, 2000) * 0.5
             + Math.min(sh, 10000) * 0.01;
@@ -25415,16 +25544,17 @@ var cumLockedKey = null;
         if (best) return best;
       }
 
-      // 策略 B：消息尚未挂载（切会话异步渲染初期）时自顶向下扫描对话视图内主滚动容器
+      // 策略 B：消息尚未挂载（切会话异步渲染初期）时自顶向下扫描对话视图内部主滚动容器（排除 conversation-view 外壳）
       const nodes = walkDescendants(root, 400);
       let best = null;
       let bestScore = -1;
       for (const n of nodes) {
-        if (!n || isNodeExcluded(n) || !isScrollableY(n)) continue;
+        if (!n || isOuterShellWrapper(n) || isNodeExcluded(n) || !isValidConversationScroller(n, routeId, strict)) continue;
         const sh = Number(n.scrollHeight) || 0;
         const ch = Number(n.clientHeight) || 0;
         const explicit = hasExplicitScrollMarker(n);
-        const score = (sh > ch + 2 ? 2000 : 0)
+        const score = (isAutoscrollViewportNode(n) ? 50000 : 0)
+          + (sh > ch + 2 ? 20000 : 0)
           + (explicit ? 800 : 0)
           + Math.min(ch, 2000)
           + Math.min(sh, 10000) * 0.05;
@@ -25440,13 +25570,13 @@ var cumLockedKey = null;
       if (!node) return '';
       let txt = String(node.textContent || '');
       if (!txt) return '';
-      // 剔除插件自身注入的 .ag-cm-turn-footer 统计徽标文本，防止锚点污染
+      // 剔除插件自身注入的 .ag-cm-turn-footer 与无障碍隐藏文本 .sr-only（如“您说”“智能体说”）
       if (typeof node.querySelectorAll === 'function') {
         try {
-          const footers = node.querySelectorAll('.ag-cm-turn-footer');
-          if (footers && footers.length) {
-            for (let i = 0; i < footers.length; i++) {
-              const ft = String(footers[i]?.textContent || '');
+          const noise = node.querySelectorAll('.ag-cm-turn-footer, .sr-only');
+          if (noise && noise.length) {
+            for (let i = 0; i < noise.length; i++) {
+              const ft = String(noise[i]?.textContent || '');
               if (ft) txt = txt.split(ft).join(' ');
             }
           }
@@ -25494,11 +25624,51 @@ var cumLockedKey = null;
       return { hasGeom: false };
     }
 
+    function isFineGrainedAnchorNode(node) {
+      if (!node) return false;
+      if (typeof node.hasAttribute === 'function' && node.hasAttribute('data-markdown-block-index')) return true;
+      const dtid = getTestId(node);
+      if (dtid === 'user-message-content' || dtid === 'planner-response-text') return true;
+      const tag = node.tagName ? String(node.tagName).toUpperCase() : '';
+      return MARKDOWN_LEAF_TAGS.has(tag);
+    }
+
     function collectAnchorCandidates(scroller) {
       if (!scroller) return [];
-      const matched = queryAllSafe(scroller, ANCHOR_NODE_SELECTOR)
-        .filter(n => n && n !== scroller && !isNodeExcluded(n) && !n.classList?.contains?.('ag-cm-turn-footer'));
-      if (matched.length > 0) return matched;
+      const seen = new Set();
+      const out = [];
+      const pushNode = (n) => {
+        if (!n || n === scroller || seen.has(n)) return;
+        if (isNodeExcluded(n)) return;
+        if (n.classList?.contains?.('ag-cm-turn-footer') || n.classList?.contains?.('sr-only')) return;
+        seen.add(n);
+        out.push(n);
+      };
+
+      const matched = queryAllSafe(scroller, ANCHOR_NODE_SELECTOR);
+      for (let i = 0; i < matched.length; i++) {
+        const node = matched[i];
+        // 对 Antigravity 整段渲染的 [data-markdown-root]，展开其内部细粒度段落/标题/列表项，避免整块 2500px 导致锚点偏移过大
+        if (typeof node?.hasAttribute === 'function' && node.hasAttribute('data-markdown-root')) {
+          const kids = node.children || [];
+          for (let j = 0; j < kids.length; j++) {
+            const ch = kids[j];
+            const tag = ch?.tagName ? String(ch.tagName).toUpperCase() : '';
+            if (MARKDOWN_LEAF_TAGS.has(tag)) {
+              pushNode(ch);
+            } else if (MARKDOWN_LIST_TAGS.has(tag)) {
+              const liKids = ch.children || [];
+              for (let k = 0; k < liKids.length; k++) {
+                const liTag = liKids[k]?.tagName ? String(liKids[k].tagName).toUpperCase() : '';
+                if (liTag === 'LI') pushNode(liKids[k]);
+              }
+            }
+          }
+        }
+        pushNode(node);
+      }
+
+      if (out.length > 0) return out;
       const children = Array.from(scroller.children || []).filter(n => n && !isNodeExcluded(n));
       if (children.length === 1 && children[0].children && children[0].children.length > 1) {
         return Array.from(children[0].children).filter(n => n && !isNodeExcluded(n));
@@ -25518,15 +25688,22 @@ var cumLockedKey = null;
         if (!geom.hasGeom) continue;
         const vpH = geom.viewportH > 0 ? geom.viewportH : 600;
         if (geom.relBottom <= 2 || geom.relTop >= vpH) continue;
+        if (geom.height <= 2) continue;
         const text = getCleanNodeText(node);
         if (text.length < ANCHOR_TEXT_MIN_LEN) continue;
 
-        // 优先命中跨越或紧贴视口顶边（relTop <= 48）的元素；同样贴顶时优先更细粒度块（高度更小，如单个 markdown block）
-        const straddlesTop = geom.relTop <= 12 && geom.relBottom > 4;
+        const isFine = isFineGrainedAnchorNode(node);
+        const nearTop = geom.relTop >= -24 && geom.relTop <= 80;
+        const straddlesTop = geom.relTop <= 16 && geom.relBottom > 4;
         const distFromTop = Math.abs(geom.relTop);
-        const heightPenalty = Math.min(geom.height, 4000) * 0.04;
-        const blockBonus = (typeof node.hasAttribute === 'function' && node.hasAttribute('data-markdown-block-index')) ? -25 : 0;
-        const rank = (straddlesTop ? 0 : 1000) + distFromTop + heightPenalty + blockBonus;
+        const heightPenalty = Math.min(geom.height, 4000) * 0.12;
+        const fineBonus = isFine ? -180 : 0;
+        const shortTextPenalty = text.length < 16 ? 260 : 0;
+        const rank = (nearTop ? 0 : (straddlesTop ? 400 : 1200))
+          + distFromTop
+          + heightPenalty
+          + fineBonus
+          + shortTextPenalty;
         if (rank < bestRank) {
           bestRank = rank;
           best = { anchorText: text, anchorOffset: Math.round(geom.relTop) };
@@ -25544,6 +25721,12 @@ var cumLockedKey = null;
       const candidates = collectAnchorCandidates(scroller);
       if (candidates.length === 0) return null;
 
+      const curScrollHeight = Math.max(0, Number(scroller.scrollHeight) || 0);
+      const savedScrollTop = Math.max(0, Number(record.scrollTop) || 0);
+      const savedScrollHeight = Math.max(0, Number(record.scrollHeight) || 0);
+      const savedOffset = Number(record.anchorOffset) || 0;
+      const similarHeight = savedScrollHeight > 0 && curScrollHeight >= savedScrollHeight * 0.75;
+
       let bestTargetTop = null;
       let bestScore = Infinity;
       for (let i = 0; i < candidates.length; i++) {
@@ -25555,8 +25738,19 @@ var cumLockedKey = null;
         if (!isExact && !isPrefix) continue;
         const geom = measureRelativeGeometry(node, scroller);
         if (!geom.hasGeom) continue;
-        const candidateTop = Math.max(0, Math.round(geom.contentTop - (Number(record.anchorOffset) || 0)));
-        const proximity = Math.abs(candidateTop - (Number(record.scrollTop) || 0));
+        const rawTop = Math.round(geom.contentTop - savedOffset);
+        const candidateTop = Math.max(0, rawTop);
+
+        // 防误跳回顶部保护：高度基本一致时，若旧位置远离顶部但锚点计算结果大幅落为负数被截成 0，拒绝该误匹配
+        if (savedScrollTop > 120 && similarHeight && rawTop < -40 && candidateTop === 0) {
+          continue;
+        }
+        // 短/通用文本（如“总结”“步骤”）在等高页面上与原 scrollTop 偏离过远时，拒绝误匹配
+        if (savedScrollTop > 120 && similarHeight && targetText.length < 16 && Math.abs(candidateTop - savedScrollTop) > Math.max(1000, curScrollHeight * 0.4)) {
+          continue;
+        }
+
+        const proximity = Math.abs(candidateTop - savedScrollTop);
         const score = (isExact ? 0 : 5000) + proximity;
         if (score < bestScore) {
           bestScore = score;
@@ -25583,6 +25777,16 @@ var cumLockedKey = null;
         wasAtBottom,
         updatedAt: nowFn()
       };
+    }
+
+    function shouldRejectUnintendedTopSnapshot(routeKey, snap, { force = false } = {}) {
+      if (force || !snap) return false;
+      if (snap.wasAtBottom || snap.scrollTop > 2) return false;
+      // 可滚动长会话停在 scrollTop <= 2：仅当用户本次确实产生过手动滚动/点击导航/按键意图，才视为真实“停在顶部”
+      // 防止初次挂载、宿主自动滚底前的初态或卸载重置产生的瞬态 scrollTop=0 污染历史记录
+      const isCurrentVisit = visitRouteKey === routeKey;
+      if (isCurrentVisit && visitHadUserScrollIntent) return false;
+      return true;
     }
 
     function clearDebounceTimer(key) {
@@ -25643,7 +25847,7 @@ var cumLockedKey = null;
       stopRestoreResources(task);
     }
 
-    function saveRouteNow(routeId, { allowDomRead = true } = {}) {
+    function saveRouteNow(routeId, { allowDomRead = true, force = false } = {}) {
       if (!enabled || disposed || !routeId) return false;
       const key = normalizeRouteKey(routeId);
       if (!key) return false;
@@ -25682,6 +25886,12 @@ var cumLockedKey = null;
       }
       pendingLiveByRoute.delete(key);
       if (!chosen) return false;
+
+      // 防止初次挂载尚未自动滚到底部 / 宿主重置时的瞬态 scrollTop=0 污染历史记录
+      if (shouldRejectUnintendedTopSnapshot(key, chosen, { force })) {
+        return false;
+      }
+
       upsertRecord(key, chosen);
       return true;
     }
@@ -25718,7 +25928,9 @@ var cumLockedKey = null;
             snap = fresh;
           }
         }
-        if (snap) upsertRecord(routeKey, snap);
+        if (snap && !shouldRejectUnintendedTopSnapshot(routeKey, snap)) {
+          upsertRecord(routeKey, snap);
+        }
       }, DEBOUNCE_MS);
       debounceTimers.set(routeKey, tm);
     }
@@ -25786,8 +25998,11 @@ var cumLockedKey = null;
         || (saved.scrollHeight > 0 && curScrollHeight >= saved.scrollHeight * 0.85);
       const afterTop = Math.max(0, Number(scroller.scrollTop) || 0);
       const aligned = Math.abs(afterTop - targetTop) <= 2;
+      // Antigravity AutoScroll (YO) 在跟随底部时会把 viewport.style.overflowAnchor 设为 'none'；未退出跟随时不提前结束守卫
+      const hostStillAutoFollowing = scroller.style?.overflowAnchor === 'none'
+        && targetTop < Math.max(0, maxScroll - BOTTOM_THRESHOLD_PX);
 
-      if (contentReached && aligned && !task.settleTimer) {
+      if (contentReached && aligned && !hostStillAutoFollowing && !task.settleTimer) {
         task.settleTimer = setTimer(() => {
           task.settleTimer = null;
           if (task.cancelled || task.finished || activeRestore !== task) return;
@@ -25812,11 +26027,19 @@ var cumLockedKey = null;
 
     function startRestore(routeId, record) {
       cancelActiveRestore('superseded');
+      const routeKey = normalizeRouteKey(routeId);
+      // 启动恢复前清理该路由可能残留的未落盘防抖任务，杜绝瞬态挂载事件回写覆盖旧记录
+      clearDebounceTimer(routeKey);
+      pendingLiveByRoute.delete(routeKey);
+      if (skipNextLeaveSaveRouteKey === routeKey) {
+        skipNextLeaveSaveRouteKey = '';
+      }
+
       const now = nowFn();
       const task = {
         id: ++restoreSeq,
         routeId,
-        routeKey: normalizeRouteKey(routeId),
+        routeKey,
         record,
         startedAt: now,
         deadlineAt: now + MAX_RESTORE_WINDOW_MS,
@@ -25888,6 +26111,17 @@ var cumLockedKey = null;
       return task;
     }
 
+    function markUserScrollIntentForActiveRoute() {
+      const activeKey = normalizeRouteKey(currentRoute || getActiveRoute());
+      if (!activeKey) return;
+      if (visitRouteKey !== activeKey) {
+        visitRouteKey = activeKey;
+        visitEnteredAt = nowFn();
+        visitHadObservedNonZeroScroll = false;
+      }
+      visitHadUserScrollIntent = true;
+    }
+
     function onDocumentScroll(e) {
       if (!enabled || disposed) return;
       const target = e?.target;
@@ -25915,6 +26149,12 @@ var cumLockedKey = null;
         return;
       }
 
+      // 若路由尚未完成切换（新会话 DOM 已先于 tick() 挂载并触发初始 scroll），绝不误记
+      const curKey = normalizeRouteKey(currentRoute);
+      if (curKey && routeKey !== curKey) {
+        return;
+      }
+
       if (!isValidConversationScroller(target, targetRoute, false)) return;
 
       // 若是消息内很矮的辅助滚动盒子（非主列表），避免误覆盖主滚动位置
@@ -25929,6 +26169,15 @@ var cumLockedKey = null;
       scrollerByRoute.set(routeKey, target);
       const snap = captureSnapshotFromScroller(target);
       if (!snap) return;
+
+      if (visitRouteKey === routeKey && snap.scrollTop > 2) {
+        visitHadObservedNonZeroScroll = true;
+      }
+      if (shouldRejectUnintendedTopSnapshot(routeKey, snap)) {
+        return;
+      }
+
+      lastScrollEventAtByRoute.set(routeKey, nowFn());
       scheduleDebouncedSave(routeKey, target, snap);
     }
 
@@ -25942,41 +26191,54 @@ var cumLockedKey = null;
         try {
           if (target.closest(SIDEBAR_NAV_SELECTOR)) {
             const now = nowFn();
+            const active = currentRoute || getActiveRoute();
+            const activeKey = normalizeRouteKey(active);
+            if (activeRestore) {
+              // 尚未恢复完成就点击侧栏切走：标记该路由在接下来的 onRouteChange 中禁止再做离开保存，保护旧记录
+              skipNextLeaveSaveRouteKey = activeRestore.routeKey;
+              cancelActiveRestore('sidebar_nav');
+              return;
+            }
             if (!(e?.type === 'mousedown' && now - lastSidebarSaveAt < 50)) {
               lastSidebarSaveAt = now;
-              const active = currentRoute || getActiveRoute();
-              if (active && !(activeRestore && activeRestore.routeKey === normalizeRouteKey(active))) {
-                saveRouteNow(active);
+              if (activeKey && saveRouteNow(active)) {
+                lastPreNavSave = { routeKey: activeKey, at: now };
               }
             }
-            if (activeRestore) cancelActiveRestore('sidebar_nav');
             return;
           }
         } catch { }
       }
 
+      markUserScrollIntentForActiveRoute();
       if (activeRestore) {
         cancelActiveRestore(`user_${e?.type || 'pointer'}`);
       }
     }
 
     function onUserWheel(e) {
-      if (!enabled || disposed || !activeRestore) return;
+      if (!enabled || disposed) return;
       if (isNodeInsidePlugin(e?.target)) return;
-      cancelActiveRestore('user_wheel');
+      if (typeof e?.target?.closest === 'function') {
+        try {
+          if (e.target.closest('[data-testid="conversation-list-sidebar"], [data-sidebar-scroll-container]')) return;
+        } catch { }
+      }
+      markUserScrollIntentForActiveRoute();
+      if (activeRestore) {
+        cancelActiveRestore('user_wheel');
+      }
     }
 
     function onUserKeydown(e) {
-      if (!enabled || disposed || !activeRestore) return;
+      if (!enabled || disposed) return;
       if (isNodeInsidePlugin(e?.target)) return;
       const key = String(e?.key || '');
-      if (ALWAYS_CANCEL_KEYS.has(key)) {
-        cancelActiveRestore(`user_key_${key}`);
-        return;
-      }
-      if (key === ' ' && !isEditableTarget(e?.target)) {
-        cancelActiveRestore('user_key_Space');
-      }
+      const isScrollKey = ALWAYS_CANCEL_KEYS.has(key) || (key === ' ' && !isEditableTarget(e?.target));
+      if (!isScrollKey) return;
+      markUserScrollIntentForActiveRoute();
+      if (!activeRestore) return;
+      cancelActiveRestore(key === ' ' ? 'user_key_Space' : `user_key_${key}`);
     }
 
     function onPageLeave() {
@@ -26045,9 +26307,27 @@ var cumLockedKey = null;
         if (activeRestore && activeRestore.routeKey === prevKey) {
           // 尚未恢复完成就切走，保护旧记录不被半加载态覆盖
           cancelActiveRestore('route_left_before_settled');
+        } else if (skipNextLeaveSaveRouteKey && skipNextLeaveSaveRouteKey === prevKey) {
+          // 侧栏 pointerdown 已取消未完成的恢复任务：跳过离开保存，保护旧记录
+          skipNextLeaveSaveRouteKey = '';
+          clearDebounceTimer(prevKey);
+          pendingLiveByRoute.delete(prevKey);
         } else if (enabled) {
-          saveRouteNow(prevRoute);
+          const now = nowFn();
+          const lastScrollAt = lastScrollEventAtByRoute.get(prevKey) || 0;
+          const alreadyPreSaved = lastPreNavSave.routeKey === prevKey
+            && (now - lastPreNavSave.at) <= 600
+            && lastScrollAt <= lastPreNavSave.at
+            && !pendingLiveByRoute.has(prevKey);
+          if (!alreadyPreSaved) {
+            saveRouteNow(prevRoute);
+          }
         }
+      }
+
+      skipNextLeaveSaveRouteKey = '';
+      if (lastPreNavSave.routeKey === prevKey) {
+        lastPreNavSave = { routeKey: '', at: 0 };
       }
 
       if (activeRestore) {
@@ -26055,6 +26335,11 @@ var cumLockedKey = null;
       }
 
       currentRoute = nextRoute || null;
+      visitRouteKey = nextKey;
+      visitEnteredAt = nowFn();
+      visitHadUserScrollIntent = false;
+      visitHadObservedNonZeroScroll = false;
+
       if (!enabled || !nextKey) return;
 
       // Split 同屏双窗格切换焦点时，目标窗格一直挂载在屏幕上，不做强制回跳
@@ -26115,6 +26400,7 @@ var cumLockedKey = null;
       clearAllDebounceTimers();
       pendingLiveByRoute.clear();
       scrollerByRoute.clear();
+      lastScrollEventAtByRoute.clear();
       unbindListeners();
     }
 
@@ -26126,7 +26412,7 @@ var cumLockedKey = null;
       onRouteChange,
       setEnabled,
       isEnabled: () => enabled,
-      captureNow: (routeId = currentRoute || getActiveRoute()) => saveRouteNow(routeId),
+      captureNow: (routeId = currentRoute || getActiveRoute(), opts = {}) => saveRouteNow(routeId, opts),
       flushPending,
       cancelActiveRestore,
       getRecord,
@@ -26143,6 +26429,7 @@ var cumLockedKey = null;
           listenersBound,
           currentRoute,
           storageKey: STORAGE_KEY,
+          storageVersion: STORAGE_VERSION,
           maxEntries: MAX_ENTRIES,
           entryCount: entriesMap.size,
           pendingDebounceCount: debounceTimers.size,
@@ -31685,7 +31972,7 @@ var cumLockedKey = null;
   }
 
   globalThis.__AGContextMeter = {
-    buildId: 'f666c609ff3917fb',
+    buildId: '2e8c8575622db6fe',
     version: METER_RENDERER_VERSION,
     ensureAlive: () => { if (state.disposed) return false; ensureHostDocked(); render(); return true; },
     theme: () => resolveTheme(),
