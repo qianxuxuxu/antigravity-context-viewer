@@ -616,11 +616,11 @@ test('heatmap top-row anti-clipping padding and popover Chinese translations for
 // ============================================================================
 // 下拉组件 UI 一致性与错误状态展示行为测试
 // ============================================================================
-test('network errors are consistently displayed across badge, tooltip, and key summary without clearing context metrics', async () => {
+test('upstream idle timeout errors are consistently displayed across badge, tooltip, and key summary without clearing context metrics', async () => {
   const h = harness();
   h.finishScan();
 
-  // 发生网络故障 (idle timeout + context deadline exceeded)
+  // 发生上游流空闲超时 (idle timeout + context deadline exceeded)，不再武断归咎本地代理
   h.pending[0].resolve(response({
     modelDisplayName: 'Gemini 4 Argon (High)',
     usage: { inputTokens: 538645, outputTokens: 268 },
@@ -631,19 +631,19 @@ test('network errors are consistently displayed across badge, tooltip, and key s
 
   // 验证三处对齐：
   // 1. 顶部徽章
-  assert.equal(h.elements.get('badge-pct-val').textContent, '网络');
-  assert.equal(h.elements.get('amount').textContent, '网络故障');
+  assert.equal(h.elements.get('badge-pct-val').textContent, '上游超时');
+  assert.equal(h.elements.get('amount').textContent, '上游响应超时');
 
   // 2. 悬停提示气泡
   h.elements.get('badge').trigger('mouseenter');
-  assert.equal(h.elements.get('ctx-tip-title').textContent, '网络连接（连接故障）：');
-  assert.equal(h.elements.get('ctx-tip-pct').textContent, '网络连接失败或超时');
-  assert.match(h.elements.get('ctx-tip-detail').textContent, /超时|网络/);
-  assert.doesNotMatch(h.elements.get('ctx-tip-detail').textContent, /未送达服务端/);
+  assert.equal(h.elements.get('ctx-tip-title').textContent, '上游响应（流空闲超时）：');
+  assert.equal(h.elements.get('ctx-tip-pct').textContent, '上游流空闲或无首字节超时');
+  assert.match(h.elements.get('ctx-tip-detail').textContent, /上游响应超时.*并非必然本地代理故障/);
+  assert.doesNotMatch(h.elements.get('ctx-tip-detail').textContent, /未送达服务端|请检查本地网络代理/);
 
-  // 3. 核心用量速览卡片
-  assert.equal(h.elements.get('key-badge').textContent, '网络故障');
-  assert.match(h.elements.get('key-takeaway').textContent, /网络连接出现异常/);
+  // 3. 核心用量速览卡片与诊断提示条
+  assert.equal(h.elements.get('key-badge').textContent, '上游响应超时');
+  assert.match(h.elements.get('key-takeaway').textContent, /上游流空闲或首响应超时/);
   // 解耦验证：非超限错误保留预算与已有上下文，绝不归零
   assert.equal(h.elements.get('key-limit').textContent, '983K');
   assert.notEqual(h.elements.get('key-used').textContent, '—');

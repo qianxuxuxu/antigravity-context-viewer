@@ -111,6 +111,8 @@
   } catch { }
   const {
     summarize,
+    sanitizeErrorDiagnostic,
+    formatQuotaPercentText,
     extractGeneratorMaxStep,
     isCheckpointNewerThanGenerator,
     buildPostCompactSummary,
@@ -394,6 +396,7 @@
     speedBreakdownOpen: false, livePendingRequest: null, liveWaitTickTimer: null,
     lastRequestedModelByCascade: new Map(),
     streamSampleTracker: null, liveSpeed: null, turnState: null, lastSpeedEval: null, speedOverrideForTest: null,
+    runtimeStatusOverrideForTest: null, lastRuntimeStatus: null,
     compacting: null, compactProbeTimer: null, pendingCompactForceScan: false,
     lastCompactForceScanAt: 0, hostContextWindowUsage: null,
     lastDomCompactingActive: false, lastDomCompactedBannerCount: -1,
@@ -3255,6 +3258,7 @@
       errorClassification: failure.errorClassification,
       exceeded: failure.exceeded,
       network: failure.network,
+      upstreamTimeout: failure.upstreamTimeout,
       serviceLimit: failure.serviceLimit || value?.serviceLimit || null,
       status: failure.status,
       // 解耦：保留已有有效上下文数据，不归零、不清空
@@ -4360,9 +4364,15 @@
       return { cls: 'is-ok', label: t('reqLog.status.success'), isError: false, isStreaming: false };
     }
     if (out === 'exceeded') return { cls: 'is-err', label: t('reqLog.status.exceeded'), isError: true, isStreaming: false };
-    if (out === 'rate_limited') return { cls: 'is-err', label: t('reqLog.status.rateLimited'), isError: true, isStreaming: false };
+    if (out === 'rate_limited_temp') return { cls: 'is-warn', label: t('reqLog.status.rateLimitedTemp'), isError: true, isStreaming: false };
+    if (out === 'rate_limited') return { cls: 'is-warn', label: t('reqLog.status.rateLimited'), isError: true, isStreaming: false };
+    if (out === 'upstream_stall_timeout') return { cls: 'is-warn', label: t('reqLog.status.upstreamTimeout'), isError: true, isStreaming: false };
     if (out === 'quota_exhausted') return { cls: 'is-err', label: t('reqLog.status.quotaExhausted'), isError: true, isStreaming: false };
     if (out === 'network' || out === 'service_unavailable') return { cls: 'is-err', label: t('reqLog.status.network'), isError: true, isStreaming: false };
+    if (out === 'network_or_unknown') {
+      const sub = String(rec?.errorClassification?.subKind || '').toLowerCase();
+      return { cls: 'is-err', label: sub === 'network' ? t('reqLog.status.network') : t('reqLog.status.unknown'), isError: true, isStreaming: false };
+    }
     if (out === 'auth_error') return { cls: 'is-err', label: t('reqLog.status.authError'), isError: true, isStreaming: false };
     if (out === 'canceled') return { cls: 'is-err', label: t('reqLog.status.canceled'), isError: true, isStreaming: false };
     return { cls: 'is-err', label: t('reqLog.status.failed'), isError: true, isStreaming: false };
@@ -4892,7 +4902,14 @@
       stTxt.textContent = statusInfo.label;
       stWrap.appendChild(stDot);
       stWrap.appendChild(stTxt);
-      if (rec.error) tdStatus.title = rec.error;
+      if (rec.errorClassification?.detail || rec.error) {
+        const cleanTip = rec.errorClassification?.detail
+          || (typeof sanitizeErrorDiagnostic === 'function' ? sanitizeErrorDiagnostic(rec.error, 140) : rec.error);
+        const retryTip = rec.errorClassification?.nextRetryText
+          ? ` · ${t('runtime.diag.nextRetry', { time: rec.errorClassification.nextRetryText })}`
+          : '';
+        tdStatus.title = `${cleanTip}${retryTip}`;
+      }
       tdStatus.appendChild(stWrap);
       tr.appendChild(tdStatus);
 
@@ -8592,6 +8609,411 @@
   /* @INSERT_HEATMAP_MODULE */
   /* @INSERT_SCROLL_MEMORY_MODULE */
 
+  // 统一生成 6 级精准错误分类的徽章、悬浮提示与速览卡片状态（不触碰 heatmap.js）
+  function resolveDiagnosticsDisplayStatus(d, session) {
+    const ec = d?.errorClassification || null;
+    const rawKind = ec?.kind || (d?.exceeded ? 'context_overflow' : (d?.upstreamTimeout ? 'upstream_stall_timeout' : (d?.network ? 'network_or_unknown' : (d?.error ? 'network_or_unknown' : 'none'))));
+    const kind = d?.exceeded ? 'context_overflow' : rawKind;
+    const subKind = ec?.subKind || (d?.network ? 'network' : (rawKind === 'service_unavailable' ? 'service_unavailable' : (rawKind === 'network_error' ? 'network' : 'unknown')));
+    const cleanDiag = ec?.diagnostic || (typeof sanitizeErrorDiagnostic === 'function' ? sanitizeErrorDiagnostic(d?.error || '', 120) : String(d?.error || ''));
+
+    if (kind === 'context_overflow' || d?.exceeded) {
+      const sLimit = d?.serviceLimit || ec?.serviceLimit;
+      const limStatus = sLimit ? t('diag.ctx.statusLim', { lim: short(sLimit) }) : '';
+      const limTakeaway = sLimit ? t('diag.ctx.statusLim', { lim: fmt(sLimit) }) : '';
+      return {
+        kind: 'context_overflow',
+        badgeText: t('diag.ctx.badge'),
+        amountText: t('diag.ctx.amount'),
+        keyBadgeText: t('diag.ctx.keyBadge'),
+        pillClass: 'key-pill pill-danger',
+        diagTone: 'danger',
+        hoverExtra: t('diag.ctx.hover'),
+        tipTitle: t('diag.ctx.tipTitle'),
+        tipPct: t('diag.ctx.tipPct'),
+        tipDetail: sLimit ? t('diag.ctx.tipDetailLim', { lim: fmtBubbleToken(sLimit) }) : t('diag.ctx.tipDetailDef'),
+        statusText: t('diag.ctx.status', { lim: limStatus }),
+        keyTakeaway: t('diag.ctx.takeaway', { lim: limTakeaway }),
+        suggestion: ec?.suggestion || null,
+        retryAfterSec: null,
+        nextRetryText: null,
+        resetTimeZh: null,
+        isError: true,
+        isOverflow: true
+      };
+    }
+
+    if (kind === 'quota_exhausted') {
+      const pool = ec?.modelOrPool || d?.model || t('diag.quota.defPool');
+      const resetStr = ec?.resetTimeZh ? t('diag.quota.reset', { time: ec.resetTimeZh }) : '';
+      return {
+        kind: 'quota_exhausted',
+        badgeText: t('diag.quota.badge'),
+        amountText: t('diag.quota.amount'),
+        keyBadgeText: t('diag.quota.badge'),
+        pillClass: 'key-pill pill-danger',
+        diagTone: 'danger',
+        hoverExtra: t('diag.quota.hover'),
+        tipTitle: t('diag.quota.tipTitle'),
+        tipPct: t('diag.quota.tipPct'),
+        tipDetail: t('diag.quota.tipDetail', { pool, reset: resetStr }),
+        statusText: t('diag.quota.status', { pool, reset: resetStr }),
+        keyTakeaway: t('diag.quota.takeaway', { pool, reset: resetStr }),
+        suggestion: ec?.suggestion || null,
+        retryAfterSec: null,
+        nextRetryText: null,
+        resetTimeZh: ec?.resetTimeZh || null,
+        isError: true,
+        isOverflow: false
+      };
+    }
+
+    if (kind === 'rate_limited_temp' || kind === 'rate_limited') {
+      const hasRemain = typeof ec?.remainingFraction === 'number' && ec.remainingFraction > 0.0001;
+      const pctStr = hasRemain
+        ? (typeof formatQuotaPercentText === 'function' ? formatQuotaPercentText(ec.remainingFraction) : `${Math.round(ec.remainingFraction * 100)}%`)
+        : '';
+      const remain = hasRemain ? t('diag.rateTemp.remain', { pct: pctStr }) : '';
+      const retry = ec?.retryAfterSec > 0
+        ? (ec?.nextRetryText ? t('diag.rateTemp.retryAt', { sec: ec.retryAfterSec, time: ec.nextRetryText }) : t('diag.rateTemp.retrySec', { sec: ec.retryAfterSec }))
+        : '';
+      return {
+        kind: 'rate_limited_temp',
+        badgeText: t('diag.rateTemp.badge'),
+        amountText: t('diag.rateTemp.amount'),
+        keyBadgeText: t('diag.rateTemp.badge'),
+        pillClass: 'key-pill pill-warn',
+        diagTone: 'warn',
+        hoverExtra: t('diag.rateTemp.hover'),
+        tipTitle: t('diag.rateTemp.tipTitle'),
+        tipPct: t('diag.rateTemp.tipPct'),
+        tipDetail: t('diag.rateTemp.tipDetail', { remain, retry }),
+        statusText: t('diag.rateTemp.status', { remain, retry }),
+        keyTakeaway: t('diag.rateTemp.takeaway', { remain, retry }),
+        suggestion: ec?.suggestion || null,
+        retryAfterSec: ec?.retryAfterSec ?? null,
+        nextRetryText: ec?.nextRetryText || null,
+        resetTimeZh: null,
+        isError: true,
+        isOverflow: false
+      };
+    }
+
+    if (kind === 'upstream_stall_timeout') {
+      const diagVal = cleanDiag || t('diag.net.defDiag');
+      return {
+        kind: 'upstream_stall_timeout',
+        badgeText: t('diag.upstream.badge'),
+        amountText: t('diag.upstream.amount'),
+        keyBadgeText: t('diag.upstream.amount'),
+        pillClass: 'key-pill pill-warn',
+        diagTone: 'warn',
+        hoverExtra: t('diag.upstream.hover'),
+        tipTitle: t('diag.upstream.tipTitle'),
+        tipPct: t('diag.upstream.tipPct'),
+        tipDetail: t('diag.upstream.tipDetail', { diag: diagVal }),
+        statusText: t('diag.upstream.status', { diag: diagVal }),
+        keyTakeaway: t('diag.upstream.takeaway', { diag: diagVal }),
+        suggestion: ec?.suggestion || null,
+        retryAfterSec: ec?.retryAfterSec ?? null,
+        nextRetryText: ec?.nextRetryText || null,
+        resetTimeZh: null,
+        isError: true,
+        isOverflow: false
+      };
+    }
+
+    if (kind === 'auth_error') {
+      return {
+        kind: 'auth_error',
+        badgeText: t('diag.auth.badge'),
+        amountText: t('diag.auth.amount'),
+        keyBadgeText: t('diag.auth.keyBadge'),
+        pillClass: 'key-pill pill-danger',
+        diagTone: 'danger',
+        hoverExtra: t('diag.auth.hover'),
+        tipTitle: t('diag.auth.tipTitle'),
+        tipPct: t('diag.auth.tipPct'),
+        tipDetail: t('diag.auth.tipDetail'),
+        statusText: t('diag.auth.status'),
+        keyTakeaway: t('diag.auth.takeaway'),
+        suggestion: ec?.suggestion || null,
+        retryAfterSec: null,
+        nextRetryText: null,
+        resetTimeZh: null,
+        isError: true,
+        isOverflow: false
+      };
+    }
+
+    if (kind === 'canceled') {
+      return {
+        kind: 'canceled',
+        badgeText: t('diag.cancel.badge'),
+        amountText: t('diag.cancel.amount'),
+        keyBadgeText: t('diag.cancel.badge'),
+        pillClass: 'key-pill pill-muted',
+        diagTone: 'muted',
+        hoverExtra: t('diag.cancel.hover'),
+        tipTitle: t('diag.cancel.tipTitle'),
+        tipPct: t('diag.cancel.tipPct'),
+        tipDetail: t('diag.cancel.tipDetail'),
+        statusText: t('diag.cancel.status'),
+        keyTakeaway: t('diag.cancel.takeaway'),
+        suggestion: null,
+        retryAfterSec: null,
+        nextRetryText: null,
+        resetTimeZh: null,
+        isError: false,
+        isOverflow: false
+      };
+    }
+
+    if (kind === 'network_or_unknown' || kind === 'network_error' || kind === 'service_unavailable' || kind === 'unknown' || d?.network || d?.error) {
+      if (subKind === 'network' || kind === 'network_error' || d?.network) {
+        const diagVal = cleanDiag || t('diag.net.defDiag');
+        return {
+          kind: 'network_or_unknown',
+          subKind: 'network',
+          badgeText: t('diag.net.badge'),
+          amountText: t('diag.net.amount'),
+          keyBadgeText: t('diag.net.amount'),
+          pillClass: 'key-pill pill-danger',
+          diagTone: 'danger',
+          hoverExtra: t('diag.net.hover'),
+          tipTitle: t('diag.net.tipTitle'),
+          tipPct: t('diag.net.tipPct'),
+          tipDetail: t('diag.net.tipDetail', { diag: diagVal }),
+          statusText: t('diag.net.status', { diag: diagVal }),
+          keyTakeaway: t('diag.net.takeaway', { diag: diagVal }),
+          suggestion: ec?.suggestion || null,
+          retryAfterSec: ec?.retryAfterSec ?? null,
+          nextRetryText: ec?.nextRetryText || null,
+          resetTimeZh: null,
+          isError: true,
+          isOverflow: false
+        };
+      }
+      if (subKind === 'service_unavailable' || kind === 'service_unavailable') {
+        return {
+          kind: 'network_or_unknown',
+          subKind: 'service_unavailable',
+          badgeText: t('diag.svc.badge'),
+          amountText: t('diag.svc.amount'),
+          keyBadgeText: t('diag.svc.amount'),
+          pillClass: 'key-pill pill-warn',
+          diagTone: 'warn',
+          hoverExtra: t('diag.svc.hover'),
+          tipTitle: t('diag.svc.tipTitle'),
+          tipPct: t('diag.svc.tipPct'),
+          tipDetail: t('diag.svc.tipDetail'),
+          statusText: t('diag.svc.status'),
+          keyTakeaway: t('diag.svc.takeaway'),
+          suggestion: ec?.suggestion || null,
+          retryAfterSec: ec?.retryAfterSec ?? null,
+          nextRetryText: ec?.nextRetryText || null,
+          resetTimeZh: null,
+          isError: true,
+          isOverflow: false
+        };
+      }
+      const diagVal = cleanDiag || String(d?.error || '');
+      return {
+        kind: 'network_or_unknown',
+        subKind: 'unknown',
+        badgeText: t('diag.unknown.badge'),
+        amountText: t('diag.unknown.amount'),
+        keyBadgeText: t('diag.unknown.keyBadge'),
+        pillClass: 'key-pill pill-danger',
+        diagTone: 'danger',
+        hoverExtra: t('diag.unknown.hover'),
+        tipTitle: t('diag.unknown.tipTitle'),
+        tipPct: t('diag.unknown.tipPct'),
+        tipDetail: t('diag.unknown.tipDetail', { diag: diagVal }),
+        statusText: t('diag.unknown.status', { diag: diagVal }),
+        keyTakeaway: t('diag.unknown.takeaway', { diag: diagVal }),
+        suggestion: ec?.suggestion || null,
+        retryAfterSec: ec?.retryAfterSec ?? null,
+        nextRetryText: ec?.nextRetryText || null,
+        resetTimeZh: null,
+        isError: true,
+        isOverflow: false
+      };
+    }
+
+    return {
+      kind: 'none',
+      badgeText: '',
+      amountText: '',
+      keyBadgeText: '',
+      pillClass: 'key-pill pill-good',
+      diagTone: 'muted',
+      hoverExtra: '',
+      tipTitle: '',
+      tipPct: '',
+      tipDetail: '',
+      statusText: '',
+      keyTakeaway: '',
+      suggestion: null,
+      retryAfterSec: null,
+      nextRetryText: null,
+      resetTimeZh: null,
+      isError: false,
+      isOverflow: false
+    };
+  }
+
+  function resolveCurrentSessionRuntimeStatus(nowMs = Date.now()) {
+    if (typeof evaluateSessionRuntimeStatus !== 'function') return null;
+    if (state.runtimeStatusOverrideForTest && typeof state.runtimeStatusOverrideForTest === 'object') {
+      return evaluateSessionRuntimeStatus(state.runtimeStatusOverrideForTest, currentPanelLanguage);
+    }
+    const d = state.latest || null;
+    const turnTiming = state.scan?.turnTiming || null;
+    const cascadeStatus = state.scan?.cascadeStatus || null;
+    const latestRec = typeof resolveLatestSessionCallRecord === 'function' ? resolveLatestSessionCallRecord() : null;
+    const isPendingHere = Boolean(state.livePendingRequest && state.route && state.livePendingRequest.cascadeId === state.route && state.livePendingRequest.stage === 'dispatched');
+    const pendingDispMs = isPendingHere ? Number(state.livePendingRequest.dispatchedAtMs || state.livePendingRequest.startedAtMs || 0) : 0;
+    const firstTokenWaitSec = isPendingHere && pendingDispMs > 0
+      ? Math.max(0, (nowMs - pendingDispMs) / 1000)
+      : (turnTiming?.inFlightTtftSec ?? null);
+
+    const latestIsFinal = Boolean(latestRec && latestRec.status === 'final');
+    const isStreamingActive = Boolean(
+      !latestIsFinal && (
+        (latestRec && latestRec.status === 'streaming')
+        || (state.liveSpeed && state.liveSpeed.routeId === state.route && state.liveSpeed.isActivelyStreaming)
+      )
+    );
+    const streamIdleSec = (isStreamingActive && state.liveSpeed && state.liveSpeed.routeId === state.route && state.liveSpeed.lastProgressAtMs > 0)
+      ? Math.max(0, (nowMs - state.liveSpeed.lastProgressAtMs) / 1000)
+      : null;
+
+    const isCanceledErr = Boolean(d?.status === 'canceled' || d?.errorClassification?.kind === 'canceled');
+    const isCompactingHere = Boolean(state.compacting && state.compacting.cascadeId === state.route);
+    return evaluateSessionRuntimeStatus({
+      lastError: d?.error || '',
+      errorClassification: d?.errorClassification || null,
+      isUserCanceled: isCanceledErr,
+      currentModel: d?.model || '',
+      cascadeModelConfigs: state.cascadeModelConfigs || state.scan?.cascadeModelConfigs || [],
+      isCompacting: isCompactingHere,
+      isStreaming: isStreamingActive,
+      streamIdleSec,
+      streamElapsedSec: latestRec?.streamingSec ?? d?.speed?.streamingSec ?? null,
+      isWaitingFirstToken: isPendingHere || Boolean(turnTiming?.isRunning && turnTiming?.inFlightTtftSec != null && !isStreamingActive && turnTiming?.activeToolStartMs == null),
+      firstTokenWaitSec,
+      turnTiming,
+      cascadeStatus,
+      nowMs
+    }, currentPanelLanguage);
+  }
+
+  function renderRuntimeDiagnosticsBanner(disp, runtimeStatus) {
+    const bar = el('ctx-runtime-diag-bar');
+    const badgeEl = el('ctx-runtime-diag-badge');
+    const titleEl = el('ctx-runtime-diag-title');
+    const retryEl = el('ctx-runtime-diag-retry');
+    const detailEl = el('ctx-runtime-diag-detail');
+    const hintEl = el('ctx-runtime-diag-hint');
+    const bSpeed = el('badge-speed');
+
+    state.lastRuntimeStatus = runtimeStatus || null;
+    const phase = runtimeStatus?.phase || 'idle';
+    if (bSpeed) {
+      if (phase && phase !== 'idle' && phase !== 'error') {
+        bSpeed.setAttribute?.('data-runtime-phase', phase);
+      } else {
+        bSpeed.removeAttribute?.('data-runtime-phase');
+      }
+      if (phase === 'suspected_stall' && runtimeStatus?.label) {
+        const stallTip = [runtimeStatus.label, runtimeStatus.detail, runtimeStatus.suggestion].filter(Boolean).join(' · ');
+        bSpeed.title = stallTip;
+        bSpeed.setAttribute?.('aria-label', stallTip);
+      }
+    }
+
+    if (!bar) return;
+
+    const hasError = Boolean(disp && disp.isError);
+    const hasActiveStage = Boolean(
+      runtimeStatus
+      && ['waiting_first_token', 'streaming', 'tool_running', 'waiting_approval', 'suspected_stall', 'retrying', 'reconnecting'].includes(phase)
+    );
+
+    if (!state.route || (!hasError && !hasActiveStage)) {
+      bar.hidden = true;
+      bar.setAttribute?.('data-diag-tone', 'muted');
+      bar.removeAttribute?.('data-diag-kind');
+      bar.removeAttribute?.('data-runtime-phase');
+      return;
+    }
+
+    bar.hidden = false;
+    if (hasError) {
+      const tone = disp.diagTone || 'danger';
+      bar.setAttribute?.('data-diag-tone', tone);
+      bar.setAttribute?.('data-diag-kind', disp.kind || 'network_or_unknown');
+      bar.setAttribute?.('data-runtime-phase', 'error');
+      if (badgeEl) {
+        badgeEl.className = disp.pillClass || 'key-pill pill-danger';
+        badgeEl.textContent = disp.badgeText || disp.keyBadgeText || '';
+      }
+      if (titleEl) titleEl.textContent = disp.amountText || disp.badgeText || '';
+      if (retryEl) {
+        if (disp.nextRetryText) {
+          retryEl.hidden = false;
+          retryEl.textContent = t('runtime.diag.nextRetry', { time: disp.nextRetryText });
+        } else if (disp.retryAfterSec > 0) {
+          retryEl.hidden = false;
+          retryEl.textContent = t('runtime.diag.retryIn', { sec: disp.retryAfterSec });
+        } else if (disp.resetTimeZh) {
+          retryEl.hidden = false;
+          retryEl.textContent = t('runtime.diag.resetAt', { time: disp.resetTimeZh });
+        } else {
+          retryEl.hidden = true;
+          retryEl.textContent = '';
+        }
+      }
+      if (detailEl) detailEl.textContent = disp.statusText || disp.tipDetail || '';
+      if (hintEl) {
+        const hintText = disp.suggestion || '';
+        hintEl.hidden = !hintText;
+        hintEl.textContent = hintText;
+      }
+      return;
+    }
+
+    const isStall = phase === 'suspected_stall';
+    const isWarn = isStall || runtimeStatus.state === 'slow';
+    bar.setAttribute?.('data-diag-tone', isWarn ? 'warn' : 'info');
+    bar.removeAttribute?.('data-diag-kind');
+    bar.setAttribute?.('data-runtime-phase', phase);
+    if (badgeEl) {
+      badgeEl.className = isWarn ? 'key-pill pill-warn' : 'key-pill pill-muted';
+      badgeEl.textContent = runtimeStatus.shortLabel || runtimeStatus.label || '';
+    }
+    if (titleEl) titleEl.textContent = runtimeStatus.label || '';
+    if (retryEl) {
+      if (runtimeStatus.nextRetryText) {
+        retryEl.hidden = false;
+        retryEl.textContent = t('runtime.diag.nextRetry', { time: runtimeStatus.nextRetryText });
+      } else if (runtimeStatus.retryAfterSec > 0) {
+        retryEl.hidden = false;
+        retryEl.textContent = t('runtime.diag.retryIn', { sec: runtimeStatus.retryAfterSec });
+      } else {
+        retryEl.hidden = true;
+        retryEl.textContent = '';
+      }
+    }
+    if (detailEl) detailEl.textContent = runtimeStatus.detail || '';
+    if (hintEl) {
+      const hintText = runtimeStatus.suggestion || (isStall ? t('runtime.diag.passiveNote') : '');
+      hintEl.hidden = !hintText;
+      hintEl.textContent = hintText;
+    }
+  }
+
   function updateRingAndBubble(d, session, pct, danger, stale, incomplete, dispArg, isCompactingNow) {
     const ringFill = el('ring-fill');
     const tipTitle = el('ctx-tip-title');
@@ -8637,7 +9059,7 @@
     // 2. 悬停信息气泡三层文案（标题 — 使用比例 — 用量与容量）
     if (!tipTitle || !tipPct || !tipDetail) return;
 
-    const disp = dispArg || resolveDisplayStatus(d, session);
+    const disp = dispArg || resolveDiagnosticsDisplayStatus(d, session);
     if (disp.isError || disp.kind === 'canceled') {
       tipTitle.textContent = disp.tipTitle;
       tipPct.textContent = disp.tipPct;
@@ -8800,7 +9222,7 @@
         error: d.error || ''
       };
     }
-    if (d.exceeded || d.network || d.error || ['failed', 'quota_exhausted', 'rate_limited', 'auth_error', 'service_unavailable'].includes(d.status)) {
+    if (d.exceeded || d.network || d.upstreamTimeout || d.error || ['failed', 'quota_exhausted', 'rate_limited', 'rate_limited_temp', 'upstream_stall_timeout', 'network_or_unknown', 'auth_error', 'service_unavailable'].includes(d.status)) {
       return {
         phase: 'failed',
         status: d.status || 'failed',
@@ -8892,6 +9314,7 @@
       emaTps = null;
     }
 
+    const nowMs = Date.now();
     const isActivelyStreaming = Boolean(
       !explicitFinal && (explicitStreaming || sp.phase === 'warming' || isGrowing)
     );
@@ -8901,7 +9324,8 @@
       prevOut: curOut,
       prevStreamSec: curStreamSec,
       emaTps,
-      isActivelyStreaming
+      isActivelyStreaming,
+      lastProgressAtMs: (!prev || isGrowing || !isActivelyStreaming) ? nowMs : (prev.lastProgressAtMs || nowMs)
     };
     return { isActivelyStreaming };
   }
@@ -9281,6 +9705,7 @@
       if (typeof evaluateGenerationExperience === 'function') {
         renderSpeedExperienceInPlace(evaluateGenerationExperience(resolveSpeedEvaluationInput(), currentPanelLanguage));
       }
+      renderRuntimeDiagnosticsBanner(resolveDiagnosticsDisplayStatus(state.latest, state.scan?.session), resolveCurrentSessionRuntimeStatus());
     };
     updateWaitOnly();
     stopLiveWaitTickTimer();
@@ -9928,6 +10353,7 @@
       el('amount').textContent = t('badge.noSession');
       setHoverExtra(t('badge.clickOpenCli'));
       syncSpeedBadgeText();
+      renderRuntimeDiagnosticsBanner(null, null);
       el('badge-tokens').title = t('badge.tokensTitle');
       syncContextModelSelectionFromState();
 
@@ -9940,7 +10366,7 @@
     renderSessionCost();
 
     const d = state.latest, session = state.scan?.session;
-    const disp = resolveDisplayStatus(d, session);
+    const disp = resolveDiagnosticsDisplayStatus(d, session);
     const stale = state.requestError || state.requestAt && Date.now() - state.requestAt > 20000;
     const incomplete = session?.unknownFiles > 0;
     const danger = disp.isError || d?.exceeded;
@@ -10050,6 +10476,7 @@
       }
       updateSpeedBadgeHoverTitle(state.lastSpeedEval || null, avgSpForRender);
     }
+    renderRuntimeDiagnosticsBanner(disp, resolveCurrentSessionRuntimeStatus());
 
     if (el('key-summary')) {
       const keyBar = el('key-bar-fill');
@@ -10255,7 +10682,7 @@
 
     const setElText = (id, val) => { const n = el(id); if (n) n.textContent = val; };
     setElText('model', d?.model?.startsWith('MODEL_PLACEHOLDER') ? t('tech.modelPlaceholder', { id: d.model }) : d?.model || t('tech.modelMissing'));
-    setElText('request-status', d?.exceeded ? t('tech.req.exceeded') : d?.network ? t('tech.req.network') : d?.error ? t('tech.req.failed') : isCompactingNow ? t('tech.req.compacting') : d?.compacted ? t('tech.req.compacted') : d?.status === 'reported' ? t('tech.req.reported') : d?.status === 'estimated' ? t('tech.req.estimated') : t('tech.req.waiting'));
+    setElText('request-status', d?.exceeded ? t('tech.req.exceeded') : d?.status === 'rate_limited_temp' ? t('tech.req.rateLimitedTemp') : (d?.upstreamTimeout || d?.status === 'upstream_stall_timeout') ? t('tech.req.upstreamTimeout') : d?.network ? t('tech.req.network') : d?.error ? t('tech.req.failed') : isCompactingNow ? t('tech.req.compacting') : d?.compacted ? t('tech.req.compacted') : d?.status === 'reported' ? t('tech.req.reported') : d?.status === 'estimated' ? t('tech.req.estimated') : t('tech.req.waiting'));
     setElText('actual', d?.actual != null ? token(d.actual) : d?.exceeded ? t('tech.actual.exceeded', { val: fmt(d.serviceLimit || 0) }) : d?.compacted ? t('tech.actual.compacted') : t('tech.actual.unknown'));
     if (d?.exceeded && !d.serviceLimit) setElText('actual', t('tech.actual.exceededNoLim'));
     setElText('estimate', d?.estimate ? t('tech.est.val', { val: fmt(d.estimate), note: d.exceeded ? t('tech.est.under') : (d.compacted ? t('tech.est.compacted') : t('tech.est.ref')) }) : t('tech.est.none'));
@@ -14267,6 +14694,28 @@
       }
       return null;
     },
+    setRuntimeStatusInputForTest: (mockInput) => {
+      state.runtimeStatusOverrideForTest = mockInput || null;
+      const rt = resolveCurrentSessionRuntimeStatus();
+      renderRuntimeDiagnosticsBanner(resolveDiagnosticsDisplayStatus(state.latest, state.scan?.session), rt);
+      return rt;
+    },
+    getRuntimeDiagnosticsStateForTest: () => ({
+      hidden: Boolean(el('ctx-runtime-diag-bar')?.hidden),
+      tone: el('ctx-runtime-diag-bar')?.getAttribute?.('data-diag-tone') || null,
+      kind: el('ctx-runtime-diag-bar')?.getAttribute?.('data-diag-kind') || null,
+      phase: el('ctx-runtime-diag-bar')?.getAttribute?.('data-runtime-phase') || null,
+      badgeText: el('ctx-runtime-diag-badge')?.textContent || '',
+      titleText: el('ctx-runtime-diag-title')?.textContent || '',
+      retryText: el('ctx-runtime-diag-retry')?.textContent || '',
+      retryHidden: Boolean(el('ctx-runtime-diag-retry')?.hidden),
+      detailText: el('ctx-runtime-diag-detail')?.textContent || '',
+      hintText: el('ctx-runtime-diag-hint')?.textContent || '',
+      hintHidden: Boolean(el('ctx-runtime-diag-hint')?.hidden),
+      speedRuntimePhase: el('badge-speed')?.getAttribute?.('data-runtime-phase') || null,
+      speedTitle: el('badge-speed')?.title || '',
+      lastRuntimeStatus: state.lastRuntimeStatus
+    }),
     formatReqSpeedForTest: (rec) => formatReqSpeed(rec),
     resolveReqSpeedDisplayForTest: (rec) => resolveReqSpeedDisplayInfo(rec),
     resolveRequestedModelForTest: (rec) => formatReqRequestedModel(rec, formatReqActualModel(rec)),

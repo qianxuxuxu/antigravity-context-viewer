@@ -127,6 +127,17 @@
     <!-- 主视图：当前会话上下文与费用（静态双卡 + 路由顾问，无拖拽网格噪音） -->
     <div id="pane-ctx-session" class="ctx-tab-pane" role="tabpanel">
       <div class="ctx-static-stack">
+        <!-- 极薄运行时与异常诊断提示条（空闲正常时隐藏，零多余弹窗噪音） -->
+        <section id="ctx-runtime-diag-bar" class="ctx-runtime-diag-bar" hidden aria-live="polite" data-diag-tone="muted">
+          <div class="ctx-runtime-diag-hdr">
+            <span id="ctx-runtime-diag-badge" class="key-pill pill-muted"></span>
+            <span id="ctx-runtime-diag-title" class="ctx-runtime-diag-title"></span>
+            <span id="ctx-runtime-diag-retry" class="ctx-runtime-diag-retry" hidden></span>
+          </div>
+          <div id="ctx-runtime-diag-detail" class="ctx-runtime-diag-detail"></div>
+          <div id="ctx-runtime-diag-hint" class="ctx-runtime-diag-hint" hidden></div>
+        </section>
+
         <!-- 卡片 1: 核心 KPI 与费用 -->
         <section class="ctx-widget-card ctx-static-card" data-widget-id="overview-kpi">
           <div class="ctx-widget-body ctx-cockpit-unified-card">

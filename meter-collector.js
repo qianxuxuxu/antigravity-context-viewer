@@ -1399,6 +1399,7 @@ async function collect(origin, id, options = {}) {
             errorClassification: fromStep.errorClassification,
             exceeded: fromStep.exceeded,
             network: fromStep.network,
+            upstreamTimeout: fromStep.upstreamTimeout,
             serviceLimit: fromStep.serviceLimit || latest?.serviceLimit || null,
             status: fromStep.status,
             actual: fromStep.exceeded ? null : (latest?.actual ?? null),

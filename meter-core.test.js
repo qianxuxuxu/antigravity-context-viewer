@@ -70,11 +70,11 @@ test('failed upload with 127117 estimate overrides a previous successful retry a
   const s = summarize(d);
   assert.equal(s.exceeded, true); assert.equal(s.actual, null); assert.equal(s.estimate, 127117); assert.equal(s.serviceLimit, 1048576); assert.equal(s.percent, null); assert.equal(s.status, 'exceeded');
 });
-test('Go timeout error "context deadline exceeded" is classified as network, not context overflow', () => {
+test('Go timeout error "context deadline exceeded" is classified as upstream_stall_timeout, not context overflow', () => {
   const d = entry({ inputTokens: 9000 });
   d.chatModel.retryInfos = [{ usage: { inputTokens: 9000 } }, { error: 'request failed: stream idle timeout (5m0s): context deadline exceeded', usage: { model: 'gemini' } }];
   const s = summarize(d);
-  assert.equal(s.exceeded, false); assert.equal(s.network, true); assert.equal(s.status, 'network'); assert.equal(s.serviceLimit, null);
+  assert.equal(s.exceeded, false); assert.equal(s.network, false); assert.equal(s.upstreamTimeout, true); assert.equal(s.status, 'upstream_stall_timeout'); assert.equal(s.errorClassification.kind, 'upstream_stall_timeout'); assert.equal(s.serviceLimit, null);
 });
 test('gateway EOF ("Post ...: EOF") is network, not context overflow', () => {
   const d = entry({ inputTokens: 9000 });
@@ -1026,7 +1026,7 @@ test('exhausted model quota does not leak into isolated model pools with remaini
   assert.notEqual(sFlash.errorClassification.kind, 'quota_exhausted');
 });
 
-test('network errors are not misclassified as quota exhaustion even when remaining quota is low', () => {
+test('upstream stream idle timeout is not misclassified as quota exhaustion even when remaining quota is low', () => {
   const cascadeConfigs = [
     { modelId: 'gemini-4-argon-high', label: 'Gemini 4 Argon (High)', quotaInfo: { remainingFraction: 0.0104, resetTime: '2026-11-15T14:29:07Z' } }
   ];
@@ -1041,13 +1041,14 @@ test('network errors are not misclassified as quota exhaustion even when remaini
     previousValidContext: { used: 538000, actual: 538000, budget: 983040 }
   });
 
-  // 必须严格判定为网络错误，绝不编造成额度耗尽！
+  // 必须严格判定为上游响应超时，绝不编造成额度耗尽或武断归咎本地代理！
   assert.equal(s.exceeded, false);
-  assert.equal(s.network, true);
-  assert.equal(s.status, 'network');
-  assert.equal(s.errorClassification.kind, 'network_error');
-  assert.equal(s.errorClassification.badgeText, '网络');
-  assert.match(s.errorClassification.detail, /超时|网络/);
+  assert.equal(s.network, false);
+  assert.equal(s.upstreamTimeout, true);
+  assert.equal(s.status, 'upstream_stall_timeout');
+  assert.equal(s.errorClassification.kind, 'upstream_stall_timeout');
+  assert.equal(s.errorClassification.badgeText, '上游超时');
+  assert.match(s.errorClassification.detail, /上游|超时/);
 
   // 上下文容量与错误状态解耦：有效用量与预算得到保留，绝不置为 null 或 0
   assert.equal(s.budget, 983040);
@@ -1055,15 +1056,16 @@ test('network errors are not misclassified as quota exhaustion even when remaini
 });
 
 test('rate limits with retry-after are distinguished from long-term quota exhaustion', () => {
-  // A: 触发请求频率限制（含 retry-after 25s）
+  // A: 触发临时请求频率限制（含 retry-after 25s）
   const rateLimitEntry = entry({ inputTokens: 2000 });
   rateLimitEntry.chatModel.retryInfos = [{ error: 'HTTP 429 Too Many Requests: Rate limit exceeded, retry in 25s', usage: { model: 'gemini' } }];
   const sRate = summarize(rateLimitEntry, { currentModel: 'Gemini 3.8 Flash' });
-  assert.equal(sRate.status, 'rate_limited');
-  assert.equal(sRate.errorClassification.kind, 'rate_limited');
-  assert.equal(sRate.errorClassification.badgeText, '限流');
+  assert.equal(sRate.status, 'rate_limited_temp');
+  assert.equal(sRate.errorClassification.kind, 'rate_limited_temp');
+  assert.equal(sRate.errorClassification.badgeText, '临时限流');
   assert.equal(sRate.errorClassification.retryAfterSec, 25);
   assert.match(sRate.errorClassification.detail, /25/);
+  assert.match(sRate.errorClassification.detail, /非额度耗尽/);
 
   // B: 长期配额耗尽
   const quotaEntry = entry({ inputTokens: 2000 });
@@ -1097,7 +1099,8 @@ test('explicit quota error dominates subsequent connection timeout during retrie
     { error: 'request failed: context deadline exceeded', usage: { model: 'gemini' } }
   ];
   const s = summarize(d, { currentModel: 'Gemini 4 Argon' });
-  assert.equal(s.network, true);
+  assert.equal(s.upstreamTimeout, true);
+  assert.equal(s.status, 'upstream_stall_timeout');
   const combinedClass = classifyRequestError(
     d.chatModel.retryInfos.map(r => r.error).join(' | '),
     { currentModel: 'Gemini 4 Argon' }
@@ -1106,7 +1109,7 @@ test('explicit quota error dominates subsequent connection timeout during retrie
   assert.equal(combinedClass.badgeText, '额度耗尽');
 });
 
-test('unrecognized server errors are marked unknown with sanitized diagnostic info', () => {
+test('unrecognized server errors are marked network_or_unknown with sanitized diagnostic info', () => {
   const d = entry({ inputTokens: 4000 });
   d.chatModel.retryInfos = [
     { error: 'Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent": unexpected status 500: unknown internal error id 98124', usage: { model: 'gemini' } }
@@ -1114,7 +1117,8 @@ test('unrecognized server errors are marked unknown with sanitized diagnostic in
   const s = summarize(d, { currentModel: 'Gemini 4 Argon' });
   assert.equal(s.exceeded, false);
   assert.equal(s.network, false);
-  assert.equal(s.errorClassification.kind, 'unknown');
+  assert.equal(s.errorClassification.kind, 'network_or_unknown');
+  assert.equal(s.errorClassification.subKind, 'unknown');
   assert.equal(s.errorClassification.badgeText, '待确认');
   assert.equal(s.errorClassification.title, '原因待确认');
   assert.match(s.errorClassification.diagnostic, /<API>/);
@@ -1146,8 +1150,8 @@ test('plain Go cancellations are recognized without attributing them to the user
     assert.equal(result.exceeded, false);
     assert.equal(result.network, false);
   }
-  assert.equal(classifyRequestError('context deadline exceeded').kind, 'network_error');
-  assert.equal(classifyRequestError('unexpected internal error').kind, 'unknown');
+  assert.equal(classifyRequestError('context deadline exceeded').kind, 'upstream_stall_timeout');
+  assert.equal(classifyRequestError('unexpected internal error').kind, 'network_or_unknown');
 });
 
 test('cancelled requests are not relabeled exhausted from quota snapshot alone', () => {
