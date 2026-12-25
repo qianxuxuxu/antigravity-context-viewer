@@ -19,12 +19,21 @@ const mandatoryRuntimeModules = [
   'meter-core.js',
   'meter-collector.js',
   'meter-storage.js',
-  'meter-rehydrate.js'
+  'meter-rehydrate.js',
+  'meter-config-health.js'
+];
+const mandatoryLiveCliFiles = [
+  'meter-pdf-guard.js',
+  'scripts/pdf_slice_guard.py'
 ];
 for (const file of mandatoryRuntimeModules) {
   if (!required.includes(file)) throw new Error('Missing mandatory runtime module in install additions. ' + file);
   if (!common.includes(file)) throw new Error('Missing mandatory runtime module in release manifest. ' + file);
   if (!liveRuntime.includes(file)) throw new Error('Missing mandatory runtime module in LIVE_RUNTIME_FILES. ' + file);
+}
+for (const file of mandatoryLiveCliFiles) {
+  if (!common.includes(file)) throw new Error('Missing live/CLI module in release manifest. ' + file);
+  if (!liveRuntime.includes(file)) throw new Error('Missing live/CLI module in LIVE_RUNTIME_FILES. ' + file);
 }
 for (const file of required) {
   if (!common.includes(file)) throw new Error('Missing installer dependency in release manifest. ' + file);

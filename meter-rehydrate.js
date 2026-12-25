@@ -1322,19 +1322,32 @@ function getPythonEmbedDownloadUrl(arch = process.arch) {
   return `https://www.python.org/ftp/python/${DEFAULT_WIN_PYTHON_VERSION}/python-${DEFAULT_WIN_PYTHON_VERSION}-embed-${suffix}.zip`;
 }
 
+function isAllowedPythonDownloadUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'https:') return false;
+    const host = u.hostname.toLowerCase();
+    return host === 'python.org' || host.endsWith('.python.org');
+  } catch {
+    return false;
+  }
+}
+
 async function downloadPythonZipAsync(urlStr, destZipPath, options = {}) {
   if (typeof options._downloadFile === 'function') {
     await options._downloadFile(urlStr, destZipPath, options);
     return;
   }
-  const http = require('http');
   const https = require('https');
   const timeoutMs = Number(options.timeoutMs) || 30000;
   const maxBytes = 64 * 1024 * 1024;
   const fetchOnce = (targetUrl) => new Promise((resolve, reject) => {
+    if (!isAllowedPythonDownloadUrl(targetUrl)) {
+      reject(new Error(`拒绝不受信任的 Python 下载地址: ${targetUrl}`));
+      return;
+    }
     const u = new URL(targetUrl);
-    const mod = u.protocol === 'http:' ? http : https;
-    const req = mod.request(u, {
+    const req = https.request(u, {
       method: 'GET',
       timeout: timeoutMs,
       headers: {
@@ -1365,9 +1378,16 @@ async function downloadPythonZipAsync(urlStr, destZipPath, options = {}) {
 
   let currentUrl = urlStr;
   for (let hop = 0; hop <= 3; hop++) {
+    if (!isAllowedPythonDownloadUrl(currentUrl)) {
+      throw new Error(`拒绝不受信任的 Python 下载跳转地址: ${currentUrl}`);
+    }
     const res = await fetchOnce(currentUrl);
     if (res.status >= 300 && res.status < 400 && res.headers?.location && hop < 3) {
-      currentUrl = new URL(res.headers.location, currentUrl).toString();
+      const nextUrl = new URL(res.headers.location, currentUrl).toString();
+      if (!isAllowedPythonDownloadUrl(nextUrl)) {
+        throw new Error(`拒绝不受信任的 Python 重定向目标: ${nextUrl}`);
+      }
+      currentUrl = nextUrl;
       continue;
     }
     if (res.status < 200 || res.status >= 300) {

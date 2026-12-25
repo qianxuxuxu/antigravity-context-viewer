@@ -174,6 +174,8 @@
         const oldestKey = entriesMap.keys().next().value;
         if (oldestKey === undefined) break;
         entriesMap.delete(oldestKey);
+        scrollerByRoute.delete(oldestKey);
+        lastScrollEventAtByRoute.delete(oldestKey);
       }
     }
 
@@ -1328,20 +1330,30 @@
             const now = nowFn();
             const active = currentRoute || getActiveRoute();
             const activeKey = normalizeRouteKey(active);
+            // pointerdown 与兼容 mousedown 成对触发时去重，防止前者取消未完成恢复后后者落盘半加载态
+            if (e?.type === 'mousedown' && now - lastSidebarSaveAt < 80) {
+              return;
+            }
+            lastSidebarSaveAt = now;
             if (activeRestore) {
               // 尚未恢复完成就点击侧栏切走：标记该路由在接下来的 onRouteChange 中禁止再做离开保存，保护旧记录
               skipNextLeaveSaveRouteKey = activeRestore.routeKey;
               cancelActiveRestore('sidebar_nav');
               return;
             }
-            if (!(e?.type === 'mousedown' && now - lastSidebarSaveAt < 50)) {
-              lastSidebarSaveAt = now;
-              if (activeKey && saveRouteNow(active)) {
-                lastPreNavSave = { routeKey: activeKey, at: now };
-              }
+            if (activeKey && saveRouteNow(active)) {
+              lastPreNavSave = { routeKey: activeKey, at: now };
             }
             return;
           }
+        } catch { }
+      }
+
+      // 点击输入框/可编辑区域不视为用户滚动意图，也不应打断正在进行的滚动恢复
+      if (isEditableTarget(target)) return;
+      if (typeof target?.closest === 'function') {
+        try {
+          if (target.closest('[data-testid="agent-input-box"]')) return;
         } catch { }
       }
 
@@ -1464,6 +1476,11 @@
       if (lastPreNavSave.routeKey === prevKey) {
         lastPreNavSave = { routeKey: '', at: 0 };
       }
+      // 离开会话后释放旧滚动容器引用，避免持有已卸载 DOM 节点
+      if (prevKey && prevKey !== nextKey && !(meta && meta.sameScreenSwitch)) {
+        scrollerByRoute.delete(prevKey);
+        lastScrollEventAtByRoute.delete(prevKey);
+      }
 
       if (activeRestore) {
         cancelActiveRestore('route_changed');
@@ -1494,6 +1511,8 @@
         cancelActiveRestore('disabled');
         clearAllDebounceTimers();
         pendingLiveByRoute.clear();
+        scrollerByRoute.clear();
+        lastScrollEventAtByRoute.clear();
         unbindListeners();
       } else if (!disposed) {
         bindListeners();
@@ -1505,6 +1524,8 @@
       ensureLoaded();
       entriesMap.clear();
       pendingLiveByRoute.clear();
+      scrollerByRoute.clear();
+      lastScrollEventAtByRoute.clear();
       clearAllDebounceTimers();
       if (storage && typeof storage.removeItem === 'function') {
         try { storage.removeItem(STORAGE_KEY); } catch { }

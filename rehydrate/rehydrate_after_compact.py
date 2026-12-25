@@ -86,10 +86,11 @@ SECRET_RES = (
     (re.compile(r"\bAIza[0-9A-Za-z\-_]{20,}\b"), "[REDACTED_GCP_KEY]"),
     (re.compile(r"\bxox[baprs]-[0-9A-Za-z\-]{10,}\b"), "[REDACTED_SLACK_TOKEN]"),
     (re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b"), "[REDACTED_JWT]"),
+    (re.compile(r"""(?i)([?&](?:access_token|refresh_token|id_token|api[_-]?key|apikey|token|secret|key|auth|sig|signature)=)(?!\[REDACTED)([^&#\s"'<>]{6,})"""), r"\1[REDACTED]"),
     (re.compile(r"""(?i)(["']?\b(?:[A-Za-z0-9_.-]*?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|password|passwd)|token|secret)\b["']?\s*(?<![=!<>])[:=](?!=)\s*)(["'])(?!\[REDACTED)([^"'\r\n]{6,})\2"""), r"\1\2[REDACTED]\2"),
 )
 UNQUOTED_KV_RE = re.compile(
-    r"""(?im)(\b(?:[A-Za-z0-9_.-]*?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|password|passwd)|[A-Za-z0-9_.-]+[_.-](?:key|token|secret))\s*(?<![=!<>])[:=](?!=)\s*|^(?:export\s+)?(?:token|secret)\s*(?<![=!<>])[:=](?!=)\s*)(?!\[REDACTED)([^\s"',;}{()\[\]\r\n]{6,})"""
+    r"""(?im)(\b(?:[A-Za-z0-9_.-]*?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|password|passwd)|[A-Za-z0-9_.-]+[_.-](?:key|token|secret))\s*(?<![=!<>])[:=](?!=)\s*|(?:^|[\s,(;{])(?:export\s+)?(?:token|secret)\s*(?<![=!<>])[:=](?!=)\s*)(?!\[REDACTED)([^\s"',;}{()\[\]\r\n]{6,})"""
 )
 SKIP_UNQUOTED_VALS = frozenset({"true", "false", "null", "none", "undefined", "string", "number", "boolean", "required", "optional"})
 CODE_DECL_RE = re.compile(r"^\s*(?:const|let|var|val|final|def|fn|func|return)\b")
@@ -1196,6 +1197,17 @@ def _check_workspace_path_allowed(raw: str, roots: list[Path]) -> tuple[Path | N
     return rp, rel
 
 
+def _workspace_hash_key(rp: Path, rel: Path, roots: list[Path]) -> str:
+    root = next((r for r in roots if rp != r and rp.is_relative_to(r)), None)
+    root_str = str(root) if root is not None else ""
+    rel_str = rel.as_posix()
+    if sys.platform == "win32":
+        root_str = root_str.lower()
+        rel_str = rel_str.lower()
+    root_tag = hashlib.sha256(root_str.encode("utf-8", "replace")).hexdigest()[:12] if root_str else "default"
+    return f"{root_tag}:{rel_str}"
+
+
 def _snapshot_recent_file_hashes(recent_touched: list[tuple[int, str, str]], payload: dict, state: dict, deadline: float) -> bool:
     """Opportunistically capture current SHA-256 of workspace files modified in newly scanned steps."""
     if not recent_touched:
@@ -1215,8 +1227,8 @@ def _snapshot_recent_file_hashes(recent_touched: list[tuple[int, str, str]], pay
         rp, rel = _check_workspace_path_allowed(raw_p, roots)
         if rp is None or rel is None or not _is_reg_nosym(rp):
             continue
-        rel_key = rel.as_posix()
-        prev = known.get(rel_key) if isinstance(known.get(rel_key), dict) else {}
+        hash_key = _workspace_hash_key(rp, rel, roots)
+        prev = known.get(hash_key) if isinstance(known.get(hash_key), dict) else {}
         if _strict_int(prev.get("step")) and prev["step"] >= step_idx:
             continue
         try:
@@ -1227,7 +1239,7 @@ def _snapshot_recent_file_hashes(recent_touched: list[tuple[int, str, str]], pay
             if len(buf) > 2 * 1024 * 1024 or b"\x00" in buf:
                 continue
             sha = hashlib.sha256(buf).hexdigest()
-            known[rel_key] = {"sha256": sha, "step": step_idx, "updated_at": now_s}
+            known[hash_key] = {"sha256": sha, "step": step_idx, "updated_at": now_s}
             changed = True
         except Exception:
             continue
@@ -1246,7 +1258,7 @@ def _audit_workspace_files(segments: list[dict], payload: dict, state: dict, red
         if isinstance(k, str) and isinstance(v, str) and v.strip():
             payload_hashes[k.replace("\\", "/").lower()] = v.strip().lower()
 
-    # Aggregate latest confirmed operation per canonical file path
+    # Aggregate latest confirmed operation per canonical (workspace_root, rel_path) key
     latest_mod_op: dict[str, dict] = {}
     latest_read_op: dict[str, dict] = {}
     mod_order: list[str] = []
@@ -1259,11 +1271,13 @@ def _audit_workspace_files(segments: list[dict], payload: dict, state: dict, red
             if rp is None or rel is None:
                 continue
             rel_key = rel.as_posix()
+            hash_key = _workspace_hash_key(rp, rel, roots)
             if fop["kind"] == "mod":
-                prev = latest_mod_op.get(rel_key)
+                prev = latest_mod_op.get(hash_key)
                 merged = {
                     "rp": rp,
                     "rel": rel_key,
+                    "hash_key": hash_key,
                     "step": fop["step"],
                     "tool": fop["tool"],
                     "recorded_sha256": fop.get("recorded_sha256") or (prev.get("recorded_sha256") if prev else ""),
@@ -1271,12 +1285,13 @@ def _audit_workspace_files(segments: list[dict], payload: dict, state: dict, red
                     "expected_sha_lf": fop.get("expected_sha_lf", ""),
                     "replacements": list(fop.get("replacements") or []),
                 }
-                latest_mod_op[rel_key] = merged
-                mod_order.append(rel_key)
+                latest_mod_op[hash_key] = merged
+                mod_order.append(hash_key)
             else:
-                latest_read_op[rel_key] = {
+                latest_read_op[hash_key] = {
                     "rp": rp,
                     "rel": rel_key,
+                    "hash_key": hash_key,
                     "step": fop["step"],
                     "tool": fop["tool"],
                     "recorded_sha256": fop.get("recorded_sha256") or "",
@@ -1284,7 +1299,7 @@ def _audit_workspace_files(segments: list[dict], payload: dict, state: dict, red
                     "expected_sha_lf": "",
                     "replacements": [],
                 }
-                read_order.append(rel_key)
+                read_order.append(hash_key)
 
     specs: list[tuple[str, str]] = []
     mods_legacy: list[tuple[str, str]] = []
@@ -1295,18 +1310,21 @@ def _audit_workspace_files(segments: list[dict], payload: dict, state: dict, red
     seen_audit: set[str] = set()
     now_s = _now_iso()
 
-    def audit_one(rel_key: str, op: dict, is_mod: bool) -> None:
-        if rel_key in seen_audit or time.monotonic() > deadline:
+    def audit_one(hash_key: str, op: dict, is_mod: bool) -> None:
+        if hash_key in seen_audit or time.monotonic() > deadline:
             return
-        seen_audit.add(rel_key)
+        seen_audit.add(hash_key)
         rp: Path = op["rp"]
+        rel_key = op["rel"]
         rel_l = rel_key.lower()
         abs_l = str(rp).replace("\\", "/").lower()
-        known_rec = known_hashes.get(rel_key) if isinstance(known_hashes.get(rel_key), dict) else None
+        known_rec = known_hashes.get(hash_key) if isinstance(known_hashes.get(hash_key), dict) else None
+        if known_rec is None and isinstance(known_hashes.get(rel_key), dict):
+            known_rec = known_hashes.get(rel_key)
         explicit_sha = (
             op.get("recorded_sha256")
-            or payload_hashes.get(rel_l, "")
             or payload_hashes.get(abs_l, "")
+            or payload_hashes.get(rel_l, "")
         )
 
         if not rp.exists():
@@ -1344,7 +1362,7 @@ def _audit_workspace_files(segments: list[dict], payload: dict, state: dict, red
 
         ext_reason = ""
         expected_sha = ""
-        last_mod_step = latest_mod_op[rel_key]["step"] if rel_key in latest_mod_op else -1
+        last_mod_step = latest_mod_op[hash_key]["step"] if hash_key in latest_mod_op else -1
 
         if explicit_sha and explicit_sha not in (cur_sha, cur_lf_sha):
             ext_reason = "recorded_hash_mismatch"
@@ -1385,7 +1403,7 @@ def _audit_workspace_files(segments: list[dict], payload: dict, state: dict, red
             return
 
         # Intact file
-        updated_known_hashes[rel_key] = {
+        updated_known_hashes[hash_key] = {
             "sha256": cur_sha,
             "step": max(op["step"], known_rec.get("step", -1) if known_rec and _strict_int(known_rec.get("step")) else -1),
             "updated_at": now_s,
@@ -1406,10 +1424,10 @@ def _audit_workspace_files(segments: list[dict], payload: dict, state: dict, red
         if len(dst) < 3:
             dst.append((rel_key, _redact(txt) if redact else txt))
 
-    for rel_key in reversed(mod_order):
-        audit_one(rel_key, latest_mod_op[rel_key], True)
-    for rel_key in reversed(read_order):
-        audit_one(rel_key, latest_read_op[rel_key], False)
+    for hk in reversed(mod_order):
+        audit_one(hk, latest_mod_op[hk], True)
+    for hk in reversed(read_order):
+        audit_one(hk, latest_read_op[hk], False)
 
     # Sort external alerts first inside modified_records for high visibility
     modified_records.sort(key=lambda r: (0 if r["status"] != "intact" else 1, -r["step"]))
@@ -1812,6 +1830,7 @@ def _is_covered_by_official_summary(item_text: str, summary_ctx: dict, strict: b
     norm_core = _normalize_match_text(core_text)
     if len(norm_core) < 6:
         return False
+    core_lower = core_text.lower()
 
     # Every salient anchor (file path, port/number, identifier) must be present in summary
     anchors = _extract_anchors(core_text)
@@ -1819,26 +1838,56 @@ def _is_covered_by_official_summary(item_text: str, summary_ctx: dict, strict: b
         if anc not in summary_ctx["raw_lower"]:
             return False
 
-    # Polarity guard for strict sections (constraints & corrections)
+    item_toks = _tokenize_semantic(core_text)
+    if not item_toks:
+        return False
+
+    best_line_idx = -1
+    best_line_ratio = 0.0
+    for idx, lt in enumerate(summary_ctx["line_tokens"]):
+        if not lt:
+            continue
+        r = len(item_toks & lt) / len(item_toks)
+        if r > best_line_ratio:
+            best_line_ratio = r
+            best_line_idx = idx
+
+    best_line_lower = summary_ctx["lines_lower"][best_line_idx] if best_line_idx >= 0 else ""
+    best_line_norm = summary_ctx["lines_norm"][best_line_idx] if best_line_idx >= 0 else ""
+
+    # Bidirectional polarity + ordered numeric-sequence guard for strict sections (constraints & corrections)
     if strict:
-        neg_words = ("不要", "严禁", "禁止", "不能", "不得", "不再", "取消", "放弃", "never", "do not", "don't", "must not", "no longer")
-        item_has_neg = any(w in core_text.lower() for w in neg_words)
-        if item_has_neg and not any(w in summary_ctx["raw_lower"] for w in neg_words):
+        neg_words = (
+            "不要", "严禁", "禁止", "不能", "不得", "不再", "不允许", "不许", "禁用", "关闭",
+            "取消", "放弃", "别", "never", "do not", "don't", "must not", "cannot", "can't",
+            "no longer", "forbid", "disable", "disallow", "prohibit",
+        )
+        if best_line_idx < 0:
             return False
+        item_has_neg = any(w in core_lower for w in neg_words)
+        line_has_neg = any(w in best_line_lower for w in neg_words)
+        if item_has_neg != line_has_neg:
+            return False
+        # Require ordered numeric sequence match (e.g. "8080 -> 9090" must NOT be deduped by "9090 -> 8080")
+        item_nums = re.findall(r"\b\d+(?:\.\d+)?\b", core_lower)
+        if len(item_nums) >= 2:
+            line_nums = re.findall(r"\b\d+(?:\.\d+)?\b", best_line_lower)
+            it_i = 0
+            for ln_num in line_nums:
+                if ln_num == item_nums[it_i]:
+                    it_i += 1
+                    if it_i == len(item_nums):
+                        break
+            if it_i < len(item_nums):
+                return False
+        if len(norm_core) >= 8 and norm_core in best_line_norm:
+            return True
+        return best_line_ratio >= 0.80
 
     if len(norm_core) >= 8 and norm_core in summary_ctx["norm"]:
         return True
 
-    item_toks = _tokenize_semantic(core_text)
-    if not item_toks:
-        return False
     ratio_full = len(item_toks & summary_ctx["tokens"]) / len(item_toks)
-    best_line_ratio = max(
-        (len(item_toks & lt) / len(item_toks) for lt in summary_ctx["line_tokens"] if lt),
-        default=0.0,
-    )
-    if strict:
-        return ratio_full >= 0.85 or best_line_ratio >= 0.80
     return ratio_full >= 0.72 or best_line_ratio >= 0.65
 
 
@@ -1852,6 +1901,9 @@ def _dedup_ledger_against_summary(ledger: dict, official_summary: str) -> tuple[
         "raw_lower": clean_sum.lower(),
         "norm": _normalize_match_text(clean_sum),
         "tokens": _tokenize_semantic(clean_sum),
+        "lines": sum_lines,
+        "lines_lower": [ln.lower() for ln in sum_lines],
+        "lines_norm": [_normalize_match_text(ln) for ln in sum_lines],
         "line_tokens": [_tokenize_semantic(ln) for ln in sum_lines],
     }
 
@@ -2418,7 +2470,7 @@ def _run(emit, deadline: float) -> None:
             _save_state(state_path, sb)
         return emit({})
 
-    # 3. `sent` state handling (`sent -> confirmed` or dedup or bounded resend on failed turn)
+    # 3. `sent` state handling (`sent -> confirmed` or dedup or bounded resend on failed/stale turn)
     if state.get("checkpoint_state") == "sent" and state.get("sent_cp_token") == tok:
         confirmed = bool(scan.get("confirmed_sent"))
         if not confirmed and _is_reg_nosym(full_path):
@@ -2426,12 +2478,21 @@ def _run(emit, deadline: float) -> None:
         if confirmed:
             return finish_confirmed("confirmed_in_transcript")
         if scan.get("post_sent_planner_done"):
-            return finish_confirmed("confirmed_post_checkpoint_turn")
+            return finish_confirmed("assumed_confirmed_post_checkpoint_turn")
 
-        sent_off = state.get("sent_offset", -1)
         sent_max = state.get("sent_max_step", -1)
-        progressed = (scan["offset"] > sent_off) or (scan["max_step"] > sent_max)
-        if not progressed:
+        sent_timeout_sec = _env_float("AGY_REHYDRATE_SENT_TIMEOUT_SEC", 120.0, 5.0, 3600.0)
+        sent_stale = False
+        raw_sent_at = state.get("sent_at")
+        if isinstance(raw_sent_at, str) and raw_sent_at.strip():
+            try:
+                sent_dt = datetime.fromisoformat(raw_sent_at.replace("Z", "+00:00"))
+                if (datetime.now(timezone.utc) - sent_dt).total_seconds() >= sent_timeout_sec:
+                    sent_stale = True
+            except Exception:
+                pass
+        step_progressed = scan["max_step"] > sent_max
+        if not step_progressed and not sent_stale:
             obs = _make_observability(
                 prev_obs, mode=mode, cid=cid, cp_step=cp, cp_at=cp_at,
                 cp_state="sent", skip_reason="awaiting_confirmation", failure_reason=None,
@@ -2442,7 +2503,7 @@ def _run(emit, deadline: float) -> None:
             _save_telemetry(obs)
             return emit({})
 
-        # Transcript progressed without confirmation or DONE planner response (e.g. turn canceled/errored)
+        # New step progressed without confirmation/DONE planner response, or sent state went stale beyond timeout
         sent_attempts = state.get("sent_attempts", 1) if _strict_int(state.get("sent_attempts")) else 1
         if sent_attempts >= max_send_retries:
             sb["checkpoint_state"] = "failed"

@@ -623,7 +623,15 @@ async function install(options = {}) {
       }
       const obsoleteI18nDir = path.join(staging, 'dist', 'i18n');
       if (fs.existsSync(obsoleteI18nDir)) {
-        try { fs.rmSync(obsoleteI18nDir, { recursive: true, force: true }); } catch { }
+        for (const f of ['zh-CN.json', 'i18n-runtime.js']) {
+          const fp = path.join(obsoleteI18nDir, f);
+          if (fs.existsSync(fp)) {
+            try { fs.unlinkSync(fp); } catch { }
+          }
+        }
+        try {
+          if (fs.readdirSync(obsoleteI18nDir).length === 0) fs.rmdirSync(obsoleteI18nDir);
+        } catch { }
       }
 
       // 拷贝 Post-Compact Rehydration 恢复 Hook 脚本至 ASAR 内部，确保客户端面板可直接离线部署与校验
@@ -846,7 +854,7 @@ function getWatchBundleBuildId(baseDir = null) {
   try {
     const root = baseDir || __dirname;
     const h = crypto.createHash('sha256');
-    for (const f of ['meter-core.js', 'meter-renderer.js', 'live-host.js', 'host-recovery.js', 'meter-collector.js', 'meter-storage.js', 'meter-rehydrate.js', 'macos-binary-utils.js', 'local-api.js', 'modules-config.js', 'asar-engine.js', 'package.json']) {
+    for (const f of ['meter-core.js', 'meter-renderer.js', 'live-host.js', 'host-recovery.js', 'meter-collector.js', 'meter-storage.js', 'meter-rehydrate.js', 'meter-config-health.js', 'meter-pdf-guard.js', 'rehydrate/rehydrate_after_compact.py', 'scripts/pdf_slice_guard.py', 'macos-binary-utils.js', 'local-api.js', 'modules-config.js', 'asar-engine.js', 'package.json']) {
       const p = path.join(root, f);
       if (fs.existsSync(p)) h.update(f + ':').update(fs.readFileSync(p));
     }

@@ -1067,7 +1067,8 @@
     const remainingFraction = quotaSnap.remainingFraction;
     const hasQuotaRemaining = remainingFraction !== null && remainingFraction > 0.0001;
     const isQuotaDepletedSnapshot = remainingFraction !== null && remainingFraction <= 0.0001;
-    const isPerMinuteOrConcurrencyQuota = /(?:per\s*minute|per\s*second|\brpm\b|\bqpm\b|\btpm\b|requests?\s*per\s*(?:min|sec)|concurrent|concurrency|burst|rate\s*limit|too\s*many\s*requests|throttl)/i.test(error);
+    // 仅将明确的分钟/秒级速率或并发限制归入短窗口限流，避免 HTTP 429 通用短语（Too Many Requests / Rate limit）误否决真实周/日/月额度耗尽
+    const isPerMinuteOrConcurrencyQuota = /(?:per\s*minute|per\s*second|\brpm\b|\bqpm\b|\btpm\b|requests?\s*per\s*(?:min|sec)|tokens?\s*per\s*(?:min|sec)|concurrent|concurrency|burst|short[- ]?term\s+rate\s*limit)/i.test(error);
     const hasShortRetryAfter = retryMeta.retryAfterSec !== null && retryMeta.retryAfterSec >= 0 && retryMeta.retryAfterSec <= 300;
     const hasOfficialLongResetInError = Boolean(
       errorResetIso
@@ -1114,9 +1115,9 @@
     };
 
     // 组合重试日志中，若已出现明确官方长期额度耗尽文案：
-    // - 带官方重置时间（>=10m 或未来 ISO 时间戳）且非短 Retry-After -> 直接判定 quota_exhausted；
-    // - 不带官方重置时间（如周/月配额指标名）且快照无明确余量 -> 判定 quota_exhausted（优先于后续连接超时）。
-    if (hasExplicitQuotaDepletionText && !hasShortRetryAfter && (hasOfficialLongResetInError || !hasQuotaRemaining)) {
+    // - 带官方重置时间（>=10m 或未来 ISO 时间戳）-> 直接判定 quota_exhausted（即使响应同时带通用 429 或短 Retry-After）；
+    // - 不带官方重置时间（如周/月配额指标名）且非短 Retry-After 且快照无明确余量 -> 判定 quota_exhausted（优先于后续连接超时）。
+    if (hasExplicitQuotaDepletionText && (hasOfficialLongResetInError || (!hasShortRetryAfter && !hasQuotaRemaining))) {
       return buildQuotaExhaustedResult(hasOfficialLongResetInError ? 'quota_official_reset' : 'quota_explicit');
     }
 
@@ -3955,25 +3956,43 @@
       ? reqDate.slice(0, 10)
       : getTodayLocalDateStr();
 
-    // 历史优惠分段（如 Carbon 2026-11-30 前 $2/$10、3.8 Flash 2026-12-31 前 $0.75/$3.75）优先保留内置分段价，不被现行单点在线价倒灌覆盖
-    if (builtinRules && builtinRules.length) {
-      const promoMatches = builtinRules.filter((r) => {
-        if (!r || !r.isPromoSegment || !r.effectiveTo) return false;
-        if (effDate > r.effectiveTo) return false;
-        if (r.effectiveFrom && effDate < r.effectiveFrom) return false;
-        return true;
-      });
-      if (promoMatches.length) return promoMatches;
-    }
-
-    // 现行日期：在线同步目录 (models.dev / LiteLLM) 优先于内置静态价；若在线目录缺缓存读写单价则定向回填内置同期字段
-    if (dynamicRules && dynamicRules.length) {
-      if (!builtinRules || !builtinRules.length) return dynamicRules;
-      const builtinActive = builtinRules.find((r) => {
+    const builtinMatched = (builtinRules && builtinRules.length)
+      ? builtinRules.filter((r) => {
+        if (!r) return false;
         if (r.effectiveTo && effDate > r.effectiveTo) return false;
         if (r.effectiveFrom && effDate < r.effectiveFrom) return false;
         return true;
-      }) || builtinRules[0];
+      })
+      : [];
+
+    // 历史优惠分段（如 Carbon 2026-11-30 前 $2/$10、3.8 Flash 2026-12-31 前 $0.75/$3.75）优先保留内置分段价，不被现行单点在线价倒灌覆盖
+    if (builtinMatched.length) {
+      const promoMatches = builtinMatched.filter((r) => Boolean(r.isPromoSegment && r.effectiveTo));
+      if (promoMatches.length) return promoMatches;
+    }
+
+    // 现行日期：在线同步目录 (models.dev / LiteLLM) 优先于内置静态价；
+    // 但若在线目录为无日期区间的单点快照且跨越了内置已知调价边界（同步日早于新分段生效日，或同步日晚于历史分段截止日），优先采用内置对应日期分段防错价
+    if (dynamicRules && dynamicRules.length) {
+      if (!builtinRules || !builtinRules.length) return dynamicRules;
+      const dynamicHasDateBounds = dynamicRules.some((r) => r && (r.effectiveFrom || r.effectiveTo));
+      if (!dynamicHasDateBounds && builtinMatched.length) {
+        let syncDate = null;
+        if (DYNAMIC_PRICING_META?.fetchedAtMs > 0) {
+          syncDate = formatLocalDateStr(new Date(DYNAMIC_PRICING_META.fetchedAtMs));
+        } else if (typeof DYNAMIC_PRICING_META?.updatedAt === 'string' && DYNAMIC_PRICING_META.updatedAt.trim()) {
+          const dt = new Date(DYNAMIC_PRICING_META.updatedAt);
+          if (!Number.isNaN(dt.getTime())) syncDate = formatLocalDateStr(dt);
+          else if (/^\d{4}-\d{2}-\d{2}/.test(DYNAMIC_PRICING_META.updatedAt)) syncDate = DYNAMIC_PRICING_META.updatedAt.slice(0, 10);
+        }
+        const catalogDate = syncDate || getTodayLocalDateStr();
+        const crossesFutureTransition = builtinMatched.every((r) => Boolean(r.effectiveFrom && catalogDate < r.effectiveFrom));
+        const crossesPastTransition = builtinMatched.every((r) => Boolean(r.effectiveTo && catalogDate > r.effectiveTo));
+        if (crossesFutureTransition || crossesPastTransition) {
+          return builtinMatched;
+        }
+      }
+      const builtinActive = builtinMatched[0] || builtinRules[0];
       return dynamicRules.map((dr) => {
         const copy = { ...dr };
         if ((copy.cacheReadPerMillion == null || copy.cacheReadPerMillion === 0) && builtinActive?.cacheReadPerMillion > 0 && copy.inputPerMillion === builtinActive.inputPerMillion) {
@@ -5072,10 +5091,57 @@
     'rate_limited', 'rate_limited_temp', 'quota_exhausted', 'auth_error', 'service_unavailable', 'aborted'
   ]);
 
+  function hasMeaningfulErrorValue(err) {
+    if (!err) return false;
+    if (typeof err === 'string') {
+      const s = err.trim();
+      if (!s) return false;
+      if (/^(?:ok|none|null|undefined|\{\}|\[\])$/i.test(s)) return false;
+      return true;
+    }
+    if (typeof err === 'number') return Number.isFinite(err) && err !== 0;
+    if (typeof err === 'boolean') return err === true;
+    if (typeof err === 'object') {
+      if (Array.isArray(err)) return err.some(hasMeaningfulErrorValue);
+      const keys = Object.keys(err);
+      if (!keys.length) return false;
+      const msg = String(err.message ?? err.errorMessage ?? err.detail ?? err.reason ?? (typeof err.error === 'string' ? err.error : '')).trim();
+      const codeRaw = err.code ?? err.statusCode ?? err.grpcCode ?? err.status;
+      const codeStr = codeRaw != null ? String(codeRaw).trim().toUpperCase() : '';
+      const isOkCode = codeRaw === 0 || codeStr === '0' || codeStr === 'OK' || codeStr === 'SUCCESS';
+      if (msg && !/^(?:ok|none|success)$/i.test(msg)) return true;
+      if (err.error && typeof err.error === 'object' && hasMeaningfulErrorValue(err.error)) return true;
+      if (codeRaw != null && !isOkCode && codeStr !== '') return true;
+      if (err.ok === false || err.failed === true) return true;
+      return false;
+    }
+    return false;
+  }
+
+  function formatErrorValueToText(err, maxLen = 500) {
+    if (!hasMeaningfulErrorValue(err)) return '';
+    let text = '';
+    if (typeof err === 'string') {
+      text = err.trim();
+    } else if (typeof err === 'object') {
+      const parts = [];
+      const code = err.code ?? err.statusCode ?? err.grpcCode ?? err.status;
+      const msg = err.message ?? err.errorMessage ?? err.detail ?? err.reason
+        ?? (typeof err.error === 'string' ? err.error : (err.error && typeof err.error === 'object' ? formatErrorValueToText(err.error, maxLen) : ''));
+      if (code != null && String(code).trim() && !/^(?:0|ok|success)$/i.test(String(code).trim())) {
+        parts.push(String(code).trim());
+      }
+      if (msg && String(msg).trim()) parts.push(String(msg).trim());
+      text = parts.length ? parts.join(': ') : (() => { try { return JSON.stringify(err); } catch { return ''; } })();
+    } else {
+      text = String(err).trim();
+    }
+    return maxLen > 0 && text.length > maxLen ? text.slice(0, maxLen) : text;
+  }
+
   function isFailedOrCanceledCall(call) {
     if (!call || typeof call !== 'object') return false;
-    if (typeof call.error === 'string' && call.error.trim().length > 0) return true;
-    if (call.error && typeof call.error === 'object') return true;
+    if (hasMeaningfulErrorValue(call.error)) return true;
     const out = String(call.outcomeStatus || '').trim().toLowerCase();
     if (out && FAILED_OUTCOME_STATUSES.has(out)) return true;
     const st = String(call.status || '').trim().toLowerCase();
@@ -5164,10 +5230,15 @@
     const totalPrompt = input + cacheWrite + cache;
 
     let matchedTier = null;
+    const dateEligibleRules = tierRules.filter((rule) => {
+      if (!rule) return false;
+      if (rule.effectiveTo && reqDate > rule.effectiveTo) return false;
+      if (rule.effectiveFrom && reqDate < rule.effectiveFrom) return false;
+      return true;
+    });
+    const candidateRules = dateEligibleRules.length ? dateEligibleRules : tierRules;
 
-    for (const rule of tierRules) {
-      if (rule.effectiveTo && reqDate > rule.effectiveTo) continue;
-      if (rule.effectiveFrom && reqDate < rule.effectiveFrom) continue;
+    for (const rule of candidateRules) {
       if (rule.maxPromptTokens && totalPrompt > rule.maxPromptTokens) continue;
       if (rule.minPromptTokens && totalPrompt < rule.minPromptTokens) continue;
       matchedTier = rule;
@@ -5175,7 +5246,7 @@
     }
 
     if (!matchedTier) {
-      matchedTier = tierRules[0];
+      matchedTier = candidateRules[candidateRules.length - 1] || tierRules[0];
     }
 
     const cwRate5m = matchedTier.cacheWritePerMillion ?? matchedTier.inputPerMillion;
@@ -5298,6 +5369,10 @@
     let failedCallsCount = 0;
     let failedCostUSD = 0;
     let failedTokens = 0;
+    let failedInputTokens = 0;
+    let failedCacheWriteTokens = 0;
+    let failedCacheTokens = 0;
+    let failedOutputTokens = 0;
     let unpricedTokens = Number(extraUnpricedTokens) || 0;
     let pricedRequestsCount = 0;
     let unpricedRequestsCount = Number(extraUnpricedCount) || 0;
@@ -5316,6 +5391,10 @@
         const cwF = extractCacheWriteSplitTokens(req).cacheWrite;
         const capF = Math.max(0, Number(req?.cacheTokens ?? req?.cacheReadTokens ?? req?.cache_read_tokens ?? req?.cached ?? 0) || 0);
         const outF = Math.max(0, Number(req?.outputTokens ?? req?.output_tokens ?? req?.output ?? 0) || 0);
+        failedInputTokens += inpF;
+        failedCacheWriteTokens += cwF;
+        failedCacheTokens += capF;
+        failedOutputTokens += outF;
         failedTokens += (inpF + cwF + capF + outF);
         if (calc.isPriced && Number.isFinite(calc.costUSD)) {
           failedCostUSD += calc.costUSD;
@@ -5396,6 +5475,12 @@
       failedCallsCount,
       failedCostUSD: Number((Math.round((failedCostUSD + Number.EPSILON) * 10000) / 10000).toFixed(4)),
       failedTokens,
+      failedByCategory: {
+        inputTokens: failedInputTokens,
+        cacheWriteTokens: failedCacheWriteTokens,
+        cacheTokens: failedCacheTokens,
+        outputTokens: failedOutputTokens
+      },
       byCategory: {
         inputTokens: pricedInputTokens,
         cacheWriteTokens: pricedCacheWriteTokens,
@@ -5487,7 +5572,19 @@
     const totalTokens = input + cacheWrite + cached + output;
 
     const lastRetry = Array.isArray(cm.retryInfos) && cm.retryInfos.length ? cm.retryInfos[cm.retryInfos.length - 1] : null;
-    const rawError = String(lastRetry?.error || cm.error || row.error || '').trim();
+    const directError = formatErrorValueToText(cm.error) || formatErrorValueToText(row.error);
+    const rawRowStatus = String(row.status || cm.status || '').trim().toLowerCase();
+    const rawFinishReason = String(cm.finishReason || row.finishReason || '').trim();
+    const isExplicitCanceled = /(?:cancel|abort)/.test(rawRowStatus) || /(?:cancel|abort)/i.test(rawFinishReason);
+    const isExplicitFailedStatus = /(?:fail|error|timeout|timed_out|exceeded)/.test(rawRowStatus);
+    const hasSuccessCompletion = !directError && !isExplicitCanceled && !isExplicitFailedStatus && Boolean(
+      output > 0
+      || (rawFinishReason && !/(?:error|cancel|abort|unspecified|unknown)/i.test(rawFinishReason))
+      || /^(?:done|completed|final|success|succeeded|cascade_step_status_done|step_status_done)$/.test(rawRowStatus)
+      || row.done === true
+    );
+    // 仅在调用未成功完成时才回退读取历史 retryInfos 错误，防止重试后最终成功的调用被历史 429 误归零
+    const rawError = directError || (!hasSuccessCompletion ? formatErrorValueToText(lastRetry?.error) : '');
     const errorClassification = rawError
       ? classifyRequestError(rawError, {
         currentModel: modelLabelRaw || model,
@@ -5503,8 +5600,10 @@
     const callId = extractCallId(row, cascadeId, stepIndex ?? 0);
     if (!callId) return null;
 
-    // 完成状态管理：依据完成标记或耗时证据判定 final，流式中或只有部分文本时判定 streaming
+    // 完成状态管理：依据完成标记或耗时证据判定 final，流式中或只有部分文本时判定 streaming；显式取消/失败保留终态语义
     const hasExplicitFinish = Boolean(
+      isExplicitCanceled ||
+      isExplicitFailedStatus ||
       row.status === 'final' ||
       row.status === 'completed' ||
       cm.finishReason ||
@@ -5513,7 +5612,9 @@
       (cm.streamingDuration != null && cm.timeToFirstToken != null)
     );
     const hasUsage = totalTokens > 0;
-    const status = hasExplicitFinish || (hasUsage && !row.isStreaming && row.status !== 'streaming') ? 'final' : 'streaming';
+    const status = isExplicitCanceled
+      ? 'canceled'
+      : (hasExplicitFinish || (hasUsage && !row.isStreaming && row.status !== 'streaming') ? 'final' : 'streaming');
     const isEstimated = !hasUsage || output === 0;
 
     // 日期与时间戳：优先按真实创建时间转为本地日历日；RPC 缺失时间时显式标记 provisional 以便后续被权威时间校准覆盖
@@ -5563,7 +5664,7 @@
       ...(reqModelMeta.text ? { requestedModel: reqModelMeta.text } : {}),
       inputTokens: input,
       cacheWriteTokens: cacheWrite,
-      ...(cwSplit.cacheWrite1h > 0 ? { cacheWrite1hTokens: cwSplit.cacheWrite1h } : {}),
+      ...(cwSplit.cacheWrite1h > 0 ? { cacheWrite1hTokens: cwSplit.cacheWrite1h, cacheWrite5mTokens: cwSplit.cacheWrite5m } : {}),
       cacheTokens: cached,
       cacheReadTokens: cached,
       outputTokens: output,
@@ -5606,7 +5707,9 @@
       if (durationSecRaw !== null && durationSecRaw > 0) speedFields.durationSec = Number(durationSecRaw.toFixed(4));
     }
 
-    let outcomeStatus = status === 'streaming' ? 'streaming' : 'success';
+    let outcomeStatus = isExplicitCanceled
+      ? 'canceled'
+      : (isExplicitFailedStatus ? 'failed' : (status === 'streaming' ? 'streaming' : 'success'));
     if (rawError) {
       outcomeStatus = (errorClassification && errorClassification.kind && errorClassification.kind !== 'none')
         ? errorClassification.kind
@@ -5634,7 +5737,7 @@
       effort: productMeta.effort || undefined,
       inputTokens: input,
       ...(cacheWrite > 0 ? { cacheWriteTokens: cacheWrite, cacheCreationInputTokens: cacheWrite } : {}),
-      ...(cwSplit.cacheWrite1h > 0 ? { cacheWrite1hTokens: cwSplit.cacheWrite1h } : {}),
+      ...(cwSplit.cacheWrite1h > 0 ? { cacheWrite1hTokens: cwSplit.cacheWrite1h, cacheWrite5mTokens: cwSplit.cacheWrite5m } : {}),
       cacheTokens: cached,
       cacheReadTokens: cached,
       outputTokens: output,
@@ -5853,9 +5956,14 @@
       : null;
 
     let matchedTier = null;
-    for (const rule of tierRules) {
-      if (rule.effectiveTo && reqDate > rule.effectiveTo) continue;
-      if (rule.effectiveFrom && reqDate < rule.effectiveFrom) continue;
+    const dateEligibleRules = tierRules.filter((rule) => {
+      if (!rule) return false;
+      if (rule.effectiveTo && reqDate > rule.effectiveTo) return false;
+      if (rule.effectiveFrom && reqDate < rule.effectiveFrom) return false;
+      return true;
+    });
+    const candidateRules = dateEligibleRules.length ? dateEligibleRules : tierRules;
+    for (const rule of candidateRules) {
       if (singlePromptCheck !== null) {
         if (rule.maxPromptTokens && singlePromptCheck > rule.maxPromptTokens) continue;
         if (rule.minPromptTokens && singlePromptCheck < rule.minPromptTokens) continue;
@@ -5863,7 +5971,7 @@
       matchedTier = rule;
       break;
     }
-    if (!matchedTier) matchedTier = tierRules[0];
+    if (!matchedTier) matchedTier = candidateRules[candidateRules.length - 1] || tierRules[0];
 
     const cwRate5m = matchedTier.cacheWritePerMillion ?? matchedTier.inputPerMillion;
     const cwRate1h = matchedTier.cacheWrite1hPerMillion ?? cwRate5m;
@@ -5895,7 +6003,7 @@
       }
     }
 
-    // 混合模式：已识别按实际模型，仅未知部分按参考模型折算（精确按分类扣除残差）
+    // 混合模式：已识别按实际模型，仅未知部分按参考模型折算（精确按分类扣除已计价与失败调用 Token，防止 cacheWrite 或失败请求回流残差）
     let hybrid = null;
     if (options.mode === 'unpriced_only' || options.knownUsage) {
       const ku = options.knownUsage || {};
@@ -5904,11 +6012,21 @@
       const knownCache = Number(ku.cacheTokens ?? ku.cacheReadTokens ?? ku.byCategory?.cacheTokens ?? ku.cache ?? 0);
       const knownOut = Number(ku.outputTokens ?? ku.byCategory?.outputTokens ?? ku.output ?? 0);
       const knownCost = Number(ku.costUSD ?? ku.pricedCostUSD ?? 0);
+      const excl = ku.failedByCategory || options.excludedUsage || {};
+      const exclIn = Math.max(0, Number(excl.inputTokens || 0) || 0);
+      const exclCw = Math.max(0, Number(excl.cacheWriteTokens || 0) || 0);
+      const exclCap = Math.max(0, Number(excl.cacheTokens ?? excl.cacheReadTokens ?? 0) || 0);
+      const exclOut = Math.max(0, Number(excl.outputTokens || 0) || 0);
 
-      const residualIn = Math.max(0, input - knownIn);
-      const residualCacheWrite = Math.max(0, cacheWrite - knownCacheWrite);
-      const residualCache = Math.max(0, cache - knownCache);
-      const residualOut = Math.max(0, output - knownOut);
+      // 若外层未单列 cacheWriteTokens（旧口径将 input 与 cacheWrite 合并在 input 中），则扣减残差时一并扣除 knownCacheWrite 与 exclCw
+      const residualIn = cacheWrite > 0
+        ? Math.max(0, input - knownIn - exclIn)
+        : Math.max(0, input - knownIn - knownCacheWrite - exclIn - exclCw);
+      const residualCacheWrite = cacheWrite > 0
+        ? Math.max(0, cacheWrite - knownCacheWrite - exclCw)
+        : 0;
+      const residualCache = Math.max(0, cache - knownCache - exclCap);
+      const residualOut = Math.max(0, output - knownOut - exclOut);
 
       const resInCost = (residualIn * matchedTier.inputPerMillion) / 1000000;
       const resCacheWriteCost = (residualCacheWrite * cwRate5m) / 1000000;
@@ -7024,12 +7142,14 @@
 
     let grandTotalTokens = 0;
     let totalInputTokens = 0;
+    let totalCacheWriteTokens = 0;
     let totalOutputTokens = 0;
     let totalCacheTokens = 0;
     let todayTokens = 0;
     let monthTokens = 0;
     let yearTokens = 0;
     let currentMonthInput = 0;
+    let currentMonthCacheWrite = 0;
     let currentMonthOutput = 0;
     let currentMonthCache = 0;
     let activeDaysCount = 0;
@@ -7038,6 +7158,7 @@
       if (rec.total > 0) activeDaysCount++;
       grandTotalTokens += rec.total;
       totalInputTokens += rec.input;
+      totalCacheWriteTokens += Number(rec.cacheWrite) || 0;
       totalOutputTokens += rec.output;
       totalCacheTokens += rec.cache;
 
@@ -7045,6 +7166,7 @@
       if (k.startsWith(currentMonthPrefix)) {
         monthTokens += rec.total;
         currentMonthInput += rec.input;
+        currentMonthCacheWrite += Number(rec.cacheWrite) || 0;
         currentMonthOutput += rec.output;
         currentMonthCache += rec.cache;
       }
@@ -7140,15 +7262,19 @@
     if (!referenceCost || !referenceCost.all || !referenceCost.currentMonth) {
       const scopedCostAll = payload.costEstimateBySource?.[source] || (source === 'all' ? payload.costEstimate : null);
       const scopedCostMonth = payload.costEstimateCurrentMonthBySource?.[source] || (source === 'all' ? payload.costEstimateCurrentMonth : null);
+      const pureAllIn = totalCacheWriteTokens > 0 ? Math.max(0, totalInputTokens - totalCacheWriteTokens) : totalInputTokens;
+      const pureMonthIn = currentMonthCacheWrite > 0 ? Math.max(0, currentMonthInput - currentMonthCacheWrite) : currentMonthInput;
       const calcRefAll = calculateReferenceModelCost({
-        inputTokens: totalInputTokens,
+        inputTokens: pureAllIn,
+        cacheWriteTokens: totalCacheWriteTokens,
         outputTokens: totalOutputTokens,
         cacheTokens: totalCacheTokens,
         totalTokens: grandTotalTokens
       }, modelId, { pricingDate, mode: 'all', isAggregate: true });
 
       const calcRefMonth = calculateReferenceModelCost({
-        inputTokens: currentMonthInput,
+        inputTokens: pureMonthIn,
+        cacheWriteTokens: currentMonthCacheWrite,
         outputTokens: currentMonthOutput,
         cacheTokens: currentMonthCache,
         totalTokens: monthTokens
@@ -7156,7 +7282,8 @@
 
       const calcRefHybrid = scopedCostAll
         ? calculateReferenceModelCost({
-          inputTokens: totalInputTokens,
+          inputTokens: pureAllIn,
+          cacheWriteTokens: totalCacheWriteTokens,
           outputTokens: totalOutputTokens,
           cacheTokens: totalCacheTokens,
           totalTokens: grandTotalTokens
@@ -7164,13 +7291,18 @@
           pricingDate,
           mode: 'unpriced_only',
           isAggregate: true,
-          knownUsage: { byCategory: scopedCostAll.byCategory, costUSD: scopedCostAll.pricedCostUSD || 0 }
+          knownUsage: {
+            byCategory: scopedCostAll.byCategory,
+            failedByCategory: scopedCostAll.failedByCategory,
+            costUSD: scopedCostAll.pricedCostUSD || 0
+          }
         })
         : calcRefAll;
 
       const calcRefMonthHybrid = scopedCostMonth
         ? calculateReferenceModelCost({
-          inputTokens: currentMonthInput,
+          inputTokens: pureMonthIn,
+          cacheWriteTokens: currentMonthCacheWrite,
           outputTokens: currentMonthOutput,
           cacheTokens: currentMonthCache,
           totalTokens: monthTokens
@@ -7178,7 +7310,11 @@
           pricingDate,
           mode: 'unpriced_only',
           isAggregate: true,
-          knownUsage: { byCategory: scopedCostMonth.byCategory, costUSD: scopedCostMonth.pricedCostUSD || 0 }
+          knownUsage: {
+            byCategory: scopedCostMonth.byCategory,
+            failedByCategory: scopedCostMonth.failedByCategory,
+            costUSD: scopedCostMonth.pricedCostUSD || 0
+          }
         })
         : calcRefMonth;
 
@@ -8013,17 +8149,26 @@
     const pricingDate = options.pricingDate
       ? String(options.pricingDate).slice(0, 10)
       : (/^\d{4}-\d{2}-\d{2}$/.test(String(dateKey || '')) ? String(dateKey).slice(0, 10) : getTodayLocalDateStr());
-    const cacheKey = `${dateKey}:${modelKey}:${mode}:${pricingDate}:${dayRecord.input || 0}:${dayRecord.cacheWrite || 0}:${dayRecord.cache || 0}:${dayRecord.output || 0}:${dayRecord.total || 0}`;
+    const rawInp = Math.max(0, Number(dayRecord.input) || 0);
+    const cw = Math.max(0, Number(dayRecord.cacheWrite) || 0);
+    const cap = Math.max(0, Number(dayRecord.cache) || 0);
+    const out = Math.max(0, Number(dayRecord.output) || 0);
+    const rawTot = Math.max(0, Number(dayRecord.total) || 0);
+    // accumulateDayBucket/accumulateModelDayBucket 将 input 记为 pureInput + cacheWrite，需剥离 cw 防止重复计费
+    const inputExcludesCw = dayRecord.inputIncludesCacheWrite === false
+      || (cw > 0 && rawTot > 0 && (rawInp + cw + cap + out) <= rawTot);
+    const pureInp = (cw > 0 && !inputExcludesCw) ? Math.max(0, rawInp - cw) : rawInp;
+    const cacheKey = `${dateKey}:${modelKey}:${mode}:${pricingDate}:${pureInp}:${cw}:${cap}:${out}:${rawTot}`;
     if (_dailyCostCache.has(cacheKey)) {
       return _dailyCostCache.get(cacheKey);
     }
 
     const calc = calculateReferenceModelCost({
-      inputTokens: dayRecord.input || 0,
-      cacheWriteTokens: dayRecord.cacheWrite || 0,
-      cacheTokens: dayRecord.cache || 0,
-      outputTokens: dayRecord.output || 0,
-      totalTokens: dayRecord.total || 0
+      inputTokens: pureInp,
+      cacheWriteTokens: cw,
+      cacheTokens: cap,
+      outputTokens: out,
+      totalTokens: rawTot
     }, modelKey, {
       pricingDate,
       isAggregate: true,
@@ -10786,8 +10931,10 @@
       : (splitDisp.baseLabel || bucket.modelLabel || modelExactId || null);
     const effort = splitDisp.effort ? formatEffortLabel(splitDisp.effort) : null;
     const cacheStats = computeCacheReadStats(raw);
+    const cwSplit = extractCacheWriteSplitTokens(raw);
+    const effectiveCacheWrite = cacheStats.cacheWrite > 0 ? cacheStats.cacheWrite : cwSplit.cacheWrite;
 
-    const rawError = String(raw.error || '').trim();
+    const rawError = formatErrorValueToText(raw.error);
     const errorClassification = raw.errorClassification || (rawError
       ? classifyRequestError(rawError, {
         currentModel: modelLabel || raw.model || '',
@@ -10796,7 +10943,13 @@
       })
       : null);
 
-    let outcomeStatus = raw.outcomeStatus || (raw.status === 'streaming' ? 'streaming' : 'success');
+    const rawStatusLower = String(raw.status || '').trim().toLowerCase();
+    const normStatus = rawStatusLower === 'streaming'
+      ? 'streaming'
+      : (rawStatusLower === 'canceled' || rawStatusLower === 'cancelled' || rawStatusLower === 'aborted'
+        ? 'canceled'
+        : (rawStatusLower === 'failed' ? 'failed' : 'final'));
+    let outcomeStatus = raw.outcomeStatus || (normStatus === 'streaming' ? 'streaming' : (normStatus === 'canceled' ? 'canceled' : (normStatus === 'failed' ? 'failed' : 'success')));
     if (rawError && (!raw.outcomeStatus || raw.outcomeStatus === 'success')) {
       const k = errorClassification?.kind || 'failed';
       outcomeStatus = k === 'context_overflow'
@@ -10909,7 +11062,8 @@
       modelLabel,
       effort,
       inputTokens: cacheStats.hasInputCacheFields ? (cacheStats.rawInput ?? cacheStats.uncachedInput) : cacheStats.uncachedInput,
-      ...(cacheStats.cacheWrite > 0 ? { cacheWriteTokens: cacheStats.cacheWrite, cacheCreationInputTokens: cacheStats.cacheWrite } : {}),
+      ...(effectiveCacheWrite > 0 ? { cacheWriteTokens: effectiveCacheWrite, cacheCreationInputTokens: effectiveCacheWrite } : {}),
+      ...(cwSplit.cacheWrite1h > 0 ? { cacheWrite1hTokens: cwSplit.cacheWrite1h, cacheWrite5mTokens: cwSplit.cacheWrite5m } : {}),
       ...(cacheStats.hasInputCacheFields ? { uncachedInputTokens: cacheStats.uncachedInput } : {}),
       cacheReadTokens: cacheStats.cacheRead,
       totalInputTokens: cacheStats.totalInput,
@@ -10934,7 +11088,7 @@
       scoreRuleVersion: expScore.ruleVersion || ELV91_SCORE_RULE_VERSION,
       eScore: raw.eScore !== undefined ? raw.eScore : expScore.score,
       eGrade: raw.eGrade !== undefined ? raw.eGrade : expScore.grade,
-      status: raw.status === 'streaming' ? 'streaming' : 'final',
+      status: normStatus,
       outcomeStatus,
       ...(rawError ? { error: rawError, errorClassification } : {}),
       isEstimated: Boolean(raw.isEstimated),
@@ -13862,6 +14016,9 @@
     parseSpeedDateRange,
     MAX_SPEED_SAMPLES_PER_MODEL,
     calculateRequestApiCost,
+    extractCacheWriteSplitTokens,
+    hasMeaningfulErrorValue,
+    formatErrorValueToText,
     isFailedOrCanceledCall,
     summarizeSessionRequestCosts,
     summarizeSessionHybridCost,

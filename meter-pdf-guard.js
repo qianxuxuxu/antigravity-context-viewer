@@ -90,9 +90,7 @@ function isSlicedPdfPath(pdfPath) {
   const raw = String(pdfPath || '').trim();
   if (!raw) return false;
   const lowBase = path.basename(raw).toLowerCase();
-  if (lowBase.endsWith(SLICE_SUFFIX)) return true;
-  const parts = path.resolve(raw).toLowerCase().split(/[\\/]+/);
-  return parts.includes(SLICE_DIR_NAME);
+  return lowBase.endsWith(SLICE_SUFFIX);
 }
 
 function getDefaultSliceDir(options = {}) {
@@ -1005,6 +1003,27 @@ function getPdfGuardStatus(options = {}) {
   };
 }
 
+function isManagedPdfGuardScript(filePath, bundledSha = null) {
+  if (!filePath || isSymlinkPath(filePath) || !fs.existsSync(filePath)) return false;
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile()) return false;
+    const buf = fs.readFileSync(filePath);
+    if (bundledSha && sha256Buffer(buf) === bundledSha) return true;
+    const head = buf.slice(0, 4096).toString('utf8');
+    return head.includes('SLICE_SUFFIX = ".agslice.pdf"')
+      || head.includes('ag-pdf-guard-slices')
+      || head.includes('antigravity-context-viewer');
+  } catch {
+    return false;
+  }
+}
+
+function isManagedPdfGuardHookEntry(entry) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+  return Boolean(extractHookHandlerFromEntry(entry));
+}
+
 function enablePdfGuard(options = {}) {
   const configDir = resolveGeminiConfigDir(options);
   const hooksDir = path.join(configDir, 'hooks');
@@ -1014,6 +1033,20 @@ function enablePdfGuard(options = {}) {
   const hooksRead = readHooksJsonSafe(hooksJsonPath, [configDir, hooksDir, deployedScriptPath]);
   if (!hooksRead.valid) {
     return { ok: false, error: hooksRead.error, status: getPdfGuardStatus(options) };
+  }
+
+  // 所有权保护：不覆盖用户自建的同名非托管 Hook 或脚本
+  if (
+    hooksRead.exists
+    && Object.prototype.hasOwnProperty.call(hooksRead.data, HOOK_NAME)
+    && !isManagedPdfGuardHookEntry(hooksRead.data[HOOK_NAME])
+    && options.force !== true
+  ) {
+    return {
+      ok: false,
+      error: `hooks.json 中已存在非本插件托管的同名 Hook "${HOOK_NAME}"，已拒绝覆盖以保护用户自定义配置`,
+      status: getPdfGuardStatus(options)
+    };
   }
 
   const pyInfo = resolvePythonForPdfGuard(options);
@@ -1030,6 +1063,18 @@ function enablePdfGuard(options = {}) {
     return {
       ok: false,
       error: `未找到随包附带的 ${SCRIPT_FILENAME} 脚本文件`,
+      status: getPdfGuardStatus(options)
+    };
+  }
+
+  if (
+    fs.existsSync(deployedScriptPath)
+    && !isManagedPdfGuardScript(deployedScriptPath, bundled.sha256)
+    && options.force !== true
+  ) {
+    return {
+      ok: false,
+      error: `hooks 目录已存在非本插件托管的 ${SCRIPT_FILENAME}，已拒绝覆盖`,
       status: getPdfGuardStatus(options)
     };
   }
@@ -1095,6 +1140,13 @@ function disablePdfGuard(options = {}) {
   let changed = false;
 
   if (hooksRead.exists && Object.prototype.hasOwnProperty.call(hooksRead.data, HOOK_NAME)) {
+    if (!isManagedPdfGuardHookEntry(hooksRead.data[HOOK_NAME]) && options.force !== true) {
+      return {
+        ok: false,
+        error: `hooks.json 中 "${HOOK_NAME}" 非本插件托管，已拒绝修改或删除`,
+        status: getPdfGuardStatus(options)
+      };
+    }
     const hooksObj = { ...hooksRead.data };
     if (removeCompletely) {
       delete hooksObj[HOOK_NAME];
@@ -1110,12 +1162,15 @@ function disablePdfGuard(options = {}) {
   }
 
   if (removeCompletely && fs.existsSync(deployedScriptPath) && !isSymlinkPath(deployedScriptPath)) {
-    try {
-      if (fs.statSync(deployedScriptPath).isFile()) {
-        fs.unlinkSync(deployedScriptPath);
-        changed = true;
-      }
-    } catch {}
+    const bundled = resolveBundledPdfGuardScript(options);
+    if (isManagedPdfGuardScript(deployedScriptPath, bundled.sha256) || options.force === true) {
+      try {
+        if (fs.statSync(deployedScriptPath).isFile()) {
+          fs.unlinkSync(deployedScriptPath);
+          changed = true;
+        }
+      } catch {}
+    }
   }
 
   return {

@@ -394,18 +394,28 @@ function registerMeterIpcHandlers(ipcMain) {
   ipcMain.handle('context-meter:get-settings', async (event, options) => {
     const url = isLocalMainFrameSender(event);
     if (!url) throw new Error('仅允许本机主聊天窗口');
-    try { return getPluginSettings(options || {}); }
-    catch (e) { return { ok: false, error: e.message }; }
+    try {
+      const safeOpts = collector.stripRendererPathOverrides
+        ? collector.stripRendererPathOverrides(options)
+        : (options && typeof options === 'object' ? { email: options.email } : {});
+      return getPluginSettings(safeOpts);
+    } catch (e) { return { ok: false, error: e.message }; }
   });
 
   ipcMain.handle('context-meter:save-settings', async (event, payload) => {
     const url = isLocalMainFrameSender(event);
     if (!url) throw new Error('仅允许本机主聊天窗口');
-    try { return savePluginSettings(payload || {}); }
-    catch (e) { return { ok: false, error: e.message }; }
+    try {
+      const safePayload = collector.stripRendererPathOverrides
+        ? collector.stripRendererPathOverrides(payload)
+        : (payload && typeof payload === 'object' ? { ...payload, targetDir: undefined, agDir: undefined, stateDir: undefined } : {});
+      return savePluginSettings(safePayload);
+    } catch (e) { return { ok: false, error: e.message }; }
   });
 
   ipcMain.handle('context-meter:sync-overlay', async (event, options) => {
+    const url = isLocalMainFrameSender(event);
+    if (!url) throw new Error('仅允许本机主聊天窗口');
     try {
       const targetWin = resolveTargetWindow(event.sender);
       if (!targetWin || targetWin.isDestroyed?.()) return { ok: false };

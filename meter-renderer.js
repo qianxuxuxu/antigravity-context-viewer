@@ -15046,12 +15046,10 @@ function formatPeriodCalendarLabel(currentPeriod) {
     if (!prevId || !nextId || prevId === nextId || !prevLayout || !nextLayout) return false;
     const prevIds = new Set(prevLayout.targets.map(item => item.id.toLowerCase()));
     const nextIds = new Set(nextLayout.targets.map(item => item.id.toLowerCase()));
-    let shared = false;
-    for (const id of prevIds) {
-      if (nextIds.has(id)) { shared = true; break; }
-    }
-    return shared && (prevIds.has(prevId.toLowerCase()) || nextIds.has(prevId.toLowerCase()))
-      && (prevIds.has(nextId.toLowerCase()) || nextIds.has(nextId.toLowerCase()));
+    const p = prevId.toLowerCase();
+    const n = nextId.toLowerCase();
+    // 只有新旧会话在切换前后同时处于当前同屏挂载布局中（纯焦点切换，未卸载/新挂载），才跳过滚动恢复
+    return prevIds.has(p) && prevIds.has(n) && nextIds.has(p) && nextIds.has(n);
   }
 
   function getScopeTargetLabel(target, layout) {
@@ -22156,6 +22154,9 @@ function formatPeriodCalendarLabel(currentPeriod) {
     }
     if (payload.dynamicPricingCatalog && typeof setDynamicPricingCatalog === 'function') {
       setDynamicPricingCatalog(payload.dynamicPricingCatalog);
+      if (typeof setCustomPricingCatalog === 'function') {
+        setCustomPricingCatalog(payload.dynamicPricingCatalog.customModels || {});
+      }
     }
     if (Array.isArray(payload.recentRequestLogs)) {
       ANTIGRAVITY_TOKEN_DATA.recentRequestLogs = payload.recentRequestLogs;
@@ -25240,6 +25241,8 @@ var cumLockedKey = null;
         const oldestKey = entriesMap.keys().next().value;
         if (oldestKey === undefined) break;
         entriesMap.delete(oldestKey);
+        scrollerByRoute.delete(oldestKey);
+        lastScrollEventAtByRoute.delete(oldestKey);
       }
     }
 
@@ -26394,20 +26397,30 @@ var cumLockedKey = null;
             const now = nowFn();
             const active = currentRoute || getActiveRoute();
             const activeKey = normalizeRouteKey(active);
+            // pointerdown 与兼容 mousedown 成对触发时去重，防止前者取消未完成恢复后后者落盘半加载态
+            if (e?.type === 'mousedown' && now - lastSidebarSaveAt < 80) {
+              return;
+            }
+            lastSidebarSaveAt = now;
             if (activeRestore) {
               // 尚未恢复完成就点击侧栏切走：标记该路由在接下来的 onRouteChange 中禁止再做离开保存，保护旧记录
               skipNextLeaveSaveRouteKey = activeRestore.routeKey;
               cancelActiveRestore('sidebar_nav');
               return;
             }
-            if (!(e?.type === 'mousedown' && now - lastSidebarSaveAt < 50)) {
-              lastSidebarSaveAt = now;
-              if (activeKey && saveRouteNow(active)) {
-                lastPreNavSave = { routeKey: activeKey, at: now };
-              }
+            if (activeKey && saveRouteNow(active)) {
+              lastPreNavSave = { routeKey: activeKey, at: now };
             }
             return;
           }
+        } catch { }
+      }
+
+      // 点击输入框/可编辑区域不视为用户滚动意图，也不应打断正在进行的滚动恢复
+      if (isEditableTarget(target)) return;
+      if (typeof target?.closest === 'function') {
+        try {
+          if (target.closest('[data-testid="agent-input-box"]')) return;
         } catch { }
       }
 
@@ -26530,6 +26543,11 @@ var cumLockedKey = null;
       if (lastPreNavSave.routeKey === prevKey) {
         lastPreNavSave = { routeKey: '', at: 0 };
       }
+      // 离开会话后释放旧滚动容器引用，避免持有已卸载 DOM 节点
+      if (prevKey && prevKey !== nextKey && !(meta && meta.sameScreenSwitch)) {
+        scrollerByRoute.delete(prevKey);
+        lastScrollEventAtByRoute.delete(prevKey);
+      }
 
       if (activeRestore) {
         cancelActiveRestore('route_changed');
@@ -26560,6 +26578,8 @@ var cumLockedKey = null;
         cancelActiveRestore('disabled');
         clearAllDebounceTimers();
         pendingLiveByRoute.clear();
+        scrollerByRoute.clear();
+        lastScrollEventAtByRoute.clear();
         unbindListeners();
       } else if (!disposed) {
         bindListeners();
@@ -26571,6 +26591,8 @@ var cumLockedKey = null;
       ensureLoaded();
       entriesMap.clear();
       pendingLiveByRoute.clear();
+      scrollerByRoute.clear();
+      lastScrollEventAtByRoute.clear();
       clearAllDebounceTimers();
       if (storage && typeof storage.removeItem === 'function') {
         try { storage.removeItem(STORAGE_KEY); } catch { }
@@ -27342,7 +27364,9 @@ var cumLockedKey = null;
       : null;
     const dOut = prev ? (curOut - prev.prevOut) : 0;
     const dStream = (prev && curStreamSec != null && prev.prevStreamSec != null) ? (curStreamSec - prev.prevStreamSec) : 0;
-    const isGrowing = dOut > 0 || dStream > 0;
+    const hasOutputProgress = dOut > 0;
+    const hasStreamStarted = Boolean(prev && !(prev.prevStreamSec > 0) && curStreamSec != null && curStreamSec > 0);
+    const isGrowing = hasOutputProgress || dStream > 0;
 
     let emaTps = prev ? prev.emaTps : null;
     if (sp.phase === 'warming') {
@@ -27361,6 +27385,7 @@ var cumLockedKey = null;
     const isActivelyStreaming = Boolean(
       !explicitFinal && (explicitStreaming || sp.phase === 'warming' || isGrowing)
     );
+    // 仅当 outputTokens 真实增长（或首次进入流式阶段）时刷新进展时间戳，避免流停滞期间仅靠 streamingSec 计时刷新掩盖 suspected_stall
     state.liveSpeed = {
       routeId,
       callKey,
@@ -27368,7 +27393,7 @@ var cumLockedKey = null;
       prevStreamSec: curStreamSec,
       emaTps,
       isActivelyStreaming,
-      lastProgressAtMs: (!prev || isGrowing || !isActivelyStreaming) ? nowMs : (prev.lastProgressAtMs || nowMs)
+      lastProgressAtMs: (!prev || hasOutputProgress || hasStreamStarted || !isActivelyStreaming) ? nowMs : (prev.lastProgressAtMs || nowMs)
     };
     return { isActivelyStreaming };
   }
@@ -28893,7 +28918,11 @@ var cumLockedKey = null;
   const compareWatermarkUsage = (a, b) => {
     const totDiff = (a?.tot || 0) - (b?.tot || 0);
     if (totDiff !== 0) return totDiff;
-    return (a?.out || 0) - (b?.out || 0);
+    const outDiff = (a?.out || 0) - (b?.out || 0);
+    if (outDiff !== 0) return outDiff;
+    const cwDiff = (a?.cw || 0) - (b?.cw || 0);
+    if (cwDiff !== 0) return cwDiff;
+    return (a?.cw1h || 0) - (b?.cw1h || 0);
   };
 
   const canAdoptNextDate = (nextWm, prevWm) => {
@@ -28914,21 +28943,27 @@ var cumLockedKey = null;
     return nextWm.date < prevWm.date;
   };
 
-  const getFinalCallWatermark = call => ({
-    inp: call?.inputTokens || 0,
-    cap: call?.cacheTokens || 0,
-    tot: (call?.inputTokens || 0) + (call?.cacheTokens || 0) + (call?.outputTokens || 0),
-    out: call?.outputTokens || 0,
-    model: String(call?.model || '').trim(),
-    modelKey: String(call?.modelKey || '').trim(),
-    isPriced: Boolean(call?.isPriced),
-    costUSD: Number(call?.costUSD || 0),
-    date: resolveWatermarkDate(call),
-    createdAt: call?.created_at ? String(call.created_at) : '',
-    dateSource: call?.dateSource ? String(call.dateSource) : '',
-    dateRank: getDateRank(call),
-    sourceRevision: extractSourceRevision(call)
-  });
+  const getFinalCallWatermark = call => {
+    const cw = Math.max(0, Number(call?.cacheWriteTokens ?? call?.cacheCreationInputTokens ?? 0) || 0);
+    const cw1h = Math.max(0, Number(call?.cacheWrite1hTokens ?? call?.cacheCreation1hInputTokens ?? 0) || 0);
+    return {
+      inp: call?.inputTokens || 0,
+      cw,
+      cw1h,
+      cap: call?.cacheTokens || 0,
+      tot: (call?.inputTokens || 0) + cw + (call?.cacheTokens || 0) + (call?.outputTokens || 0),
+      out: call?.outputTokens || 0,
+      model: String(call?.model || '').trim(),
+      modelKey: String(call?.modelKey || '').trim(),
+      isPriced: Boolean(call?.isPriced),
+      costUSD: Number(call?.costUSD || 0),
+      date: resolveWatermarkDate(call),
+      createdAt: call?.created_at ? String(call.created_at) : '',
+      dateSource: call?.dateSource ? String(call.dateSource) : '',
+      dateRank: getDateRank(call),
+      sourceRevision: extractSourceRevision(call)
+    };
+  };
 
   function hasWatermarkProgressed(nextWm, prevWm) {
     if (!prevWm) return true;
@@ -28943,6 +28978,9 @@ var cumLockedKey = null;
     const usageRegressed = usageCmp < 0;
     const revCmp = compareSourceRevision(nextWm.sourceRevision, prevWm.sourceRevision);
     if (!usageRegressed && revCmp > 0) return true;
+    if (!usageRegressed && revCmp >= 0 && ((nextWm.cw || 0) !== (prevWm.cw || 0) || (nextWm.cw1h || 0) !== (prevWm.cw1h || 0))) {
+      return true;
+    }
     const takeNextDate = canAdoptNextDate(nextWm, prevWm);
     if (
       takeNextDate &&
@@ -28981,6 +29019,8 @@ var cumLockedKey = null;
     }
     return {
       inp: takeNextUsage ? (nextWm.inp ?? 0) : (prevWm.inp ?? 0),
+      cw: takeNextUsage ? (nextWm.cw ?? 0) : (prevWm.cw ?? 0),
+      cw1h: takeNextUsage ? (nextWm.cw1h ?? 0) : (prevWm.cw1h ?? 0),
       cap: takeNextUsage ? (nextWm.cap ?? 0) : (prevWm.cap ?? 0),
       tot: takeNextUsage ? nextWm.tot : prevWm.tot,
       out: takeNextUsage ? nextWm.out : prevWm.out,
@@ -29006,6 +29046,22 @@ var cumLockedKey = null;
     const takePrevUsage = usageCmp < 0 || (usageCmp === 0 && revCmp < 0);
     if (takePrevUsage) {
       merged.inputTokens = prevCall.inputTokens;
+      if (prevWm.cw > 0) {
+        merged.cacheWriteTokens = prevWm.cw;
+        merged.cacheCreationInputTokens = prevWm.cw;
+        if (prevWm.cw1h > 0) {
+          merged.cacheWrite1hTokens = prevWm.cw1h;
+          if (prevCall.cacheWrite5mTokens != null) merged.cacheWrite5mTokens = prevCall.cacheWrite5mTokens;
+        } else {
+          delete merged.cacheWrite1hTokens;
+          delete merged.cacheWrite5mTokens;
+        }
+      } else {
+        delete merged.cacheWriteTokens;
+        delete merged.cacheCreationInputTokens;
+        delete merged.cacheWrite1hTokens;
+        delete merged.cacheWrite5mTokens;
+      }
       merged.cacheTokens = prevCall.cacheTokens;
       merged.cacheReadTokens = prevCall.cacheReadTokens;
       merged.outputTokens = prevCall.outputTokens;
@@ -32583,7 +32639,7 @@ var cumLockedKey = null;
   }
 
   globalThis.__AGContextMeter = {
-    buildId: 'ff6154457292fd33',
+    buildId: 'f49567cf6ac6ca54',
     version: METER_RENDERER_VERSION,
     ensureAlive: () => { if (state.disposed) return false; ensureHostDocked(); render(); return true; },
     theme: () => resolveTheme(),

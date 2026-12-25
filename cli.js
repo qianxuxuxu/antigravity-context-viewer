@@ -2012,9 +2012,15 @@ function extractCliPositionalArg(args = [], expectedCmd = null) {
 /**
  * 严格解析 CLI 参数：遇到 --help / -h 或任何未知命令/未知参数时立即返回帮助状态与非 0 退出码，绝不回落至 install 写盘或热注入。
  */
+const CLI_INSTALL_ONLY_FLAGS = new Set([
+  '--path', '--backup', '--port', '--state-dir',
+  '--force', '--in-place', '--force-mac-asar', '--disk-only', '--silent'
+]);
+
 function parseCliArgs(args = []) {
   let cmd = null;
   let positionalExtraCount = 0;
+  let sawNonInstallFlag = false;
 
   for (let i = 0; i < args.length; i++) {
     const a = String(args[i] ?? '');
@@ -2022,6 +2028,7 @@ function parseCliArgs(args = []) {
       return { cmd: 'help', showHelp: true, exitCode: 1, reason: 'help', unknownArg: null };
     }
     if (a.startsWith('-')) {
+      if (!CLI_INSTALL_ONLY_FLAGS.has(a)) sawNonInstallFlag = true;
       if (CLI_VALUE_FLAGS.has(a)) {
         if (i + 1 >= args.length) {
           return { cmd: 'unknown', showHelp: true, exitCode: 1, reason: 'missing_value', unknownArg: a };
@@ -2047,6 +2054,10 @@ function parseCliArgs(args = []) {
       continue;
     }
     return { cmd: 'unknown', showHelp: true, exitCode: 1, reason: 'unexpected_arg', unknownArg: a };
+  }
+
+  if (!cmd && sawNonInstallFlag) {
+    return { cmd: 'unknown', showHelp: true, exitCode: 1, reason: 'missing_command', unknownArg: args[0] || null };
   }
 
   return { cmd: cmd || 'install', showHelp: false, exitCode: 0, reason: null, unknownArg: null };

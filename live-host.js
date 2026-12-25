@@ -153,13 +153,20 @@ function createLiveRequestHandler({ api, secret, getAllowedOrigins = null, onShu
           return;
         }
         if (req.url === '/get-settings') {
-          const result = getPluginSettings(request);
+          const safeReq = (request && typeof request === 'object')
+            ? { email: typeof request.email === 'string' ? request.email : undefined }
+            : {};
+          const result = getPluginSettings(safeReq);
           res.setHeader('Content-Type', 'application/json');
           res.end(JSON.stringify(result));
           return;
         }
         if (req.url === '/save-settings') {
-          const result = savePluginSettings(request);
+          const { stripRendererPathOverrides } = require('./meter-collector');
+          const safeReq = typeof stripRendererPathOverrides === 'function'
+            ? stripRendererPathOverrides(request)
+            : (request && typeof request === 'object' ? { ...request, targetDir: undefined, agDir: undefined, stateDir: undefined } : {});
+          const result = savePluginSettings(safeReq);
           res.setHeader('Content-Type', 'application/json');
           res.end(JSON.stringify(result));
           return;

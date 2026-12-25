@@ -358,7 +358,14 @@ function parseJsonc(rawText) {
   try {
     return { ok: true, data: JSON.parse(cleaned), error: null };
   } catch (err) {
-    return { ok: false, data: null, error: err?.message || String(err) };
+    // 绝不回显原始 JSON 报错片段（Node 报错可能附带配置文件中的令牌或密钥内容）
+    const msg = String(err?.message || '');
+    const lineColMatch = msg.match(/\bline\s+(\d+)\s+column\s+(\d+)\b/i);
+    const posMatch = msg.match(/\bposition\s+(\d+)\b/i);
+    const loc = lineColMatch
+      ? `line ${lineColMatch[1]} col ${lineColMatch[2]}`
+      : (posMatch ? `position ${posMatch[1]}` : 'syntax_error');
+    return { ok: false, data: null, error: `JSON_PARSE_ERROR (${loc})` };
   }
 }
 
@@ -657,13 +664,44 @@ function stripMarkdownCodeForIncludeScan(markdown) {
   return kept.join('\n');
 }
 
-function expandRuleIncludes(filePath, rawText, homeDir, visited = new Set(), depth = 0) {
+function buildAllowedIncludeRoots(context) {
+  if (!context || typeof context !== 'object') return [];
+  const rawList = [
+    context.workspaceDir,
+    context.repoRoot,
+    context.globalConfigDir,
+    context.appDataDir,
+    context.homeDir ? path.join(context.homeDir, '.gemini') : null,
+    context.homeDir ? path.join(context.homeDir, '.agents') : null
+  ];
+  const roots = [];
+  for (const r of rawList) {
+    if (!r || typeof r !== 'string') continue;
+    const norm = normalizePathKey(safeRealpath(r)).replace(/[\\/]+$/, '');
+    if (norm && !roots.includes(norm)) roots.push(norm);
+  }
+  return roots;
+}
+
+function isPathWithinAllowedRoots(targetPath, allowedRoots) {
+  if (!Array.isArray(allowedRoots) || allowedRoots.length === 0) return true;
+  const normTarget = normalizePathKey(safeRealpath(targetPath));
+  if (!normTarget) return false;
+  for (const rootKey of allowedRoots) {
+    if (normTarget === rootKey) return true;
+    if (normTarget.startsWith(`${rootKey}/`) || normTarget.startsWith(`${rootKey}\\`)) return true;
+  }
+  return false;
+}
+
+function expandRuleIncludes(filePath, rawText, homeDir, visited = new Set(), depth = 0, allowedRoots = null) {
   const ownKey = normalizePathKey(filePath);
   const nextVisited = new Set(visited);
   nextVisited.add(ownKey);
 
   const includes = [];
   const brokenIncludes = [];
+  const outOfBoundsIncludes = [];
   let expandedText = rawText;
 
   if (depth >= 5) {
@@ -671,7 +709,8 @@ function expandRuleIncludes(filePath, rawText, homeDir, visited = new Set(), dep
       expandedText,
       effectiveUtf8Bytes: Buffer.byteLength(expandedText, 'utf8'),
       includes,
-      brokenIncludes
+      brokenIncludes,
+      outOfBoundsIncludes
     };
   }
 
@@ -698,6 +737,23 @@ function expandRuleIncludes(filePath, rawText, homeDir, visited = new Set(), dep
       resolvedTarget = entry.targetRaw;
     } else {
       resolvedTarget = path.resolve(baseDir, entry.targetRaw);
+    }
+
+    if (Array.isArray(allowedRoots) && allowedRoots.length > 0 && !isPathWithinAllowedRoots(resolvedTarget, allowedRoots)) {
+      outOfBoundsIncludes.push({
+        rawPath: entry.targetRaw,
+        resolvedPath: resolvedTarget,
+        reason: 'outside_allowed_roots'
+      });
+      includes.push({
+        rawPath: entry.targetRaw,
+        resolvedPath: resolvedTarget,
+        exists: false,
+        blocked: true,
+        reason: 'outside_allowed_roots',
+        utf8Bytes: 0
+      });
+      continue;
     }
 
     const targetKey = normalizePathKey(resolvedTarget);
@@ -739,7 +795,7 @@ function expandRuleIncludes(filePath, rawText, homeDir, visited = new Set(), dep
     }
 
     const incText = readRes.buffer.toString('utf8');
-    const nested = expandRuleIncludes(resolvedTarget, incText, homeDir, nextVisited, depth + 1);
+    const nested = expandRuleIncludes(resolvedTarget, incText, homeDir, nextVisited, depth + 1, allowedRoots);
     const directiveBytes = Buffer.byteLength(entry.fullMatch, 'utf8');
     extraBytes += Math.max(0, nested.effectiveUtf8Bytes - directiveBytes);
     appendedTexts.push(nested.expandedText);
@@ -751,6 +807,7 @@ function expandRuleIncludes(filePath, rawText, homeDir, visited = new Set(), dep
     });
     for (const sub of nested.includes) includes.push(sub);
     for (const brk of nested.brokenIncludes) brokenIncludes.push(brk);
+    for (const oob of (nested.outOfBoundsIncludes || [])) outOfBoundsIncludes.push(oob);
   }
 
   const baseBytes = Buffer.byteLength(rawText, 'utf8');
@@ -763,7 +820,8 @@ function expandRuleIncludes(filePath, rawText, homeDir, visited = new Set(), dep
     expandedText,
     effectiveUtf8Bytes,
     includes,
-    brokenIncludes
+    brokenIncludes,
+    outOfBoundsIncludes
   };
 }
 
@@ -1416,7 +1474,8 @@ function scanRuleFile(filePath, meta, context) {
   const rawText = readRes.buffer.toString('utf8');
   const fm = parseYamlFrontmatter(rawText);
   const { trigger, inferred } = inferRuleTrigger(filePath, fm.fields, meta.scope);
-  const incResult = expandRuleIncludes(filePath, rawText, context.homeDir);
+  const allowedRoots = buildAllowedIncludeRoots(context);
+  const incResult = expandRuleIncludes(filePath, rawText, context.homeDir, new Set(), 0, allowedRoots);
   const stats = measureTextStats(incResult.expandedText);
   const effectiveUtf8Bytes = incResult.effectiveUtf8Bytes;
   const fileLimitPct = Number(((effectiveUtf8Bytes / THRESHOLDS.ruleFileMaxBytes) * 100).toFixed(1));
@@ -1431,6 +1490,10 @@ function scanRuleFile(filePath, meta, context) {
   if (incResult.brokenIncludes.length > 0) {
     status = STATUS.WARNING;
     reasons.push(`包含 ${incResult.brokenIncludes.length} 个缺失的 @[...](...) 引用文件`);
+  }
+  if (Array.isArray(incResult.outOfBoundsIncludes) && incResult.outOfBoundsIncludes.length > 0) {
+    if (status === STATUS.OK) status = STATUS.UNVERIFIED;
+    reasons.push(`包含 ${incResult.outOfBoundsIncludes.length} 个超出允许扫描边界的 @[...](...) 引用，已跳过读取`);
   }
   if (effectiveUtf8Bytes > THRESHOLDS.ruleFileMaxBytes) {
     status = STATUS.RISK_EVICTED;
@@ -2072,7 +2135,8 @@ function scanSkills(pathsInfo, plugins, context) {
 function sanitizeUrlForReport(rawUrl) {
   try {
     const u = new URL(rawUrl);
-    return `${u.protocol}//${u.host}${u.pathname}`;
+    // 仅保留协议与主机，剥离 pathname/query/hash/userinfo 防止 /webhook/<token> 等路径密钥泄露
+    return `${u.protocol}//${u.host}`;
   } catch {
     return '<invalid-url>';
   }
@@ -3548,7 +3612,7 @@ function sanitizeConfigHealthRendererOptions(rawOptions) {
         ? rawOptions.workspace.trim()
         : '';
   if (rawWs && rawWs.length <= 512 && !rawWs.includes('\0')) {
-    const resolved = path.resolve(rawWs);
+    const resolved = safeRealpath(path.resolve(rawWs));
     const st = safeStat(resolved);
     if (st && st.isDirectory()) {
       clean.workspaceDir = resolved;

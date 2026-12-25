@@ -511,7 +511,7 @@ test('7. 四态 unverified 诚实标注与敏感凭据脱敏（MCP 无缓存、�
     const uncached = report.customization.mcpServers.find(s => s.serverName === 'remote_uncached');
     assert.equal(uncached.status, 'unverified');
     assert.equal(uncached.schemaSource, 'config_only_unverified');
-    assert.equal(uncached.urlSanitized, 'https://mcp.example.com/mcp');
+    assert.equal(uncached.urlSanitized, 'https://mcp.example.com');
 
     const sse = report.customization.mcpServers.find(s => s.serverName === 'legacy_sse');
     assert.equal(sse.transport, 'legacy_sse_unsupported');

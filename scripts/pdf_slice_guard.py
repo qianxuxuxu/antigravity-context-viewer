@@ -132,15 +132,7 @@ def default_slice_dir() -> Path:
 
 def is_sliced_pdf_path(pdf_path: Path) -> bool:
     name_low = pdf_path.name.lower()
-    if name_low.endswith(SLICE_SUFFIX):
-        return True
-    try:
-        parts_low = [p.lower() for p in pdf_path.resolve().parts]
-        if SLICE_DIR_NAME in parts_low:
-            return True
-    except OSError:
-        pass
-    return False
+    return name_low.endswith(SLICE_SUFFIX)
 
 
 def base64_encoded_size(raw_bytes: int) -> int:
@@ -1204,7 +1196,7 @@ def handle_pre_tool_use_hook(raw_stdin: str) -> dict:
     tool_name, pdf_path, args = _extract_hook_pdf_path(payload)
     if pdf_path is None:
         return {}
-    if tool_name and tool_name not in PDF_READ_TOOLS:
+    if not tool_name or tool_name not in PDF_READ_TOOLS:
         return {}
     if not pdf_path.exists() or not pdf_path.is_file():
         return {}

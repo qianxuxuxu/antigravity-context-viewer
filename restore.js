@@ -344,6 +344,8 @@ async function restore(options = {}) {
             'meter-context-unlock.js',
             'meter-enhance.js',
             'meter-rehydrate.js',
+            'meter-config-health.js',
+            'meter-pdf-guard.js',
             'meter-accounts.js',
             'meter-next-prompt.js',
             'macos-binary-utils.js',

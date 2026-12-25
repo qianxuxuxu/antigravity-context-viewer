@@ -172,6 +172,8 @@ const {
   MAX_SPEED_SAMPLES_PER_MODEL,
   parseSpeedDateRange,
   calculateRequestApiCost,
+  extractCacheWriteSplitTokens,
+  formatErrorValueToText,
   isFailedOrCanceledCall,
   setDynamicPricingCatalog,
   setCustomPricingCatalog,
@@ -2004,16 +2006,35 @@ function extractCallStepNumbers(c, fallbackKey = null) {
 }
 
 function getCallTokenBreakdown(c) {
-  if (!c || typeof c !== 'object') return { inp: 0, cw: 0, cap: 0, out: 0, think: 0, tot: 0 };
+  if (!c || typeof c !== 'object') return { inp: 0, cw: 0, cw5m: 0, cw1h: 0, cap: 0, out: 0, think: 0, tot: 0 };
   const inp = Math.max(0, Number(c.inputTokens ?? c.input_tokens ?? c.input ?? 0) || 0);
-  const cw = Math.max(0, Number(c.cacheWriteTokens ?? c.cacheCreationInputTokens ?? c.cache_creation_input_tokens ?? c.cacheWriteInputTokens ?? 0) || 0);
+  const cwSplit = extractCacheWriteSplitTokens(c);
+  const cw = cwSplit.cacheWrite;
   const cap = Math.max(0, Number(c.cacheTokens ?? c.cacheReadTokens ?? c.cache_read_tokens ?? c.cached ?? 0) || 0);
   const out = Math.max(0, Number(c.outputTokens ?? c.output_tokens ?? c.output ?? 0) || 0);
   const rawThink = Math.max(0, Number(c.thinkingTokens ?? c.thinking_output_tokens ?? c.thinking ?? 0) || 0);
   const think = out > 0 ? Math.min(out, rawThink) : rawThink;
   const computedTot = inp + cw + cap + out;
   const rawTot = Math.max(0, Number(c.totalTokens ?? 0) || 0);
-  return { inp, cw, cap, out, think, tot: computedTot > 0 ? computedTot : rawTot };
+  return { inp, cw, cw5m: cwSplit.cacheWrite5m, cw1h: cwSplit.cacheWrite1h, cap, out, think, tot: computedTot > 0 ? computedTot : rawTot };
+}
+
+function normalizeTranscriptEventStatus(rawStatus) {
+  const s = String(rawStatus || '').trim().toUpperCase();
+  if (!s) return { status: 'final', outcomeStatus: null };
+  if (s === 'RUNNING' || s.endsWith('_RUNNING') || s === 'GENERATING' || s === 'STREAMING' || s === 'PENDING') {
+    return { status: 'streaming', outcomeStatus: 'streaming' };
+  }
+  if (s.includes('CANCEL') || s.includes('ABORT')) {
+    return { status: 'canceled', outcomeStatus: 'canceled' };
+  }
+  if (s.includes('TIMEOUT') || s.includes('TIMED_OUT')) {
+    return { status: 'failed', outcomeStatus: 'timeout' };
+  }
+  if (s === 'FAILED' || s === 'ERROR' || s.endsWith('_FAILED') || s.endsWith('_ERROR')) {
+    return { status: 'failed', outcomeStatus: 'failed' };
+  }
+  return { status: 'final', outcomeStatus: null };
 }
 
 function isPlaceholderModel(raw) {
@@ -2205,17 +2226,21 @@ function mergeSameCallRecords(baseEntry, incomingEntry, canonicalKey, explicitSt
   const incRev = extractSourceRevision(incomingEntry);
   const usageCmp = compareCallUsage(uInc, uBase);
   const revCmp = compareSourceRevision(incRev, baseRev);
-  const incomingIsStaleStatus = baseEntry.status === 'final' && Boolean(incomingEntry.status) && incomingEntry.status !== 'final';
+  const isTerminalCallStatus = (s) => s === 'final' || s === 'canceled' || s === 'failed';
+  const incomingIsStaleStatus = isTerminalCallStatus(baseEntry.status) && Boolean(incomingEntry.status) && !isTerminalCallStatus(incomingEntry.status);
   const takeIncUsage = !incomingIsStaleStatus && (usageCmp > 0 || (usageCmp === 0 && revCmp > 0));
 
   const inp = takeIncUsage ? uInc.inp : uBase.inp;
   const cw = takeIncUsage ? uInc.cw : uBase.cw;
+  const cw5m = takeIncUsage ? uInc.cw5m : uBase.cw5m;
+  const cw1h = takeIncUsage ? uInc.cw1h : uBase.cw1h;
   const cap = takeIncUsage ? uInc.cap : uBase.cap;
   const out = takeIncUsage ? uInc.out : uBase.out;
   const rawMergedThink = takeIncUsage ? (uInc.out < uBase.out ? Math.min(uInc.out, uInc.think) : Math.max(uBase.think, uInc.think)) : uBase.think;
   const think = out > 0 ? Math.min(out, rawMergedThink) : rawMergedThink;
   const responseTokens = Math.max(0, out - think);
-  const tot = takeIncUsage ? uInc.tot : uBase.tot;
+  const computedTot = inp + cw + cap + out;
+  const tot = computedTot > 0 ? computedTot : (takeIncUsage ? uInc.tot : uBase.tot);
 
   const mergedModel = preferIncomingModel && !incomingIsStaleStatus
     ? pickRicherModel(incomingEntry.model, baseEntry.model)
@@ -2252,9 +2277,9 @@ function mergeSameCallRecords(baseEntry, incomingEntry, canonicalKey, explicitSt
     chosenDateInfo = baseDateInfo.date ? baseDateInfo : incDateInfo;
   }
 
-  const mergedStatus = (baseEntry.status === 'final' || incomingEntry.status === 'final')
-    ? 'final'
-    : (incomingEntry.status || baseEntry.status || 'final');
+  const mergedStatus = (!incomingIsStaleStatus && isTerminalCallStatus(incomingEntry.status))
+    ? incomingEntry.status
+    : (isTerminalCallStatus(baseEntry.status) ? baseEntry.status : (incomingEntry.status || baseEntry.status || 'final'));
   const mergedRev = !incomingIsStaleStatus && revCmp >= 0 ? (incRev ?? baseRev) : baseRev;
 
   // 保护已有测速指标与精确模型元数据不被无测速的后续校准覆盖
@@ -2302,6 +2327,7 @@ function mergeSameCallRecords(baseEntry, incomingEntry, canonicalKey, explicitSt
     ...(preservedEffort ? { effort: preservedEffort } : {}),
     inputTokens: inp,
     ...(cw > 0 ? { cacheWriteTokens: cw, cacheCreationInputTokens: cw } : {}),
+    ...(cw > 0 && cw1h > 0 ? { cacheWrite1hTokens: cw1h, cacheWrite5mTokens: cw5m } : {}),
     cacheTokens: cap,
     cacheReadTokens: cap,
     outputTokens: out,
@@ -2318,6 +2344,23 @@ function mergeSameCallRecords(baseEntry, incomingEntry, canonicalKey, explicitSt
     ...attributionMerged,
     updatedAt: Date.now()
   };
+  if (cw <= 0) {
+    delete merged.cacheWriteTokens;
+    delete merged.cacheCreationInputTokens;
+    delete merged.cache_creation_input_tokens;
+    delete merged.cacheWriteInputTokens;
+    delete merged.cacheWrite1hTokens;
+    delete merged.cacheCreation1hInputTokens;
+    delete merged.cacheWrite5mTokens;
+    delete merged.cacheCreation5mInputTokens;
+    delete merged.cache_creation;
+  } else if (cw1h <= 0) {
+    delete merged.cacheWrite1hTokens;
+    delete merged.cacheCreation1hInputTokens;
+    delete merged.cacheWrite5mTokens;
+    delete merged.cacheCreation5mInputTokens;
+    delete merged.cache_creation;
+  }
   if (
     incomingEntry.attributionRepairVersion === CURRENT_ATTRIBUTION_REPAIR_VERSION &&
     attributionMerged.accountScopeKey &&
@@ -3231,24 +3274,36 @@ function accumulateModelDayBucket(srcMap, dKey, vKey, u, tot, steps = 1) {
   srcMap[dKey][vKey].steps += steps;
 }
 
-function buildRefCostBundle(inp, outp, cap, tot, mInp, mOutp, mCap, mTot, costAll, costMonth, pricingDate = null) {
+function buildRefCostBundle(inp, outp, cap, tot, mInp, mOutp, mCap, mTot, costAll, costMonth, pricingDate = null, cw = 0, mCw = 0) {
   const effDate = (typeof pricingDate === 'string' && /^\d{4}-\d{2}-\d{2}/.test(pricingDate))
     ? pricingDate.slice(0, 10)
     : formatLocalDateKey(new Date());
+  const cwAll = Math.max(0, Number(cw) || 0);
+  const pureInpAll = cwAll > 0 ? Math.max(0, (Number(inp) || 0) - cwAll) : (Number(inp) || 0);
+  const cwMon = Math.max(0, Number(mCw) || 0);
+  const pureInpMon = cwMon > 0 ? Math.max(0, (Number(mInp) || 0) - cwMon) : (Number(mInp) || 0);
   return {
-    all: calculateReferenceModelCost({ inputTokens: inp, outputTokens: outp, cacheTokens: cap, totalTokens: tot }, 'gemini-3.8-flash', { pricingDate: effDate, mode: 'all', isAggregate: true }),
-    currentMonth: calculateReferenceModelCost({ inputTokens: mInp, outputTokens: mOutp, cacheTokens: mCap, totalTokens: mTot }, 'gemini-3.8-flash', { pricingDate: effDate, mode: 'all', isAggregate: true }),
-    hybrid: calculateReferenceModelCost({ inputTokens: inp, outputTokens: outp, cacheTokens: cap, totalTokens: tot }, 'gemini-3.8-flash', {
+    all: calculateReferenceModelCost({ inputTokens: pureInpAll, cacheWriteTokens: cwAll, outputTokens: outp, cacheTokens: cap, totalTokens: tot }, 'gemini-3.8-flash', { pricingDate: effDate, mode: 'all', isAggregate: true }),
+    currentMonth: calculateReferenceModelCost({ inputTokens: pureInpMon, cacheWriteTokens: cwMon, outputTokens: mOutp, cacheTokens: mCap, totalTokens: mTot }, 'gemini-3.8-flash', { pricingDate: effDate, mode: 'all', isAggregate: true }),
+    hybrid: calculateReferenceModelCost({ inputTokens: pureInpAll, cacheWriteTokens: cwAll, outputTokens: outp, cacheTokens: cap, totalTokens: tot }, 'gemini-3.8-flash', {
       pricingDate: effDate,
       mode: 'unpriced_only',
       isAggregate: true,
-      knownUsage: { byCategory: costAll?.byCategory, costUSD: costAll?.pricedCostUSD || 0 }
+      knownUsage: {
+        byCategory: costAll?.byCategory,
+        failedByCategory: costAll?.failedByCategory,
+        costUSD: costAll?.pricedCostUSD || 0
+      }
     }),
-    currentMonthHybrid: calculateReferenceModelCost({ inputTokens: mInp, outputTokens: mOutp, cacheTokens: mCap, totalTokens: mTot }, 'gemini-3.8-flash', {
+    currentMonthHybrid: calculateReferenceModelCost({ inputTokens: pureInpMon, cacheWriteTokens: cwMon, outputTokens: mOutp, cacheTokens: mCap, totalTokens: mTot }, 'gemini-3.8-flash', {
       pricingDate: effDate,
       mode: 'unpriced_only',
       isAggregate: true,
-      knownUsage: { byCategory: costMonth?.byCategory, costUSD: costMonth?.pricedCostUSD || 0 }
+      knownUsage: {
+        byCategory: costMonth?.byCategory,
+        failedByCategory: costMonth?.failedByCategory,
+        costUSD: costMonth?.pricedCostUSD || 0
+      }
     })
   };
 }
@@ -3283,12 +3338,14 @@ function buildAccountUsageBreakdown({
     accountScopeKey: scopeKey,
     totalTokens: 0,
     totalInputTokens: 0,
+    totalCacheWriteTokens: 0,
     totalCacheTokens: 0,
     totalOutputTokens: 0,
     todayTokens: 0,
     monthTokens: 0,
     yearTokens: 0,
     currentMonthInput: 0,
+    currentMonthCacheWrite: 0,
     currentMonthCache: 0,
     currentMonthOutput: 0,
     callCount: 0,
@@ -3352,6 +3409,7 @@ function buildAccountUsageBreakdown({
     acc.callCount += 1;
     acc.totalSteps += 1;
     acc.totalInputTokens += u.inp + (u.cw || 0);
+    acc.totalCacheWriteTokens += (u.cw || 0);
     acc.totalCacheTokens += u.cap;
     acc.totalOutputTokens += u.out;
     acc.totalTokens += tot;
@@ -3360,6 +3418,7 @@ function buildAccountUsageBreakdown({
     if (dKey.startsWith(monthPrefix)) {
       acc.monthTokens += tot;
       acc.currentMonthInput += u.inp + (u.cw || 0);
+      acc.currentMonthCacheWrite += (u.cw || 0);
       acc.currentMonthCache += u.cap;
       acc.currentMonthOutput += u.out;
       acc._monthCacheItems.push({ inputTokens: u.inp + (u.cw || 0), cacheReadTokens: u.cap, outputTokens: u.out, totalTokens: tot, hasInputCacheFields: true });
@@ -3431,7 +3490,8 @@ function buildAccountUsageBreakdown({
     acc.referenceCost = buildRefCostBundle(
       acc.totalInputTokens, acc.totalOutputTokens, acc.totalCacheTokens, acc.totalTokens,
       acc.currentMonthInput, acc.currentMonthOutput, acc.currentMonthCache, acc.monthTokens,
-      acc.costEstimate, acc.costEstimateCurrentMonth, todayKey
+      acc.costEstimate, acc.costEstimateCurrentMonth, todayKey,
+      acc.totalCacheWriteTokens, acc.currentMonthCacheWrite
     );
     delete acc._convIds;
     delete acc._cacheItems;
@@ -3450,14 +3510,22 @@ function buildAccountUsageBreakdown({
   const subtractSourceDailyMap = (fullMap, attrMap, targetMap) => {
     for (const [dKey, rec] of Object.entries(fullMap || {})) {
       if (!rec || typeof rec !== 'object') continue;
-      const attr = attrMap[dKey] || { input: 0, cache: 0, output: 0, total: 0, steps: 0 };
+      const attr = attrMap[dKey] || { input: 0, cacheWrite: 0, cache: 0, output: 0, total: 0, steps: 0 };
       const remInp = Math.max(0, Number(rec.input || 0) - attr.input);
+      const remCw = Math.max(0, Number(rec.cacheWrite || 0) - (attr.cacheWrite || 0));
       const remCap = Math.max(0, Number(rec.cache || 0) - attr.cache);
       const remOut = Math.max(0, Number(rec.output || 0) - attr.output);
       const remTot = Math.max(0, Number(rec.total || 0) - attr.total);
       const remSteps = Math.max(0, Number(rec.steps || rec.conversations || 0) - attr.steps);
       if (remTot <= 0 && remSteps <= 0) continue;
-      targetMap[dKey] = { input: remInp, cache: remCap, output: remOut, total: remTot, steps: remSteps };
+      targetMap[dKey] = {
+        input: remInp,
+        ...(remCw > 0 ? { cacheWrite: remCw } : {}),
+        cache: remCap,
+        output: remOut,
+        total: remTot,
+        steps: remSteps
+      };
     }
   };
 
@@ -3470,6 +3538,7 @@ function buildAccountUsageBreakdown({
   for (const [dKey, rec] of Object.entries(unattributed.dailyMap)) {
     if (!unattributed.firstUseDate || dKey < unattributed.firstUseDate) unattributed.firstUseDate = dKey;
     unattributed.totalInputTokens += rec.input;
+    unattributed.totalCacheWriteTokens += (rec.cacheWrite || 0);
     unattributed.totalCacheTokens += rec.cache;
     unattributed.totalOutputTokens += rec.output;
     unattributed.totalTokens += rec.total;
@@ -3479,6 +3548,7 @@ function buildAccountUsageBreakdown({
     if (dKey.startsWith(monthPrefix)) {
       unattributed.monthTokens += rec.total;
       unattributed.currentMonthInput += rec.input;
+      unattributed.currentMonthCacheWrite += (rec.cacheWrite || 0);
       unattributed.currentMonthCache += rec.cache;
       unattributed.currentMonthOutput += rec.output;
     }
@@ -3581,7 +3651,8 @@ function buildAccountUsageBreakdown({
   unattributed.referenceCost = buildRefCostBundle(
     unattributed.totalInputTokens, unattributed.totalOutputTokens, unattributed.totalCacheTokens, unattributed.totalTokens,
     unattributed.currentMonthInput, unattributed.currentMonthOutput, unattributed.currentMonthCache, unattributed.monthTokens,
-    unattributed.costEstimate, unattributed.costEstimateCurrentMonth, todayKey
+    unattributed.costEstimate, unattributed.costEstimateCurrentMonth, todayKey,
+    unattributed.totalCacheWriteTokens, unattributed.currentMonthCacheWrite
   );
   delete unattributed._convIds;
   delete unattributed._cacheItems;
@@ -4527,6 +4598,27 @@ function sanitizeSessionCockpitLayout(raw, includePresets = true) {
   return result;
 }
 
+const VALID_DOCK_POSITIONS = new Set(['flow', 'compact', 'fixed', 'aux', 'page', 'hide']);
+const VALID_TOPBAR_MODES = new Set(['full', 'compact', 'hidden']);
+const VALID_PANEL_DOCK_MODES = new Set(['popover', 'aux', 'page']);
+const VALID_QUOTA_WINDOW_MODES = new Set(['auto', '5h', 'weekly', 'both']);
+const VALID_PANEL_LANGUAGES = new Set(['zh-CN', 'zh-TW', 'en']);
+const VALID_QUICK_MENU_STYLES = new Set(['floating', 'topbar', 'bottombar', 'classic']);
+
+const FORBIDDEN_RENDERER_PATH_KEYS = new Set([
+  'targetDir', 'agDir', 'stateDir', 'stateFile', 'customPlanPath', 'settingsPath', 'filePath', 'path', 'dir'
+]);
+
+function stripRendererPathOverrides(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(input)) {
+    if (FORBIDDEN_RENDERER_PATH_KEYS.has(k)) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
 function getPluginSettings(options = {}) {
   const targetDir = typeof options === 'string'
     ? options
@@ -4536,12 +4628,12 @@ function getPluginSettings(options = {}) {
   const customPlan = resolveAccountCustomPlan(settings, email);
   const uiPrefs = settings.uiPreferences || {};
   const contextPreferences = settings.contextPreferences || {};
-  const validDockPositions = new Set(['flow', 'compact', 'fixed', 'aux', 'page', 'hide']);
-  const validTopbarModes = new Set(['full', 'compact', 'hidden']);
-  const validPanelDockModes = new Set(['popover', 'aux', 'page']);
-  const validQuotaWindowModes = new Set(['auto', '5h', 'weekly', 'both']);
-  const validPanelLanguages = new Set(['zh-CN', 'zh-TW', 'en']);
-  const validQuickMenuStyles = new Set(['floating', 'topbar', 'bottombar', 'classic']);
+  const validDockPositions = VALID_DOCK_POSITIONS;
+  const validTopbarModes = VALID_TOPBAR_MODES;
+  const validPanelDockModes = VALID_PANEL_DOCK_MODES;
+  const validQuotaWindowModes = VALID_QUOTA_WINDOW_MODES;
+  const validPanelLanguages = VALID_PANEL_LANGUAGES;
+  const validQuickMenuStyles = VALID_QUICK_MENU_STYLES;
   const defaultViewPrefs = sanitizeDefaultViewPrefs(uiPrefs.defaultViewPrefs, uiPrefs.savedHeatView);
   const hasExplicitPanelLanguage = typeof uiPrefs.panelLanguage === 'string' && validPanelLanguages.has(uiPrefs.panelLanguage);
   const savedOrbPos = (uiPrefs.radialOrbPos && typeof uiPrefs.radialOrbPos === 'object'
@@ -4712,10 +4804,12 @@ function savePluginSettings(payload = {}, options = {}) {
   if (typeof payload.savedHeatView === 'string' && payload.savedHeatView) {
     topLevelUiPrefs.savedHeatView = payload.savedHeatView;
   }
-  const validPanelLanguages = new Set(['zh-CN', 'zh-TW', 'en']);
-  const validDockPositions = new Set(['flow', 'compact', 'fixed', 'aux', 'page', 'hide']);
-  const validQuotaWindowModes = new Set(['auto', '5h', 'weekly', 'both']);
-  const validQuickMenuStyles = new Set(['floating', 'topbar', 'bottombar', 'classic']);
+  const validPanelLanguages = VALID_PANEL_LANGUAGES;
+  const validDockPositions = VALID_DOCK_POSITIONS;
+  const validTopbarModes = VALID_TOPBAR_MODES;
+  const validPanelDockModes = VALID_PANEL_DOCK_MODES;
+  const validQuotaWindowModes = VALID_QUOTA_WINDOW_MODES;
+  const validQuickMenuStyles = VALID_QUICK_MENU_STYLES;
   if (typeof payload.autoCheckUpdate === 'boolean') {
     topLevelUiPrefs.autoCheckUpdate = payload.autoCheckUpdate;
   }
@@ -5446,7 +5540,7 @@ function parseTranscriptLineRecord(line, fallbackLineIdx, jobPath, brainMatch) {
   }
   if (!hasValidCreatedAt) return null;
 
-  let inp = 0, cw = 0, outp = 0, cap = 0, thinking = 0;
+  let inp = 0, cw = 0, cw5m = 0, cw1h = 0, outp = 0, cap = 0, thinking = 0;
   const model = event.chatModel?.modelDisplayName || event.chatModel?.responseModel || event.chatModel?.model || event.model || event.modelId || '';
   const modelExactId = event.chatModel?.modelId || event.modelId || '';
   const modelLabel = event.chatModel?.modelDisplayName || '';
@@ -5459,16 +5553,32 @@ function parseTranscriptLineRecord(line, fallbackLineIdx, jobPath, brainMatch) {
     || ((event.chatModel?.model && event.chatModel?.responseModel && event.chatModel.model !== event.chatModel.responseModel) ? event.chatModel.model : '')
   );
 
-  if (event.input_tokens != null || event.output_tokens != null || event.cache_read_tokens != null || event.cache_creation_input_tokens != null) {
+  if (event.input_tokens != null || event.output_tokens != null || event.cache_read_tokens != null || event.cache_creation_input_tokens != null || event.cache_creation != null) {
     inp = Math.max(0, Number(event.input_tokens || 0) || 0);
-    cw = Math.max(0, Number(event.cache_creation_input_tokens ?? event.cacheCreationInputTokens ?? event.cacheWriteTokens ?? 0) || 0);
+    const cwSplit = extractCacheWriteSplitTokens({
+      cache_creation_input_tokens: event.cache_creation_input_tokens ?? event.cacheCreationInputTokens ?? event.cacheWriteTokens,
+      cacheWrite1hTokens: event.cacheWrite1hTokens ?? event.cacheCreation1hInputTokens ?? event.ephemeral_1h_input_tokens,
+      cacheWrite5mTokens: event.cacheWrite5mTokens ?? event.cacheCreation5mInputTokens ?? event.ephemeral_5m_input_tokens,
+      cache_creation: event.cache_creation || event.cacheCreation || event.chatModel?.usage?.cache_creation || event.chatModel?.usage?.cacheCreation
+    });
+    cw = cwSplit.cacheWrite;
+    cw5m = cwSplit.cacheWrite5m;
+    cw1h = cwSplit.cacheWrite1h;
     outp = Math.max(0, Number(event.output_tokens || 0) || 0);
     cap = Math.max(0, Number(event.cache_read_tokens || 0) || 0);
     thinking = Math.max(0, Number(event.thinking_output_tokens || 0) || 0);
   } else if (event.chatModel?.usage) {
     const u = event.chatModel.usage;
     inp = Math.max(0, Number(u.inputTokens || 0) || 0);
-    cw = Math.max(0, Number(u.cacheCreationInputTokens ?? u.cacheWriteTokens ?? u.cacheWriteInputTokens ?? 0) || 0);
+    const cwSplit = extractCacheWriteSplitTokens({
+      cacheCreationInputTokens: u.cacheCreationInputTokens ?? u.cacheWriteTokens ?? u.cacheWriteInputTokens,
+      cacheWrite1hTokens: u.cacheCreation1hInputTokens ?? u.cacheWrite1hTokens ?? u.ephemeral_1h_input_tokens,
+      cacheWrite5mTokens: u.cacheCreation5mInputTokens ?? u.cacheWrite5mTokens ?? u.ephemeral_5m_input_tokens,
+      cache_creation: u.cache_creation || u.cacheCreation
+    });
+    cw = cwSplit.cacheWrite;
+    cw5m = cwSplit.cacheWrite5m;
+    cw1h = cwSplit.cacheWrite1h;
     outp = Math.max(0, Number(u.outputTokens || 0) || 0);
     cap = Math.max(0, Number(u.cacheReadTokens || 0) || 0);
     thinking = Math.max(0, Number(u.thinkingOutputTokens || 0) || 0);
@@ -5528,8 +5638,8 @@ function parseTranscriptLineRecord(line, fallbackLineIdx, jobPath, brainMatch) {
     const eventId = extractCallId(event, fallbackScope, stepIndex ?? fallbackLineIdx);
     const evTtft = parseEventDurSec(event.chatModel?.timeToFirstToken ?? event.ttftSec);
     const evStream = parseEventDurSec(event.chatModel?.streamingDuration ?? event.streamingSec);
-    const evError = event.error ? String(event.error).slice(0, 200) : '';
-    const evStatus = event.status === 'RUNNING' ? 'streaming' : 'final';
+    const evError = formatErrorValueToText(event.error, 200);
+    const evState = normalizeTranscriptEventStatus(event.status);
 
     return {
       eventId,
@@ -5542,9 +5652,11 @@ function parseTranscriptLineRecord(line, fallbackLineIdx, jobPath, brainMatch) {
       ...(evTtft !== null ? { ttftSec: evTtft } : {}),
       ...(evStream !== null ? { streamingSec: evStream } : {}),
       ...(evError ? { error: evError } : {}),
-      status: evStatus,
+      status: evState.status,
+      ...(evState.outcomeStatus && evState.outcomeStatus !== 'streaming' ? { outcomeStatus: evState.outcomeStatus } : {}),
       inp,
       cw,
+      ...(cw1h > 0 ? { cw5m, cw1h } : {}),
       outp,
       cap,
       thinking,
@@ -7420,16 +7532,29 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
         const existingReq = seenEvents.get(rec.eventId);
         if (existingReq) {
           // 跨根/流式重复事件绝不重复累加 Token；仅当新行包含更完整用量、流式终态或更优模型标识时就地更新原记录
+          const isTerminalTransition = existingReq.status === 'streaming' && rec.status && rec.status !== 'streaming';
           const isUsageUpdated = (
             rec.tot > existingReq.totalTokens ||
             (rec.tot === existingReq.totalTokens && rec.outp > existingReq.outputTokens) ||
-            (existingReq.status === 'streaming' && rec.status === 'final' && rec.tot >= existingReq.totalTokens)
+            (isTerminalTransition && rec.tot >= existingReq.totalTokens)
           );
           if (isUsageUpdated) {
             existingReq.inputTokens = rec.inp;
             if (rec.cw > 0) {
               existingReq.cacheWriteTokens = rec.cw;
               existingReq.cacheCreationInputTokens = rec.cw;
+              if (rec.cw1h > 0) {
+                existingReq.cacheWrite1hTokens = rec.cw1h;
+                existingReq.cacheWrite5mTokens = rec.cw5m || 0;
+              } else {
+                delete existingReq.cacheWrite1hTokens;
+                delete existingReq.cacheWrite5mTokens;
+              }
+            } else {
+              delete existingReq.cacheWriteTokens;
+              delete existingReq.cacheCreationInputTokens;
+              delete existingReq.cacheWrite1hTokens;
+              delete existingReq.cacheWrite5mTokens;
             }
             existingReq.cacheTokens = rec.cap;
             existingReq.cacheReadTokens = rec.cap;
@@ -7437,10 +7562,15 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
             existingReq.thinkingTokens = rec.thinking;
             existingReq.totalTokens = rec.tot;
             existingReq.status = rec.status || existingReq.status;
+            if (rec.outcomeStatus) existingReq.outcomeStatus = rec.outcomeStatus;
             if (rec.error) existingReq.error = rec.error;
             existingReq.date = dateKey;
             if (rec.created_at) existingReq.created_at = rec.created_at;
             existingReq.timestamp = parsedDate.getTime();
+          } else if (rec.status === 'canceled' || rec.status === 'failed') {
+            existingReq.status = rec.status;
+            if (rec.outcomeStatus) existingReq.outcomeStatus = rec.outcomeStatus;
+            if (rec.error) existingReq.error = rec.error;
           }
           if (getCollectorModelRank(rec.model) > getCollectorModelRank(existingReq.model)) {
             existingReq.model = rec.model;
@@ -7449,7 +7579,7 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
           if (!existingReq.requestedModel && rec.requestedModel) existingReq.requestedModel = rec.requestedModel;
           if (!existingReq.modelExactId && rec.modelExactId) existingReq.modelExactId = rec.modelExactId;
           if (!existingReq.modelLabel && rec.modelLabel) existingReq.modelLabel = rec.modelLabel;
-          if (isUsageUpdated || getCollectorModelRank(rec.model) >= getCollectorModelRank(existingReq.model)) {
+          if (isUsageUpdated || rec.status === 'canceled' || rec.status === 'failed' || getCollectorModelRank(rec.model) >= getCollectorModelRank(existingReq.model)) {
             const enrichedCost = calculateRequestApiCost(existingReq);
             if (enrichedCost.isPriced && enrichedCost.modelKey) existingReq.modelKey = enrichedCost.modelKey;
             existingReq.isPriced = enrichedCost.isPriced;
@@ -7545,12 +7675,14 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
           modelKey,
           inputTokens: rec.inp,
           ...(rec.cw > 0 ? { cacheWriteTokens: rec.cw, cacheCreationInputTokens: rec.cw } : {}),
+          ...(rec.cw1h > 0 ? { cacheWrite1hTokens: rec.cw1h, cacheWrite5mTokens: rec.cw5m || 0 } : {}),
           cacheTokens: rec.cap,
           cacheReadTokens: rec.cap,
           outputTokens: rec.outp,
           thinkingTokens: rec.thinking,
           totalTokens: rec.tot,
           status: rec.status || 'final',
+          ...(rec.outcomeStatus ? { outcomeStatus: rec.outcomeStatus } : {}),
           isEstimated: false,
           date: dateKey,
           dateSource: 'transcript',
@@ -8013,7 +8145,7 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
 
   // 9. 从权威逐请求联合集合 (会话相关账本记录 + 本次未入盘扫描调用 + 已删会话无模型未入盘基线) 构建分来源日汇总，
   //    并将前序 v1/v2 无逐请求明细历史基线仅在首次迁移时冻结一次，彻底解决删会话吞当日新增与回退双记问题
-  const accumulateDailyEntry = (targetMap, dateKey, inp, cap, outp, tot, steps = 1) => {
+  const accumulateDailyEntry = (targetMap, dateKey, inp, cap, outp, tot, steps = 1, cw = 0) => {
     if (!dateKey || !/^\d{4}-\d{2}-\d{2}$/.test(dateKey) || tot <= 0) return;
     registerDate(dateKey);
     if (!targetMap[dateKey]) {
@@ -8021,6 +8153,7 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
     }
     targetMap[dateKey].total += tot;
     targetMap[dateKey].input += inp;
+    if (cw > 0) targetMap[dateKey].cacheWrite = (targetMap[dateKey].cacheWrite || 0) + cw;
     targetMap[dateKey].output += outp;
     targetMap[dateKey].cache += cap;
     targetMap[dateKey].steps += steps;
@@ -8052,7 +8185,7 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
     const uC = getCallTokenBreakdown(c);
     if (uC.tot <= 0) continue;
     const cSrc = c.source === 'cli' ? 'cli' : 'desktop';
-    accumulateDailyEntry(unionBySource[cSrc], effDate, uC.inp + uC.cw, uC.cap, uC.out, uC.tot, 1);
+    accumulateDailyEntry(unionBySource[cSrc], effDate, uC.inp + uC.cw, uC.cap, uC.out, uC.tot, 1, uC.cw);
   }
 
   const nextUnpersistedBySource = { desktop: {}, cli: {} };
@@ -8065,11 +8198,11 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
     const rTot = uR.tot;
     if (rTot <= 0) continue;
     const rSrc = r.source === 'cli' ? 'cli' : 'desktop';
-    accumulateDailyEntry(unionBySource[rSrc], r.date, rInp, rCap, rOut, rTot, 1);
+    accumulateDailyEntry(unionBySource[rSrc], r.date, rInp, rCap, rOut, rTot, 1, uR.cw);
     if (r.cascadeId && r.date && /^\d{4}-\d{2}-\d{2}$/.test(r.date) && !isSyntheticCall(r.callId, r)) {
       const cidLower = String(r.cascadeId).toLowerCase();
       if (!nextUnpersistedBySource[rSrc][cidLower]) nextUnpersistedBySource[rSrc][cidLower] = {};
-      accumulateDailyEntry(nextUnpersistedBySource[rSrc][cidLower], r.date, rInp, rCap, rOut, rTot, 1);
+      accumulateDailyEntry(nextUnpersistedBySource[rSrc][cidLower], r.date, rInp, rCap, rOut, rTot, 1, uR.cw);
     }
   }
 
@@ -8190,9 +8323,9 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
     ...Object.keys(frozenUnalloc)
   ]);
 
-  let grandTotalTokens = 0, totalInputTokens = 0, totalOutputTokens = 0, totalCacheTokens = 0, totalSteps = 0;
+  let grandTotalTokens = 0, totalInputTokens = 0, totalCacheWriteTokens = 0, totalOutputTokens = 0, totalCacheTokens = 0, totalSteps = 0;
   let todayTokens = 0, monthTokens = 0, yearTokens = 0;
-  let currentMonthInput = 0, currentMonthOutput = 0, currentMonthCache = 0, currentMonthSteps = 0;
+  let currentMonthInput = 0, currentMonthCacheWrite = 0, currentMonthOutput = 0, currentMonthCache = 0, currentMonthSteps = 0;
   let archDeskUncovSteps = 0, archDeskUncovTokens = 0;
   let archCliUncovSteps = 0, archCliUncovTokens = 0;
   let archLegacyUnallocUncovSteps = 0, archLegacyUnallocUncovTokens = 0;
@@ -8212,20 +8345,24 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
     const fU = frozenUnalloc[k] || { total: 0, input: 0, output: 0, cache: 0, steps: 0 };
 
     const dTotal = uD.total + pUD.total + fD.total;
+    const dCw = (uD.cacheWrite || 0) + (pUD.cacheWrite || 0) + (fD.cacheWrite || 0);
     if (dTotal > 0) {
       mergedDesktop[k] = {
         total: dTotal,
         input: uD.input + pUD.input + fD.input,
+        ...(dCw > 0 ? { cacheWrite: dCw } : {}),
         output: uD.output + pUD.output + fD.output,
         cache: uD.cache + pUD.cache + fD.cache,
         steps: uD.steps + pUD.steps + fD.steps
       };
     }
     const cTotal = uC.total + pUC.total + fC.total;
+    const cCw = (uC.cacheWrite || 0) + (pUC.cacheWrite || 0) + (fC.cacheWrite || 0);
     if (cTotal > 0) {
       mergedCli[k] = {
         total: cTotal,
         input: uC.input + pUC.input + fC.input,
+        ...(cCw > 0 ? { cacheWrite: cCw } : {}),
         output: uC.output + pUC.output + fC.output,
         cache: uC.cache + pUC.cache + fC.cache,
         steps: uC.steps + pUC.steps + fC.steps
@@ -8235,9 +8372,11 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
       mergedLegacyUnallocated[k] = { ...fU };
     }
 
+    const dayCw = dCw + cCw + (fU.cacheWrite || 0);
     const dayRec = {
       total: dTotal + cTotal + fU.total,
       input: (uD.input + pUD.input + fD.input) + (uC.input + pUC.input + fC.input) + fU.input,
+      ...(dayCw > 0 ? { cacheWrite: dayCw } : {}),
       output: (uD.output + pUD.output + fD.output) + (uC.output + pUC.output + fC.output) + fU.output,
       cache: (uD.cache + pUD.cache + fD.cache) + (uC.cache + pUC.cache + fC.cache) + fU.cache,
       steps: (uD.steps + pUD.steps + fD.steps) + (uC.steps + pUC.steps + fC.steps) + fU.steps
@@ -8246,6 +8385,7 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
 
     grandTotalTokens += dayRec.total;
     totalInputTokens += dayRec.input;
+    totalCacheWriteTokens += dayCw;
     totalOutputTokens += dayRec.output;
     totalCacheTokens += dayRec.cache;
     totalSteps += dayRec.steps;
@@ -8253,6 +8393,7 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
     if (k.startsWith(monthPrefix)) {
       monthTokens += dayRec.total;
       currentMonthInput += dayRec.input;
+      currentMonthCacheWrite += dayCw;
       currentMonthOutput += dayRec.output;
       currentMonthCache += dayRec.cache;
       currentMonthSteps += dayRec.steps;
@@ -8350,9 +8491,12 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
     monthCliUnpriced.tokens
   );
 
-  // 9. 参考模型折算（动态本地日期口径，自动遵循 2027-01-01 3.8 Flash 恢复正价与在线价目更新）
+  // 9. 参考模型折算（动态本地日期口径，剥离 cacheWrite 并扣减失败调用避免重复计费与残差渗漏）
+  const pureTotalInputTokens = totalCacheWriteTokens > 0 ? Math.max(0, totalInputTokens - totalCacheWriteTokens) : totalInputTokens;
+  const pureCurrentMonthInput = currentMonthCacheWrite > 0 ? Math.max(0, currentMonthInput - currentMonthCacheWrite) : currentMonthInput;
   const referenceCostAll = calculateReferenceModelCost({
-    inputTokens: totalInputTokens,
+    inputTokens: pureTotalInputTokens,
+    cacheWriteTokens: totalCacheWriteTokens,
     outputTokens: totalOutputTokens,
     cacheTokens: totalCacheTokens,
     totalTokens: grandTotalTokens
@@ -8363,7 +8507,8 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
   });
 
   const referenceCostCurrentMonth = calculateReferenceModelCost({
-    inputTokens: currentMonthInput,
+    inputTokens: pureCurrentMonthInput,
+    cacheWriteTokens: currentMonthCacheWrite,
     outputTokens: currentMonthOutput,
     cacheTokens: currentMonthCache,
     totalTokens: monthTokens
@@ -8374,7 +8519,8 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
   });
 
   const referenceCostHybrid = calculateReferenceModelCost({
-    inputTokens: totalInputTokens,
+    inputTokens: pureTotalInputTokens,
+    cacheWriteTokens: totalCacheWriteTokens,
     outputTokens: totalOutputTokens,
     cacheTokens: totalCacheTokens,
     totalTokens: grandTotalTokens
@@ -8384,12 +8530,14 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
     isAggregate: true,
     knownUsage: {
       byCategory: costEstimateAll.byCategory,
+      failedByCategory: costEstimateAll.failedByCategory,
       costUSD: costEstimateAll.pricedCostUSD
     }
   });
 
   const referenceCostCurrentMonthHybrid = calculateReferenceModelCost({
-    inputTokens: currentMonthInput,
+    inputTokens: pureCurrentMonthInput,
+    cacheWriteTokens: currentMonthCacheWrite,
     outputTokens: currentMonthOutput,
     cacheTokens: currentMonthCache,
     totalTokens: monthTokens
@@ -8399,26 +8547,29 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
     isAggregate: true,
     knownUsage: {
       byCategory: costEstimateCurrentMonth.byCategory,
+      failedByCategory: costEstimateCurrentMonth.failedByCategory,
       costUSD: costEstimateCurrentMonth.pricedCostUSD
     }
   });
 
   const sumSourceMapTotals = (srcDailyMap) => {
-    let inp = 0, outp = 0, cap = 0, tot = 0, mInp = 0, mOutp = 0, mCap = 0, mTot = 0;
+    let inp = 0, cw = 0, outp = 0, cap = 0, tot = 0, mInp = 0, mCw = 0, mOutp = 0, mCap = 0, mTot = 0;
     for (const [dk, rec] of Object.entries(srcDailyMap || {})) {
       if (!rec) continue;
       inp += Number(rec.input) || 0;
+      cw += Number(rec.cacheWrite) || 0;
       outp += Number(rec.output) || 0;
       cap += Number(rec.cache) || 0;
       tot += Number(rec.total) || 0;
       if (dk.startsWith(monthPrefix)) {
         mInp += Number(rec.input) || 0;
+        mCw += Number(rec.cacheWrite) || 0;
         mOutp += Number(rec.output) || 0;
         mCap += Number(rec.cache) || 0;
         mTot += Number(rec.total) || 0;
       }
     }
-    return { inp, outp, cap, tot, mInp, mOutp, mCap, mTot };
+    return { inp, cw, outp, cap, tot, mInp, mCw, mOutp, mCap, mTot };
   };
   const deskTot = sumSourceMapTotals(mergedDesktop);
   const cliTot = sumSourceMapTotals(mergedCli);
@@ -8432,12 +8583,14 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
     desktop: buildRefCostBundle(
       deskTot.inp, deskTot.outp, deskTot.cap, deskTot.tot,
       deskTot.mInp, deskTot.mOutp, deskTot.mCap, deskTot.mTot,
-      costEstimateDesktop, costEstimateCurrentMonthDesktop, todayKey
+      costEstimateDesktop, costEstimateCurrentMonthDesktop, todayKey,
+      deskTot.cw, deskTot.mCw
     ),
     cli: buildRefCostBundle(
       cliTot.inp, cliTot.outp, cliTot.cap, cliTot.tot,
       cliTot.mInp, cliTot.mOutp, cliTot.mCap, cliTot.mTot,
-      costEstimateCli, costEstimateCurrentMonthCli, todayKey
+      costEstimateCli, costEstimateCurrentMonthCli, todayKey,
+      cliTot.cw, cliTot.mCw
     )
   };
 
@@ -10027,13 +10180,13 @@ function parseTranscriptForSessionTimeline(transcriptPath, cascadeId, convDir, s
     if (!hasTokenFields && !event.error && event.type !== 'PLANNER_RESPONSE') continue;
 
     const inp = event.input_tokens != null ? Math.max(0, Number(event.input_tokens || 0) || 0) : (u?.inputTokens != null ? Math.max(0, Number(u.inputTokens || 0) || 0) : null);
-    const cw = event.cache_creation_input_tokens != null
-      ? Math.max(0, Number(event.cache_creation_input_tokens || 0) || 0)
-      : (event.cacheCreationInputTokens != null
-        ? Math.max(0, Number(event.cacheCreationInputTokens || 0) || 0)
-        : (u?.cacheCreationInputTokens != null
-          ? Math.max(0, Number(u.cacheCreationInputTokens || 0) || 0)
-          : (u?.cacheWriteTokens != null ? Math.max(0, Number(u.cacheWriteTokens || 0) || 0) : 0)));
+    const cwSplit = extractCacheWriteSplitTokens({
+      cache_creation_input_tokens: event.cache_creation_input_tokens ?? event.cacheCreationInputTokens ?? u?.cacheCreationInputTokens ?? u?.cacheWriteTokens ?? u?.cacheWriteInputTokens,
+      cacheWrite1hTokens: event.cacheWrite1hTokens ?? event.cacheCreation1hInputTokens ?? event.ephemeral_1h_input_tokens ?? u?.cacheCreation1hInputTokens ?? u?.cacheWrite1hTokens ?? u?.ephemeral_1h_input_tokens,
+      cacheWrite5mTokens: event.cacheWrite5mTokens ?? event.cacheCreation5mInputTokens ?? event.ephemeral_5m_input_tokens ?? u?.cacheCreation5mInputTokens ?? u?.cacheWrite5mTokens ?? u?.ephemeral_5m_input_tokens,
+      cache_creation: event.cache_creation || event.cacheCreation || u?.cache_creation || u?.cacheCreation
+    });
+    const cw = cwSplit.cacheWrite;
     const outp = event.output_tokens != null ? Math.max(0, Number(event.output_tokens || 0) || 0) : (u?.outputTokens != null ? Math.max(0, Number(u.outputTokens || 0) || 0) : null);
     const cap = event.cache_read_tokens != null
       ? Math.max(0, Number(event.cache_read_tokens || 0) || 0)
@@ -10042,8 +10195,10 @@ function parseTranscriptForSessionTimeline(transcriptPath, cascadeId, convDir, s
     const thinking = (outp !== null && outp > 0) ? Math.min(outp, rawThink) : rawThink;
 
     const hasUsageNums = inp !== null || cw > 0 || cap !== null || outp !== null;
+    const evTimelineError = formatErrorValueToText(event.error, 500);
+    const evTimelineState = normalizeTranscriptEventStatus(event.status);
     const isModelErrorEvent = Boolean(
-      event.error && (
+      evTimelineError && (
         event.type === 'PLANNER_RESPONSE' ||
         event.type === 'MODEL_ERROR' ||
         event.type === 'LLM_ERROR' ||
@@ -10081,6 +10236,7 @@ function parseTranscriptForSessionTimeline(transcriptPath, cascadeId, convDir, s
       ...(modelLabel ? { modelLabel } : {}),
       inputTokens: inp,
       ...(cw > 0 ? { cacheWriteTokens: cw, cacheCreationInputTokens: cw } : {}),
+      ...(cwSplit.cacheWrite1h > 0 ? { cacheWrite1hTokens: cwSplit.cacheWrite1h, cacheWrite5mTokens: cwSplit.cacheWrite5m } : {}),
       cacheReadTokens: cap,
       cacheTokens: cap,
       outputTokens: outp,
@@ -10089,8 +10245,9 @@ function parseTranscriptForSessionTimeline(transcriptPath, cascadeId, convDir, s
       hasInputCacheFields: inp !== null || cw > 0 || cap !== null,
       ttftSec: allowDbSpeed ? (dbStep?.ttftSec ?? null) : null,
       streamingSec: allowDbSpeed ? (dbStep?.streamingSec ?? null) : null,
-      status: event.status === 'RUNNING' ? 'streaming' : 'final',
-      ...(event.error ? { error: String(event.error) } : {}),
+      status: evTimelineState.status,
+      ...(evTimelineState.outcomeStatus && evTimelineState.outcomeStatus !== 'streaming' ? { outcomeStatus: evTimelineState.outcomeStatus } : {}),
+      ...(evTimelineError ? { error: evTimelineError } : {}),
       date: validTs ? formatLocalDateKey(new Date(validTs)) : null,
       dateSource: 'transcript',
       dateIsProvisional: false,
@@ -11455,11 +11612,14 @@ const LIVE_RUNTIME_FILES = [
   'meter-collector.js',
   'meter-storage.js',
   'meter-rehydrate.js',
+  'meter-config-health.js',
+  'meter-pdf-guard.js',
   'macos-binary-utils.js',
   'asar-engine.js',
   'modules-config.js',
   'modular-installer.js',
-  'rehydrate/rehydrate_after_compact.py'
+  'rehydrate/rehydrate_after_compact.py',
+  'scripts/pdf_slice_guard.py'
 ];
 
 function getLiveRuntimeDir(customStateDir = null) {
@@ -12257,6 +12417,7 @@ module.exports = {
   resolveAccountCustomPlan,
   getPluginSettings,
   savePluginSettings,
+  stripRendererPathOverrides,
   DEFAULT_VIEW_PREFS,
   sanitizeDefaultViewPrefs,
   sanitizeSessionCockpitLayout,
