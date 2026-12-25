@@ -417,11 +417,13 @@ test('CR-T1: Rehydrate 官方摘要去重防止数字反转/极性相反误删�
     '  ],',
     '  "corrections": [',
     '    {"step": 3, "text": "端口从 8080 改为 9090"},',
-    '    {"step": 4, "text": "端口从8080改为9090"}',
+    '    {"step": 4, "text": "端口从8080改为9090"},',
+    '    {"step": 5, "text": "Always configure the main production API server listen port from 8080 to 9090."},',
+    '    {"step": 6, "text": "必须把主生产网关服务监听端口从8080改为9090."}',
     '  ],',
     '  "completed": [], "pending": [], "failed": [], "modified_files": []',
     '}',
-    'summary = "其他模块不能用。不允许启用自动备份。生产数据库可随意修改。端口从 9090 改为 8080。端口从9090改为8080。"',
+    'summary = "其他模块不能用。不允许启用自动备份。生产数据库可随意修改。端口从 9090 改为 8080。端口从9090改为8080。Always configure the main production API server listen port from 9090 to 8080.\\n必须把主生产网关服务监听端口从9090改为8080."',
     'out_ledger, deduped = mod._dedup_ledger_against_summary(ledger, summary)',
     'redacted = mod._redact("curl https://api.example.com/v1?token=SUPERSECRET999 && run secret=MYINLINE123456")',
     'print(json.dumps({"deduped": deduped, "constraints": len(out_ledger["constraints"]), "corrections": len(out_ledger["corrections"]), "redacted": redacted}, ensure_ascii=False))'
@@ -429,9 +431,9 @@ test('CR-T1: Rehydrate 官方摘要去重防止数字反转/极性相反误删�
 
   const raw = execFileSync('python', ['-X', 'utf8', '-c', pyCode], { encoding: 'utf8', windowsHide: true });
   const parsed = JSON.parse(raw.trim());
-  assert.equal(parsed.deduped, 0, '极性相反与中英文（含无空格）数字顺序反转条目绝不可被去重误删');
+  assert.equal(parsed.deduped, 0, '极性相反与中英文（含无空格与句尾英文句号）数字顺序反转条目绝不可被去重误删');
   assert.equal(parsed.constraints, 2);
-  assert.equal(parsed.corrections, 2);
+  assert.equal(parsed.corrections, 4);
   assert.equal(parsed.redacted.includes('SUPERSECRET999'), false);
   assert.equal(parsed.redacted.includes('MYINLINE123456'), false);
 });
@@ -697,5 +699,62 @@ test('CR-R2-Major1: 账本合并处理“流式重试429->最终成功”清错�
     assert.equal(recC.costUSD, 0);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('CR-R3-MinorA: transcript 同 eventId 先 RUNNING+error 后无错 DONE 时彻底清错并正常计费', async () => {
+  const tmpRoot = makeTempDir('ag-cr-transcript-recover-');
+  try {
+    const agDir = path.join(tmpRoot, 'antigravity');
+    const stateDir = path.join(tmpRoot, 'state');
+    const cid = '55555555-5555-5555-5555-555555555555';
+    const logsDir = path.join(agDir, 'brain', cid, '.system_generated', 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    fs.mkdirSync(stateDir, { recursive: true });
+
+    const lines = [
+      JSON.stringify({
+        created_at: '2026-12-25T10:00:00Z',
+        step_index: 2,
+        cascadeId: cid,
+        response_id: 'resp-tr-recover-1',
+        model: 'gemini-4-neon',
+        input_tokens: 100000,
+        cache_read_tokens: 0,
+        output_tokens: 1000,
+        status: 'RUNNING',
+        error: 'HTTP 429 Too Many Requests'
+      }),
+      JSON.stringify({
+        created_at: '2026-12-25T10:00:05Z',
+        step_index: 2,
+        cascadeId: cid,
+        response_id: 'resp-tr-recover-1',
+        model: 'gemini-4-neon',
+        input_tokens: 100000,
+        cache_read_tokens: 0,
+        output_tokens: 10000,
+        status: 'DONE'
+      })
+    ].join('\n') + '\n';
+    fs.writeFileSync(path.join(logsDir, 'transcript.jsonl'), lines, 'utf8');
+
+    const res = await collector.collectTokenHistoryAsync({
+      agDir,
+      cliDir: path.join(tmpRoot, 'empty-cli'),
+      stateDir,
+      skipWsl: true,
+      skipPricingSync: true
+    });
+    assert.equal(res.costEstimate.failedCallsCount, 0, '同 eventId 后续无错 DONE 必须清除流式阶段旧 error');
+    assert.equal(Number(res.costEstimate.pricedCostUSD.toFixed(4)), 0.45);
+    const ledger = collector.loadPricingLedger(agDir);
+    const rec = ledger.calls['resp-tr-recover-1'];
+    assert.ok(rec);
+    assert.equal(rec.error, undefined);
+    assert.equal(rec.failedCostUSD, undefined);
+    assert.equal(Number(rec.costUSD.toFixed(4)), 0.45);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

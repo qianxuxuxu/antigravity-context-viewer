@@ -1868,10 +1868,10 @@ def _is_covered_by_official_summary(item_text: str, summary_ctx: dict, strict: b
         line_has_neg = any(w in best_line_lower for w in neg_words)
         if item_has_neg != line_has_neg:
             return False
-        # Require ordered numeric sequence match (compatible with CJK no-space text e.g. "端口从8080改为9090")
-        item_nums = re.findall(r"(?<![A-Za-z0-9_.])\d+(?:\.\d+)?(?![A-Za-z0-9_.])", core_lower)
+        # Require ordered numeric sequence match (compatible with CJK no-space text and trailing ASCII period e.g. "to 9090.")
+        item_nums = re.findall(r"(?<![A-Za-z0-9_])(?<!\d\.)\d+(?:\.\d+)?(?![A-Za-z0-9_]|\.\d)", core_lower)
         if len(item_nums) >= 2:
-            line_nums = re.findall(r"(?<![A-Za-z0-9_.])\d+(?:\.\d+)?(?![A-Za-z0-9_.])", best_line_lower)
+            line_nums = re.findall(r"(?<![A-Za-z0-9_])(?<!\d\.)\d+(?:\.\d+)?(?![A-Za-z0-9_]|\.\d)", best_line_lower)
             it_i = 0
             for ln_num in line_nums:
                 if ln_num == item_nums[it_i]:

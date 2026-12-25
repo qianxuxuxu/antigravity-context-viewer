@@ -7558,10 +7558,11 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
         if (existingReq) {
           // 跨根/流式重复事件绝不重复累加 Token；仅当新行包含更完整用量、流式终态或更优模型标识时就地更新原记录
           const isTerminalTransition = existingReq.status === 'streaming' && rec.status && rec.status !== 'streaming';
+          const isErrorRecoveryTransition = isFailedOrCanceledCall(existingReq) && rec.status === 'final' && !rec.error && (!rec.outcomeStatus || rec.outcomeStatus === 'success');
           const isUsageUpdated = (
             rec.tot > existingReq.totalTokens ||
             (rec.tot === existingReq.totalTokens && rec.outp > existingReq.outputTokens) ||
-            (isTerminalTransition && rec.tot >= existingReq.totalTokens)
+            ((isTerminalTransition || isErrorRecoveryTransition) && rec.tot >= existingReq.totalTokens)
           );
           if (isUsageUpdated) {
             existingReq.inputTokens = rec.inp;
@@ -7587,8 +7588,15 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
             existingReq.thinkingTokens = rec.thinking;
             existingReq.totalTokens = rec.tot;
             existingReq.status = rec.status || existingReq.status;
-            if (rec.outcomeStatus) existingReq.outcomeStatus = rec.outcomeStatus;
-            if (rec.error) existingReq.error = rec.error;
+            if (rec.status === 'final' && !rec.error && (!rec.outcomeStatus || rec.outcomeStatus === 'success')) {
+              delete existingReq.error;
+              delete existingReq.errorClassification;
+              delete existingReq.failedCostUSD;
+              existingReq.outcomeStatus = 'success';
+            } else {
+              if (rec.outcomeStatus) existingReq.outcomeStatus = rec.outcomeStatus;
+              if (rec.error) existingReq.error = rec.error;
+            }
             existingReq.date = dateKey;
             if (rec.created_at) existingReq.created_at = rec.created_at;
             existingReq.timestamp = parsedDate.getTime();
@@ -7612,6 +7620,8 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
             existingReq.costUSD = failedExisting ? 0 : (enrichedCost.costUSD ?? 0);
             if (failedExisting && enrichedCost.isPriced && (enrichedCost.costUSD ?? 0) > 0) {
               existingReq.failedCostUSD = enrichedCost.costUSD;
+            } else {
+              delete existingReq.failedCostUSD;
             }
           }
           if (existingReq.ttftSec == null && rec.ttftSec != null) existingReq.ttftSec = rec.ttftSec;
