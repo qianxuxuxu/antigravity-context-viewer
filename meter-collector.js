@@ -20,39 +20,106 @@ const origFsMethods = {
   existsSync: fs.existsSync
 };
 const { safeWriteJsonSync, safeReadJsonSync, withFileLockSync, withFileLockAsync } = require('./meter-storage');
-const {
-  buildCliProxyEnv,
-  detectProxyConfig,
-  parseAndValidateProxyUrl,
-  matchesNoProxy,
-  redactProxyUrl,
-  openSocks5Tunnel,
-  openHttpConnectTunnel,
-  requestWithProxyTunnel,
-  classifyRequestTimeoutPhase,
-  sanitizeDiagnosticErrorText
-} = require('./meter-proxy');
-const {
-  conversationWorkspaces,
-  extractWorkspacePathFromUri,
-  extractWorkspaceFromTrajectory,
-  extractWorkspaceFromTranscriptFile,
-  resolveCliExecutable,
-  resolveCliWorkspace,
-  launchCliSession
-} = require('./meter-cli-launcher');
-const {
-  analyzeBinaryAsync: getContextUnlockStatus,
-  analyzeBinary,
-  analyzeBinaryAsync,
-  applyUnlock: applyContextUnlock,
-  applyUnlockAsync: applyContextUnlockAsync,
-  restoreUnlock: restoreContextUnlock,
-  restoreUnlockAsync: restoreContextUnlockAsync,
-  validateContextLimit,
-  DEFAULT_CHECKPOINT_TOKENS,
-  AUTHOR_INFO: CONTEXT_UNLOCK_AUTHOR
-} = require('./meter-context-unlock');
+
+// 轻量内联工具（替代已移除的 meter-proxy / meter-cli-launcher / meter-context-unlock 依赖）
+const DEFAULT_CHECKPOINT_TOKENS = 256000;
+const conversationWorkspaces = new Map();
+
+function sanitizeDiagnosticErrorText(errOrText) {
+  const raw = errOrText instanceof Error ? (errOrText.message || String(errOrText)) : String(errOrText || '');
+  return raw
+    .replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^@\s/]+)@/g, '$1')
+    .replace(/([A-Za-z]:\\Users\\)[^\\\s/"']+/gi, '$1<USER>')
+    .replace(/(\/(?:Users|home)\/)[^/\s"'\\:]+/g, '$1<USER>')
+    .replace(/\b(access_token|refresh_token|id_token|api_key|apikey|token|password|passwd|secret)\s*[:=]\s*([^\s&;,]+)/gi, '$1=<REDACTED>')
+    .replace(/\r?\n/g, ' ')
+    .trim()
+    .slice(0, 320);
+}
+
+function extractWorkspacePathFromUri(uri) {
+  if (!uri || typeof uri !== 'string') return '';
+  const trimmed = uri.trim();
+  if (!trimmed || /^(?:ssh|vscode-remote|remote|https?):/i.test(trimmed)) return '';
+  try {
+    return trimmed.startsWith('file:') ? fileURLToPath(trimmed) : trimmed;
+  } catch {
+    return '';
+  }
+}
+
+function extractWorkspaceFromTrajectory(trajectory) {
+  if (!trajectory || typeof trajectory !== 'object') return '';
+  const meta = trajectory.metadata || trajectory.trajectoryMetadata || {};
+  const candidates = [];
+  if (Array.isArray(meta.workspaceUris)) candidates.push(...meta.workspaceUris);
+  if (Array.isArray(meta.workspaces)) {
+    for (const ws of meta.workspaces) {
+      if (ws?.workspaceFolderAbsoluteUri) candidates.push(ws.workspaceFolderAbsoluteUri);
+      if (ws?.gitRootAbsoluteUri) candidates.push(ws.gitRootAbsoluteUri);
+    }
+  }
+  for (const c of candidates) {
+    const p = extractWorkspacePathFromUri(c);
+    if (p) return p;
+  }
+  return '';
+}
+
+function validateContextLimit(rawVal) {
+  const n = Number(rawVal);
+  if (!Number.isFinite(n) || n < 16384 || n > 2097152) {
+    return { ok: false, error: '上下文长度限制须在 16,384 至 2,097,152 之间' };
+  }
+  return { ok: true, limitTokens: Math.round(n) };
+}
+
+function simpleHttpsJsonRequest(urlStr, options = {}) {
+  return new Promise((resolve, reject) => {
+    let parsed;
+    try {
+      parsed = new URL(urlStr);
+    } catch (e) {
+      return reject(new Error(`无效 URL: ${urlStr}`));
+    }
+    const transport = parsed.protocol === 'http:' ? http : https;
+    const timeoutMs = Number(options.timeoutMs) || 12000;
+    const maxBytes = Number(options.maxBytes) || 24 * 1024 * 1024;
+    const req = transport.request({
+      hostname: parsed.hostname,
+      port: parsed.port || (parsed.protocol === 'http:' ? 80 : 443),
+      path: parsed.pathname + parsed.search,
+      method: options.method || 'GET',
+      headers: options.headers || {}
+    }, res => {
+      const chunks = [];
+      let total = 0;
+      res.on('data', chunk => {
+        total += chunk.length;
+        if (total > maxBytes) {
+          req.destroy(new Error('响应体积超过上限'));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        let json = null;
+        try { json = JSON.parse(text); } catch { }
+        resolve({
+          ok: res.statusCode >= 200 && res.statusCode < 300,
+          status: res.statusCode || 0,
+          headers: res.headers || {},
+          text,
+          json
+        });
+      });
+    });
+    req.setTimeout(timeoutMs, () => req.destroy(new Error(`请求超时 (${timeoutMs}ms)`)));
+    req.on('error', reject);
+    req.end();
+  });
+}
 const {
   analyzeSteps,
   buildSessionCompositionBreakdown,
@@ -259,17 +326,15 @@ async function fetchPricingFeedJson(urlStr, options = {}) {
   }
   let currentUrl = urlStr;
   for (let hop = 0; hop <= 3; hop++) {
-    const res = await requestWithProxyTunnel(currentUrl, {
+    const res = await simpleHttpsJsonRequest(currentUrl, {
       method: 'GET',
       timeoutMs: Number(options.timeoutMs) || 12000,
       maxBytes: 24 * 1024 * 1024,
-      stage: 'pricing_sync',
       headers: {
         'User-Agent': `AntigravityContextMeter/${PROJECT_VERSION}`,
         'Accept': 'application/json',
         'Accept-Encoding': 'identity'
-      },
-      ...(options.proxyUrl ? { proxyUrl: options.proxyUrl } : {})
+      }
     });
     if (res.status >= 300 && res.status < 400 && res.headers?.location && hop < 3) {
       const nextUrl = new URL(res.headers.location, currentUrl);
@@ -805,34 +870,6 @@ function request(origin, method, body, token, signal = null) {
   });
 }
 
-function pythonScan(items, signal = null) {
-  const task = pythonQueue.then(() => {
-    if (signal?.aborted) return items.map(item => ({ key: item.key, ...empty(), status: 'unknown', unknownParts: ['扫描已切换会话取消'] }));
-    return runPythonScan(items, signal);
-  });
-  pythonQueue = task.catch(() => { });
-  return task;
-}
-
-function runPythonScan(items, signal = null) {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) return resolve(items.map(item => ({ key: item.key, ...empty(), status: 'unknown', unknownParts: ['扫描已切换会话取消'] })));
-    const py = resolvePython();
-    if (!py) return reject(new Error('本地 Python 解析环境不可用'));
-    const source = fs.readFileSync(path.join(__dirname, 'attachment_scan.py'), 'utf8');
-    const child = spawn(py, ['-I', '-c', source, '--json-lines'], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
-    let output = '', errors = '', timedOut = false, aborted = false;
-    const completed = [];
-    const onAbort = () => { aborted = true; try { child.kill(); } catch { } };
-    if (signal) signal.addEventListener('abort', onAbort, { once: true });
-    const timer = setTimeout(() => { timedOut = true; child.kill(); }, 120000);
-    child.stdout.on('data', chunk => { output += chunk; let at; while ((at = output.indexOf('\n')) >= 0) { const line = output.slice(0, at).trim(); output = output.slice(at + 1); if (line) { try { completed.push(JSON.parse(line)); } catch { } } } }); child.stderr.on('data', chunk => { if (errors.length < 1000) errors += chunk; });
-    child.on('error', e => { clearTimeout(timer); if (signal) signal.removeEventListener('abort', onAbort); reject(e); });
-    child.on('close', code => { clearTimeout(timer); if (signal) signal.removeEventListener('abort', onAbort); const reason = aborted ? '扫描已切换会话取消' : timedOut ? '扫描超时，未完成部分不计为零' : code !== 0 ? '解析进程失败：' + errors.slice(0, 160) : '附件没有返回解析结果'; const done = new Set(completed.map(v => v.key)); for (const item of items) if (!done.has(item.key)) completed.push({ key: item.key, ...empty(), status: 'unknown', unknownParts: [reason] }); resolve(completed); });
-    child.stdin.on('error', () => { }); child.stdin.end(JSON.stringify(items));
-  });
-}
-
 function getImageDimensions(buf) {
   try {
     if (buf.length >= 24 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47) {
@@ -1020,18 +1057,50 @@ async function scanFiles(media, scanOptions = {}) {
     } catch (e) { results.set(item.uri, { ...empty(), status: 'unknown', unknownParts: [item.reason || e.message] }); }
   }
   if (work.length && !signal?.aborted) {
-    try {
-      const parsed = await pythonScan(work.map(({ key, path }) => ({ key, path })), signal);
-      for (const result of parsed) {
-        const job = work.find(w => w.key === result.key);
-        if (job) {
-          if (result && result.status !== 'unknown') {
-            setBoundedMap(filesCache, job.cacheKey, result, FILES_CACHE_MAX_ENTRIES);
+    const TEXT_EXTS = new Set(['.txt', '.md', '.json', '.js', '.ts', '.tsx', '.jsx', '.py', '.css', '.html', '.xml', '.yml', '.yaml', '.csv', '.log', '.sh', '.ps1', '.sql', '.go', '.rs', '.java', '.c', '.cpp', '.h']);
+    const IMG_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp']);
+    for (const job of work) {
+      if (signal?.aborted) break;
+      try {
+        const ext = path.extname(job.path).toLowerCase();
+        const st = await fs.promises.stat(job.path);
+        let parsedRes = null;
+        if (IMG_EXTS.has(ext)) {
+          const fh = await fs.promises.open(job.path, 'r');
+          try {
+            const head = Buffer.alloc(Math.min(65536, st.size));
+            await fh.read(head, 0, head.length, 0);
+            const dims = getImageDimensions(head);
+            const [low, high] = calcImageTokens(dims.width, dims.height);
+            parsedRes = {
+              status: 'parsed',
+              width: dims.width,
+              height: dims.height,
+              dimensions: dims.width ? `${dims.width}×${dims.height}` : null,
+              chars: 0,
+              bytes: st.size,
+              low,
+              high,
+              unknownParts: []
+            };
+          } finally {
+            await fh.close().catch(() => { });
           }
-          results.set(job.key, result);
+        } else if (TEXT_EXTS.has(ext) && st.size <= 2 * 1024 * 1024) {
+          const text = await fs.promises.readFile(job.path, 'utf8');
+          const m = measure(text);
+          parsedRes = { status: 'parsed', chars: text.length, bytes: st.size, low: m.low, high: m.high, unknownParts: [] };
+        } else {
+          parsedRes = { ...empty(), bytes: st.size, status: 'unknown', unknownParts: ['未启用二进制附件深度解析'] };
         }
+        if (parsedRes.status !== 'unknown') {
+          setBoundedMap(filesCache, job.cacheKey, parsedRes, FILES_CACHE_MAX_ENTRIES);
+        }
+        results.set(job.key, parsedRes);
+      } catch (e) {
+        results.set(job.key, { ...empty(), status: 'unknown', unknownParts: [e.message] });
       }
-    } catch (e) { for (const job of work) results.set(job.key, { ...empty(), status: 'unknown', unknownParts: [e.message] }); }
+    }
   }
   return media.map(item => ({ ...item, ...(results.get(item.uri) || { ...empty(), status: 'unknown', unknownParts: ['未返回附件统计'] }), uri: undefined, key: undefined }));
 }
@@ -5184,6 +5253,15 @@ async function fetchQuotaSnapshotFromHost(options = {}) {
 }
 
 async function fetchUserStatusFromHost(options = {}) {
+  if (options && typeof options.hostFetcher === 'function') {
+    const fetched = await options.hostFetcher();
+    if (!fetched) return null;
+    return fetchUserStatusFromHost({
+      ...options,
+      hostFetcher: undefined,
+      userStatus: fetched
+    });
+  }
   if (options && options.userStatus !== undefined) {
     if (!options.userStatus) return null;
     const parsed = parseUserPlanStatus(options.userStatus);
@@ -10248,28 +10326,15 @@ function requestGithubUrl(rawUrl, options = {}) {
         headers.Authorization = `Bearer ${String(token).trim()}`;
       }
 
-      const proxyInfo = options.useProxy === false
-        ? null
-        : detectProxyConfig(options.proxyConfigOptions || {});
-      const pluginProxyConfigured = Boolean(proxyInfo && proxyInfo.enabled && proxyInfo.httpProxy);
-      const bypassMatched = pluginProxyConfigured
-        ? Boolean(matchesNoProxy(parsedUrl.hostname, proxyInfo.noProxy))
-        : false;
-      const parsedProxy = pluginProxyConfigured && !bypassMatched
-        ? parseAndValidateProxyUrl(proxyInfo.httpProxy)
-        : null;
-      const willUseProxyTunnel = Boolean(pluginProxyConfigured && !bypassMatched);
       const hopEntry = {
         phase,
         hop: redirectCount + 1,
         host: parsedUrl.hostname,
         port: Number(parsedUrl.port) || 443,
-        proxySource: willUseProxyTunnel
-          ? 'plugin_config'
-          : (bypassMatched ? 'plugin_bypass' : (options.useProxy === false ? 'disabled' : 'direct')),
-        proxyProtocol: parsedProxy?.ok ? parsedProxy.protocol : 'direct',
-        proxyEndpoint: (pluginProxyConfigured && !bypassMatched) ? redactProxyUrl(proxyInfo.httpProxy) : null,
-        bypassMatched,
+        proxySource: 'direct',
+        proxyProtocol: 'direct',
+        proxyEndpoint: null,
+        bypassMatched: false,
         outcome: 'pending',
         timeoutPhase: null,
         durationMs: 0,
@@ -10290,7 +10355,7 @@ function requestGithubUrl(rawUrl, options = {}) {
         settledOuter = true;
         hopEntry.durationMs = Date.now() - startMs;
         hopEntry.outcome = 'error';
-        hopEntry.timeoutPhase = hopEntry.timeoutPhase || classifyRequestTimeoutPhase(err, willUseProxyTunnel);
+        hopEntry.timeoutPhase = hopEntry.timeoutPhase || (/timeout|timed out/i.test(String(err?.message || '')) ? 'request_timeout' : null);
         hopEntry.error = sanitizeDiagnosticErrorText(err);
         if (err && typeof err === 'object' && !err.diagnostics) {
           err.diagnostics = {
@@ -10305,45 +10370,8 @@ function requestGithubUrl(rawUrl, options = {}) {
             hops: hopTrace.map(h => ({ ...h }))
           };
         }
-        try {
-          console.warn('[Update Diagnostics]', JSON.stringify({
-            phase: hopEntry.phase,
-            hop: hopEntry.hop,
-            host: hopEntry.host,
-            port: hopEntry.port,
-            proxySource: hopEntry.proxySource,
-            proxyProtocol: hopEntry.proxyProtocol,
-            proxyEndpoint: hopEntry.proxyEndpoint,
-            bypassMatched: hopEntry.bypassMatched,
-            timeoutPhase: hopEntry.timeoutPhase,
-            durationMs: hopEntry.durationMs,
-            error: hopEntry.error
-          }));
-        } catch { }
         reject(err);
       };
-
-      if (willUseProxyTunnel) {
-        if (!parsedProxy || !parsedProxy.ok) {
-          return finishReject(new Error(`代理配置无效: ${parsedProxy?.error || '无法解析代理地址'}`));
-        }
-        const targetPort = Number(parsedUrl.port) || 443;
-        const tunnelPromise = (parsedProxy.protocol === 'socks5:' || parsedProxy.protocol === 'socks5h:')
-          ? openSocks5Tunnel(parsedProxy, parsedUrl.hostname, targetPort, timeoutMs)
-          : openHttpConnectTunnel(parsedProxy, parsedUrl.hostname, targetPort, timeoutMs, {
-            ca: options.proxyCa || options.ca,
-            rejectUnauthorized: options.proxyRejectUnauthorized
-          });
-        // 代理已启用且未命中绕过规则时，隧道失败必须立即报错，绝不静默改走直连
-        tunnelPromise.then(
-          socket => doRequest(socket),
-          err => {
-            hopEntry.timeoutPhase = 'proxy_tunnel_connect';
-            finishReject(err);
-          }
-        );
-        return;
-      }
 
       doRequest(null);
 
@@ -11055,25 +11083,12 @@ const LIVE_RUNTIME_FILES = [
   'meter-renderer.js',
   'meter-collector.js',
   'meter-storage.js',
-  'meter-proxy.js',
-  'meter-cli-launcher.js',
-  'meter-cli-monitor.js',
-  'meter-cli-adapter.js',
-  'meter-cli-companion.js',
-  'meter-cli-ui.js',
   'meter-rehydrate.js',
-  'meter-context-unlock.js',
-  'meter-enhance.js',
-  'meter-accounts.js',
-  'meter-next-prompt.js',
   'macos-binary-utils.js',
-  'attachment_scan.py',
   'asar-engine.js',
   'modules-config.js',
   'modular-installer.js',
-  'rehydrate/rehydrate_after_compact.py',
-  'i18n/zh-CN.json',
-  'i18n/i18n-runtime.js'
+  'rehydrate/rehydrate_after_compact.py'
 ];
 
 function getLiveRuntimeDir(customStateDir = null) {
@@ -11834,7 +11849,6 @@ module.exports = {
   loadIncrementalTranscriptRecords,
   transcriptFileCache,
   parseStepFallbackKey,
-  pythonScan,
   resolvePython,
   isCompanionOrTempFile,
   formatLocalDateKey,
@@ -11876,10 +11890,6 @@ module.exports = {
   sanitizeDefaultViewPrefs,
   sanitizeSessionCockpitLayout,
   sanitizeContextPreferenceEntry,
-  resolveCliExecutable,
-  resolveCliWorkspace,
-  buildCliProxyEnv,
-  launchCliSession,
   SUBSCRIPTION_ACQUISITION_PRESETS,
   checkUpdateAsync,
   applyUpdateAsync,
@@ -11900,13 +11910,5 @@ module.exports = {
   OFFICIAL_RELEASES_LATEST,
   OFFICIAL_RELEASES_WEB_BASE,
   resolveNodeRuntime,
-  OFFICIAL_REPO,
-  openHttpConnectTunnel,
-  openSocks5Tunnel,
-  getContextUnlockStatus,
-  applyContextUnlock,
-  applyContextUnlockAsync,
-  restoreContextUnlock,
-  restoreContextUnlockAsync,
-  CONTEXT_UNLOCK_AUTHOR
+  OFFICIAL_REPO
 };

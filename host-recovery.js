@@ -83,7 +83,7 @@ function loadManifestForTarget(stateDir, asarPath) {
 
 function checkHasPriorInstallHistory(stateDir, manifestInfo, disk) {
   if (manifestInfo && manifestInfo.manifest) return true;
-  if (disk && (disk.meter || disk.chinese || disk.proxy)) return true;
+  if (disk && disk.meter) return true;
   const backupDir = path.join(stateDir, 'backups');
   if (fs.existsSync(backupDir)) {
     try {
@@ -274,18 +274,12 @@ function inspectHostRecoveryState(options = {}) {
   const hostVersion = preflight.hostVersion || null;
   const hasPriorHistory = checkHasPriorInstallHistory(stateDir, manifestInfo, disk);
   const savedModules = {
-    meter: cfg.modules?.meter?.enabled !== false,
-    chinese: cfg.modules?.chinese?.enabled === true,
-    proxy: cfg.modules?.proxy?.enabled === true
-  };
-  const savedEnhanceIntent = {
-    promptTier: cfg.modules?.enhance?.promptTier ?? null,
-    chineseTitle: cfg.modules?.enhance?.chineseTitle ?? null
+    meter: cfg.modules?.meter?.enabled !== false
   };
 
   let state = 'healthy';
   let reason = 'ok';
-  const hasAnyPluginTrace = Boolean(disk.meter || disk.chinese || disk.proxy || preflight.hasPluginTraceInUtils);
+  const hasAnyPluginTrace = Boolean(disk.meter || preflight.hasPluginTraceInUtils);
 
   if (!preflight.structureValid && preflight.reason === 'host_asar_corrupted_or_unreadable') {
     state = 'partial_or_corrupted';
@@ -298,13 +292,9 @@ function inspectHostRecoveryState(options = {}) {
       state = 'not_installed';
       reason = 'no_prior_installation';
     }
-  } else if (
-    !disk.meterReady
-    || (savedModules.chinese && !disk.chineseReady)
-    || (savedModules.proxy && !disk.proxyReady)
-  ) {
+  } else if (!disk.meterReady) {
     state = 'partial_or_corrupted';
-    reason = disk.meterReason || disk.chineseReason || disk.proxyReason || 'incomplete_disk_modules';
+    reason = disk.meterReason || 'incomplete_disk_modules';
   } else if (
     manifestInfo.manifest?.version
     && hostVersion
@@ -331,7 +321,6 @@ function inspectHostRecoveryState(options = {}) {
     expectedPluginVersion: PROJECT_VERSION,
     disk,
     savedModules,
-    savedEnhanceIntent,
     backupsByVersion: manifestInfo.manifest?.backupsByVersion || {},
     preflight
   };
@@ -444,44 +433,6 @@ async function recoverHostInstallation(options = {}) {
     throw err;
   }
 
-  let enhanceRecovery = { attempted: false, skipped: true, reason: 'no_saved_enhance_intent' };
-  const intent = inspected.savedEnhanceIntent || {};
-  const hasEnhanceIntent = Boolean(intent.promptTier || intent.chineseTitle);
-  const canRecoverEnhance = options.recoverEnhance !== false
-    && hasEnhanceIntent
-    && (Array.isArray(options.enhanceTargets) || !isIsolatedTestPath(inspected.stateDir));
-
-  if (canRecoverEnhance) {
-    enhanceRecovery = { attempted: true, skipped: false };
-    try {
-      const { getEnhanceStatusAsync, applyEnhancePatchAsync } = require('./meter-enhance');
-      const enhanceOpts = {
-        agDir: inspected.stateDir,
-        ...(Array.isArray(options.enhanceTargets) ? { targets: options.enhanceTargets } : {}),
-        ...(options._platform ? { platform: options._platform } : {}),
-        ...(options._arch ? { arch: options._arch } : {})
-      };
-      const st = await getEnhanceStatusAsync({ ...enhanceOpts, skipProcessCheck: true });
-      if (st?.supported !== false) {
-        const applied = await applyEnhancePatchAsync(
-          {
-            ...(intent.promptTier ? { promptTier: intent.promptTier } : {}),
-            ...(intent.chineseTitle ? { chineseTitle: intent.chineseTitle } : {})
-          },
-          enhanceOpts
-        );
-        enhanceRecovery.ok = Boolean(applied?.ok);
-        enhanceRecovery.result = applied;
-      } else {
-        enhanceRecovery.skipped = true;
-        enhanceRecovery.reason = st?.reason || 'enhance_unsupported_on_platform';
-      }
-    } catch (enhErr) {
-      enhanceRecovery.ok = false;
-      enhanceRecovery.error = enhErr?.message || String(enhErr);
-    }
-  }
-
   invalidateDiskModulesCache();
   const diskAfter = inspectDiskModules(inspected.asarPath);
   const manifestPath = path.join(inspected.stateDir, 'installation.json');
@@ -507,7 +458,6 @@ async function recoverHostInstallation(options = {}) {
     backupsByVersion: latestManifest?.backupsByVersion || manifest?.backupsByVersion || {},
     diskAfter,
     manifest: latestManifest,
-    enhanceRecovery,
     inspectedBefore: inspected
   };
 }

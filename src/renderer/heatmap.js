@@ -876,27 +876,6 @@
       sumActiveAvgEl.removeAttribute('data-cny-display');
     }
 
-    if ((viewType === 'monthly' || viewType === 'yearly') && subRatioWrapEl && subRatioEl) {
-      const plan = resolveEffectivePlanStatus(ANTIGRAVITY_TOKEN_DATA.planStatus, ANTIGRAVITY_TOKEN_DATA.customPlanSettings);
-      const paidVal = plan.actualPricePaid ?? plan.pricePaid ?? plan.officialPriceMonthly ?? null;
-      const isZeroCost = plan.isZeroExtraCost || paidVal === 0;
-      if (!isZeroCost && paidVal > 0 && costAgg.totalCostUSD > 0) {
-        const subMonthlyUSD = convertCurrencyUi(paidVal, plan.currency || 'USD', 'USD', plan.region)
-          ?? (plan.actualPricePaidUSD || (plan.actualPricePaidCNY ? plan.actualPricePaidCNY / 6.72 : paidVal));
-        if (subMonthlyUSD > 0) {
-          const ratio = (costAgg.totalCostUSD / (viewType === 'yearly' ? subMonthlyUSD * 12 : subMonthlyUSD)).toFixed(1);
-          subRatioEl.textContent = t('heat.roi', { ratio });
-          subRatioWrapEl.style.display = 'inline-flex';
-        } else {
-          subRatioWrapEl.style.display = 'none';
-        }
-      } else {
-        subRatioWrapEl.style.display = 'none';
-      }
-    } else if (subRatioWrapEl) {
-      subRatioWrapEl.style.display = 'none';
-    }
-
     renderPeriodSavingsAdvisor(viewType, dateKeys, costAgg);
   }
 

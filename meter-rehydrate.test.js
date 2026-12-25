@@ -680,9 +680,8 @@ test('5. 渲染层界面控制、推荐配置联动、白名单链接与三语�
   assert.equal(core.isValidExternalUrl('https://evil.example.com/agy-rehydrate.pages.dev'), false);
 
   const templateHtml = fs.readFileSync(path.join(__dirname, 'src', 'renderer', 'template.html'), 'utf8');
-  const recRehydrateTag = templateHtml.match(/<input\b[^>]*\bid="chk-rec-rehydrate"[^>]*>/);
-  assert.ok(recRehydrateTag, 'template.html 必须包含 chk-rec-rehydrate 复选框');
-  assert.equal(/\bchecked\b/i.test(recRehydrateTag[0]), false, 'chk-rec-rehydrate 在推荐配置中默认必须未勾选');
+  assert.ok(templateHtml.includes('id="rehydrate-hook-card"'), 'template.html 必须包含 #rehydrate-hook-card 卡片');
+  assert.ok(templateHtml.includes('id="btn-rehydrate-switch"'), 'template.html 必须包含 #btn-rehydrate-switch 开关');
 
   const h = createRendererHarness();
   try {
@@ -731,7 +730,7 @@ test('5. 渲染层界面控制、推荐配置联动、白名单链接与三语�
       }
     };
 
-    h.elements.get('btn-ctx-settings').click();
+    h.elements.get('btn-quick-settings').click();
     await h.flush();
 
     assert.equal(h.elements.get('rehydrate-badge').textContent, '未开启');
@@ -772,30 +771,6 @@ test('5. 渲染层界面控制、推荐配置联动、白名单链接与三语�
     assert.equal(calls.restore, 1);
     assert.deepEqual(restorePayloads[0], { force: true });
     assert.equal(h.elements.get('rehydrate-badge').textContent, '未开启');
-
-    // 推荐配置勾选框联动启用与「全部恢复官方默认」（默认恢复不得传 force: true）
-    h.elements.get('chk-rec-prompt').checked = false;
-    h.elements.get('chk-rec-title').checked = false;
-    h.elements.get('chk-rec-lang').checked = false;
-    h.elements.get('chk-rec-ctx').checked = false;
-    h.elements.get('chk-rec-rehydrate').checked = true;
-    h.elements.get('btn-enhance-preset-apply').click();
-    h.elements.get('btn-enhance-confirm-go').click();
-    await h.flush();
-    assert.equal(calls.apply, 2);
-
-    h.elements.get('btn-enhance-restore-all').click();
-    h.elements.get('btn-enhance-confirm-go').click();
-    await h.flush();
-    assert.equal(calls.restore, 2);
-    assert.deepEqual(restorePayloads[1], {});
-
-    // 点击参考方案外链时应显示「参考方案页面」提示，而非「原作者帖子」
-    h.sandbox.window.contextMeterAPI.openExternal = async () => ({ ok: true });
-    h.elements.get('link-rehydrate-author').trigger('click', { preventDefault() {}, stopPropagation() {} });
-    await h.flush();
-    assert.match(h.elements.get('rehydrate-link-toast').textContent, /参考方案页面/);
-    assert.doesNotMatch(h.elements.get('rehydrate-link-toast').textContent, /原作者帖子/);
 
     // 三语言检查，且英文模式绝无中文残留
     const keysToCheck = [
@@ -1561,7 +1536,7 @@ test('8. 缺 Python 时一键安装：win32 下载解压路径、已就绪短路
         }
       };
 
-      h.elements.get('btn-ctx-settings').click();
+      h.elements.get('btn-quick-settings').click();
       await h.flush();
       const installBtn = h.elements.get('btn-rehydrate-install-python');
       assert.equal(installBtn.hidden, false, '缺少 Python 时应展示一键安装按钮');

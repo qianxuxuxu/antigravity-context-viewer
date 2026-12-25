@@ -62,25 +62,6 @@ jobs:
           echo "::notice title=npm test passed (${{ matrix.runner }})::$SUMMARY_OUT"
           cat /tmp/npm-test.log
 
-      - name: Run Python Attachment Scanner Tests
-        shell: bash
-        run: |
-          python3 -m unittest attachment_scan_test.py 2>&1 | tee /tmp/py-test.log
-          echo "::notice title=Python test passed (${{ matrix.runner }})::$(tail -n 3 /tmp/py-test.log | tr '\n' ' ')"
-
-      - name: Run macOS Real Mach-O Codesign & Execution Verification (Isolated /tmp)
-        shell: bash
-        run: |
-          node scripts/macos-ci-verify.js > /tmp/macos-real.log 2>&1 || {
-            FAIL_OUT="$(cat /tmp/macos-real.log | python3 -c 'import sys; print(sys.stdin.read().replace("%","%25").replace("\r","").replace("\n","%0A"))')"
-            echo "::error title=macos-ci-verify failed (${{ matrix.runner }})::$FAIL_OUT"
-            cat /tmp/macos-real.log
-            exit 1
-          }
-          PASS_OUT="$(cat /tmp/macos-real.log | python3 -c 'import sys; print(sys.stdin.read().replace("%","%25").replace("\r","").replace("\n","%0A"))')"
-          echo "::notice title=Real Mach-O Verify (${{ matrix.runner }})::$PASS_OUT"
-          cat /tmp/macos-real.log
-
       - name: Verify Package Manifest & Cross-Platform Build
         shell: bash
         run: |

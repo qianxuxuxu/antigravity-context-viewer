@@ -1137,20 +1137,45 @@ async function downloadPythonZipAsync(urlStr, destZipPath, options = {}) {
     await options._downloadFile(urlStr, destZipPath, options);
     return;
   }
-  const { requestWithProxyTunnel } = require('./meter-proxy');
-  let currentUrl = urlStr;
-  for (let hop = 0; hop <= 3; hop++) {
-    const res = await requestWithProxyTunnel(currentUrl, {
+  const http = require('http');
+  const https = require('https');
+  const timeoutMs = Number(options.timeoutMs) || 30000;
+  const maxBytes = 64 * 1024 * 1024;
+  const fetchOnce = (targetUrl) => new Promise((resolve, reject) => {
+    const u = new URL(targetUrl);
+    const mod = u.protocol === 'http:' ? http : https;
+    const req = mod.request(u, {
       method: 'GET',
-      timeoutMs: Number(options.timeoutMs) || 30000,
-      maxBytes: 64 * 1024 * 1024,
-      binary: true,
-      stage: 'rehydrate_python_download',
+      timeout: timeoutMs,
       headers: {
-        'User-Agent': 'AntigravityContextMeter/0.8.9',
+        'User-Agent': 'AntigravityContextMeter/0.9.3',
         'Accept': 'application/octet-stream,*/*'
       }
+    }, (res) => {
+      const chunks = [];
+      let total = 0;
+      res.on('data', (chunk) => {
+        total += chunk.length;
+        if (total > maxBytes) {
+          req.destroy(new Error('下载文件超出大小上限'));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on('end', () => resolve({
+        status: res.statusCode || 0,
+        headers: res.headers || {},
+        bodyBuffer: Buffer.concat(chunks)
+      }));
     });
+    req.on('timeout', () => req.destroy(new Error('下载超时')));
+    req.on('error', reject);
+    req.end();
+  });
+
+  let currentUrl = urlStr;
+  for (let hop = 0; hop <= 3; hop++) {
+    const res = await fetchOnce(currentUrl);
     if (res.status >= 300 && res.status < 400 && res.headers?.location && hop < 3) {
       currentUrl = new URL(res.headers.location, currentUrl).toString();
       continue;
@@ -1158,9 +1183,7 @@ async function downloadPythonZipAsync(urlStr, destZipPath, options = {}) {
     if (res.status < 200 || res.status >= 300) {
       throw new Error(`HTTP ${res.status}`);
     }
-    const buf = Buffer.isBuffer(res.bodyBuffer)
-      ? res.bodyBuffer
-      : (Buffer.isBuffer(res.body) ? res.body : Buffer.from(res.body || '', 'binary'));
+    const buf = res.bodyBuffer;
     if (!buf || buf.length < 1024) {
       throw new Error('下载的 Python 运行时压缩包内容异常');
     }

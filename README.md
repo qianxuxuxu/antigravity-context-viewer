@@ -1,36 +1,16 @@
 # Antigravity 对话上下文查看器与 Token 用量看板
 
-**简体中文** · [English](README.en.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Español](README.es.md)
+给 Antigravity 桌面客户端提供只读、零干扰推理的上下文监控、生成速度、单账号 5h/7d 剩余额度与历史 Token 统计看板。
 
-给 Antigravity 桌面客户端补上上下文和用量信息. 方便查看当前会话用了多少上下文. 各模型还剩多少额度. 以及历史 Token 消耗.
+## 核心功能
 
-## 功能
-
-- **上下文监控.** 查看当前会话已用 Token 和剩余空间. 按模型分别保存上下文长度. 支持预设和自定义设置及恢复默认. 展示已保存设置与实际请求预算的区别.
-- **模型额度.** 顶栏圆环展示剩余额度. 展开查看共享额度池. 可获取的 5 小时及每周额度和重置时间. 支持刷新及低额度提醒.
-- **模型列表额度联动.** 设置上下文时可以直接查看各模型余量. 区分额度耗尽和无权限及未知状态.
-- **生成速度.** 查看输出速度. 首字延迟. 生成耗时及本次输出 Token. 支持基于本地历史记录的速度对比.
-- **会话明细.** 查看提示词和回复及思考和工具调用的统计. 展示可读取附件的估算及覆盖情况.
-- **历史用量.** 查看桌面端与 CLI 的已采集用量. 提供不同周期统计和活跃热力图.
-- **费用参考.** 根据已记录用量提供 API 预估费用和订阅对比. 不代表实际订阅扣费.
-- **语言与外观.** 插件面板支持简体中文. 繁体中文和 English. 支持主题及配色调整.
-- **可选增强.** 提供客户端汉化. 免 TUN 本地代理. 提示词档位和中文会话标题等设置. 按平台及客户端能力提供支持.
-- **CLI 和更新.** 从顶栏启动已安装的 Antigravity CLI. 支持在插件面板检查更新. 安装器提供备份和完整性校验及还原.
-
-上下文设置的实际效果取决于模型和客户端及服务端限制. 不代表所有模型都能无限扩容. 模型设置列表用于配置上下文. 不会替代客户端切换实际聊天模型.
-
-免 TUN 功能需要可用的本地代理. 不是免费网络服务.
-
-目前主要在 Windows 桌面客户端实机验证. macOS 兼容与完整性校验边界如下:
-
-- **2.34.0 窗口加载锚点 (`loadHubWindowUrl`)**: 已同步适配并通过跨平台安装/升级/还原自动化测试验证.
-- **macOS `ElectronAsarIntegrity` 与应用包签名**: `node cli.js check` 会预检签名和 ASAR 完整性. 对启用 `ElectronAsarIntegrity` 或带发行方签名的 `.app`，`install` 和 `recover` 默认拦截改盘并推荐免改盘 **`node cli.js watch`**. 改写 `app.asar` 会影响签名验证，可能导致客户端或定时任务的 `language_server` 无法启动.
-- **实机未覆盖说明**: 本版构建期无 macOS 物理实机, macOS 上真实冷启动、Keychain/TCC 系统签名表现与真机 `watch` 交互仍待社区实际反馈核实. IDE 专属支持正在规划开发.
-
-## 界面语言
-
-- **插件面板三语言**：面板内置 **简体中文**、**繁體中文**、**English** 即时切换与持久保存，覆盖全部页签、图表、价格账单与系统增强页（`src/renderer/i18n.js`）。
-- **客户端语言与授权说明**：桌面端界面语言支持切换 **简体中文** 或 **英文原版**. Antigravity 界面汉化基于 [Antigravity-Chinese-Localization](https://github.com/antigravity-cn-community/Antigravity-Chinese-Localization)（采用本地工具包 Release `v2.34.0`）, 感谢 aabbWei 与 antigravity-cn-community 贡献者. 完整 MIT 许可证与版权声明见随包附带的 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md). 因外部繁体词典仓库 `qqxpee/antigravity2-cn` 未声明开源许可证, 本版本未内置客户端繁體词典, 繁體中文选项仅作用于插件自身面板.
+- **顶栏 4 胶囊与只读弹窗**：模型剩余额度圆环、当前会话上下文占有率、实时输出速度（tok/s / 首字延迟）与今日 Token 用量。
+- **当前会话上下文与费用卡片**：查看已用/剩余 Token、Token 构成拆分、每轮回复底部微标（Token / 缓存命中率 / 输出速度）及会话费用估算。
+- **模型额度（单账号只读）**：展示当前登录账号的共享额度池 5h/7d 剩余额度与重置时间，支持手动刷新。
+- **Token 用量总览与活跃热力图**：自动合并本机所有账号历史与实时用量，提供日/月/年/累计视图、按模型分布与 13 列实时请求日志。
+- **模型自动匹配与动态定价**：实时对齐宿主可用模型列表与动态 API 价格表。
+- **极简外观与面板语言**：支持跟随宿主 / 浅色 / 深色三态主题与面板简繁英切换（`src/renderer/i18n.js`）；Antigravity 客户端已原生支持中文，本仓库不包含客户端汉化补丁，也不拦截或改写发送推理请求。
+- **安全安装与热挂载**：内置零依赖原生 ASAR 引擎，支持持久化安装、CDP 免改盘热挂载（`live` / `watch`）、备份校验与无损还原。
 
 ---
 
@@ -52,9 +32,8 @@ node cli.js status
 
 > [!IMPORTANT] **AI 智能体执行与验证边界规范（见 [`AGENTS.md`](AGENTS.md)）**：
 > - **零外部依赖**：内置原生 Node.js ASAR 解包/封包引擎（[`asar-engine.js`](asar-engine.js)），无需执行 `npm install`。
-> - **`node cli.js live` 验证范围说明**：CDP 免改盘热注入（以及安装器附带的热挂载）**仅能加载前端渲染层，用来检查 UI 排版与静态/渲染文案**；无法更新运行中进程的主进程钩子 (`meter-main.js`)、预加载桥接接口 (`preload`) 或新后台模块 (`meter-enhance.js`)，切勿把 `live` 热注入当作完整升级验收。
+> - **`node cli.js live` 验证范围说明**：CDP 免改盘热注入（以及安装器附带的热挂载）**仅能加载前端渲染层，用来检查 UI 排版与静态/渲染文案**；无法更新运行中进程的主进程钩子 (`meter-main.js`) 或预加载桥接接口 (`preload`)，切勿把 `live` 热注入当作完整升级验收。
 > - **严禁在对话内强杀宿主进程**：在 Antigravity 会话内执行时，切勿关闭或杀死 `Antigravity.exe`；持久化安装后需由用户手动完全退出并重启客户端后再核查 `status`。
-> - **汉化与上下文边界**：安装器检查未修改文件的 SHA-256，以检测对其他补丁内容的意外修改。显示预算变更与补丁加载均不等于真实超长请求已被服务端通过。
 
 ---
 
@@ -98,11 +77,6 @@ node cli.js restore
 
 # 6. 指定自定义客户端路径安装
 node cli.js install --path "<path-to-app.asar>"
-
-# 7. 查看 / 应用 / 还原系统增强（提示词档位、中文标题、客户端语言与品牌展示）
-node cli.js enhance-status
-node cli.js enhance --tier 3 --chinese-title on --brand-title english
-node cli.js enhance-restore
 ```
 
 如果旧版插件目录里的 `cli.js` 不认识 `update`，请从 [GitHub Releases](https://github.com/elviscjn-cjn/antigravity-context-viewer/releases) 下载包含该命令的插件包，解压到新目录后在该目录运行 `node cli.js watch`。插件更新与 Antigravity 客户端更新独立。macOS 签名已经损坏时，先换回官方客户端并确认定时任务可运行，再使用 `watch`。
@@ -115,7 +89,7 @@ node cli.js enhance-restore
 npm test
 ```
 
-测试覆盖 Token 去重、服务端超限、会话切换、存储失败、代理配置、订阅设置与渲染层状态. 附件扫描测试可单独运行 `python -m unittest attachment_scan_test.py`. 单测不替代宿主客户端中的安装与界面验证.
+测试覆盖 Token 去重、服务端超限、会话切换、模型匹配、动态定价、额度看板、压缩恢复与渲染层核心交互。单测不替代宿主客户端中的安装与界面验证。
 
 ---
 
@@ -123,45 +97,22 @@ npm test
 
 ```text
 antigravity-context-viewer/
-├── assets/                                 # 界面实拍截图
-│   ├── panel-context-main.png              # 实拍 1：会话上下文与生成监控主视图
-│   ├── panel-context-audit-expanded.png    # 实拍 2：会话上下文全展开：外观调色与底层审计
-│   ├── capsule-speed-and-tooltip.png       # 实拍 3：顶栏环形胶囊、实时速度与原生气泡提示
-│   └── panel-token-heatmap-customizer.png  # 实拍 4：Token 用量总览与 5 档热力图逐格独立自定义
-├── asar-engine.js                          # 零外部依赖的纯原生 Node.js ASAR 打包/解包引擎
-├── cli.js                                  # 统一命令行接口 (install / live / status / check / restore / enhance*)
-├── install.js                              # ASAR 注入与运行时热挂载调度器
-├── restore.js                              # 原始备份校验与无损还原调度器
-├── meter-main.js                           # Electron 主进程窗口钩子与只读 IPC 通道
-├── meter-core.js                           # 上下文估算、Token 统计与分词引擎
-├── meter-context-unlock.js                 # 桌面端/CLI 上下文长度模式改写与安全还原引擎
-├── meter-enhance.js                        # 系统提示词 0~4 档、防幻觉与中文标题等长替换引擎
-├── i18n/                                   # 客户端简体中文化词典与运行时 (zh-CN.json / i18n-runtime.js)
-├── unlock/                                 # PR #3 跨平台解锁工具与文档 (language-server & agy-cli)
-├── meter-renderer.js                       # 渲染层构建产物
-├── src/renderer/                           # 渲染层源码
-├── scripts/                                # 构建、发布打包与基准测试
-├── meter-collector.js                      # 本地会话归档读取与附件提取收集器
-├── attachment_scan.py                      # 全格式附件只读分析核心脚本 (Office / PDF / Code)
-├── AGENTS.md                               # AI 智能体专用一键安装与校验指南
-├── install.bat / install.sh                # 一键安装入口脚本
-└── uninstall.bat / .sh                     # 一键卸载与还原入口脚本
+├── asar-engine.js              # 零外部依赖的纯原生 Node.js ASAR 打包/解包引擎
+├── cli.js                      # 统一命令行接口 (install / live / watch / status / check / restore / update)
+├── install.js / restore.js     # ASAR 注入、热挂载与无损还原调度器
+├── modular-installer.js        # 模块化 Electron 注入与预加载桥接生成
+├── meter-main.js               # Electron 主进程窗口钩子与只读 IPC 通道
+├── meter-core.js               # 上下文估算、模型匹配、动态定价与 Token 统计引擎
+├── meter-collector.js          # 本地会话归档与全账号统一账本收集器
+├── meter-rehydrate.js          # 压缩后上下文恢复钩子（可选）
+├── rehydrate/                  # 压缩恢复配套 Python 脚本
+├── meter-renderer.js           # 渲染层构建产物（由 scripts/build-renderer.js 生成）
+├── src/renderer/               # 渲染层源码 (template.html / styles.css / i18n.js / theme.js / scroll-memory.js / heatmap.js / main.js)
+├── scripts/                    # 渲染层构建与发布打包校验脚本
+├── AGENTS.md                   # AI 智能体开发与验证规范
+├── install.bat / install.sh    # 一键安装入口脚本
+└── uninstall.bat / .sh         # 一键卸载与还原入口脚本
 ```
-
----
-
-## 🛡️ 安全说明与原生窗口辅助程序 (Security & Transparency)
-
-- **用途说明**：Windows 发布包中的可选组件 `scripts/cli-window-helper.exe`（唯一源码 [scripts/cli-window-helper.cs](scripts/cli-window-helper.cs)）仅用于在从插件弹窗一键启动 `agy` CLI 时定位新控制台窗口、按当前工作区居中并激活前台焦点，不包含任何联网、持久化或后台驻留逻辑。
-- **构建来源可追溯（Git 零预编译二进制）**：源码仓库已将预编译 `scripts/cli-window-helper.exe` 移出 Git 跟踪。发布产物中的二进制仅通过以下两种途径从 `scripts/cli-window-helper.cs` 现场构建并做 SHA-256 校验：
-  1. GitHub Actions（`.github/workflows/release.yml`）在 `windows-latest` 运行器上使用 `.NET Framework 4.0` 现场编译并生成 `.sha256` 校验文件，跨作业校验一致后打入 Windows ZIP 包；
-  2. 本地运行 `node scripts/package-release.js` 或从源码工作树执行 `node cli.js install` 时，直接调用本地 `csc.exe` 将源码编译到系统临时目录（不写入工作树、不使用残留 `.exe`）。
-- **工具链与手动重编命令**：基于 Windows 自带 `.NET Framework 4.0` 编译，可随时自行审计源码并本地重编：
-  ```powershell
-  C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:exe /platform:anycpu /optimize+ /out:scripts\cli-window-helper.exe scripts\cli-window-helper.cs
-  ```
-- **常见安全软件检测说明**：由于该程序是约 15 KB 的未数字签名原生辅助二进制且调用了 `keybd_event`、`AttachThreadInput`、`AllowSetForegroundWindow`、`CreateToolhelp32Snapshot` 与 `Process.Start("cmd.exe")`，部分杀毒引擎可能报启发式可疑告警（注：CI 现场编译旨在确保构建来源可追溯，但**不代表所有杀软引擎一定会停止触发告警**）。
-- **无需关闭杀软的可选降级**：如果您不希望保留任何 `.exe` 或其被安全软件拦截，无需关闭安全软件，也无需购买签名证书，可直接删除 `cli-window-helper.exe`（位于安装目录 `scripts/cli-window-helper.exe` 或 `%LOCALAPPDATA%\AntigravityContextMeter\cli-window-helper.exe`）。`meter-cli-launcher.js` 检测到 helper 缺失或失败时会自动降级为直接启动标准 Windows 控制台 `cmd.exe /d /k`，CLI 启动与对话能力完全正常（仅不再自动居中或强制置顶窗口）。
 
 ---
 

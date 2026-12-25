@@ -689,7 +689,7 @@ async function createWindow(url, storageManager, options) {
     _execFileSync: () => { throw new Error('code object is not signed at all'); },
     noHotInject: true
   });
-  assert.equal(resMac.helperSha256, null, '非 Windows 平台不得写入或记录 cli-window-helper.exe');
+  assert.equal(resMac.helperSha256 ?? null, null, '非 Windows 平台不得写入或记录 cli-window-helper.exe');
   assert.equal(fs.existsSync(path.join(macStateDir, 'cli-window-helper.exe')), false);
   assert.equal(fs.existsSync(path.join(macBinDir, 'cli-window-helper.exe')), false);
 

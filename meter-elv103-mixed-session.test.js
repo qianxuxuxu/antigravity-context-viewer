@@ -9,8 +9,6 @@ const { DatabaseSync } = require('node:sqlite');
 
 const core = require('./meter-core');
 const collector = require('./meter-collector');
-const cliMonitor = require('./meter-cli-monitor');
-const cliUi = require('./meter-cli-ui');
 
 function makeTempDir(prefix = 'acm-elv103-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -304,16 +302,12 @@ test('ELV-103 2: 跨源重复 (bot-*/RPC/#step + Orchestrator M667 双记) 严�
     assert.equal(roLedger.calls['rpc-orch-6'].modelKey, 'gemini-4-carbon');
     assert.equal(roLedger.calls['rpc-orch-6'].dateIsProvisional, false);
 
-    // 2. 三条读取链路 (collector / cli-monitor / cli-ui) 结果完全一致
+    // 2. 采集链路结果精确核对
     const colTl = await collector.collectSessionTimelineAsync(mainCid, { agDir, agCliDir, stateDir, wslRoots: [] });
-    const monDetail = cliMonitor.getSessionDetail({ sessionId: mainCid, source: 'desktop', agDir, agCliDir, stateDir });
-    const uiTl = cliUi.getCliSessionTimeline({ sessionId: mainCid, source: 'desktop', agDir, agCliDir });
 
     const expectedTotalTok = 3300 + 7400 + 1600 + 2820 + 6200 + 1300; // = 22620, 共 6 次真实调用
     for (const [name, obj] of [
-      ['collector', colTl],
-      ['cliMonitor.timeline', monDetail.timeline],
-      ['cliUi', uiTl]
+      ['collector', colTl]
     ]) {
       assert.equal(obj.totalCalls, 6, `${name}: 应精确计为 6 次真实调用 (过滤 step 2 噪音、不丢 step 5 两次重试、不重复计主/子)`);
       assert.equal(obj.mainCallsCount, 5, `${name}: 主代理 5 次`);
@@ -322,9 +316,6 @@ test('ELV-103 2: 跨源重复 (bot-*/RPC/#step + Orchestrator M667 双记) 严�
       assert.equal(obj.sessionTokenTotals.isConsistent, true, `${name}: isConsistent`);
       assert.equal(obj.agentFleetSummary.dedupVerified, true, `${name}: dedupVerified`);
     }
-
-    assert.equal(monDetail.sessionTotalTokens, expectedTotalTok);
-    assert.equal(monDetail.requestCount, 6);
 
     // step 5 两次调用都完整保留且第二条拿回权威创建时间 12:04:00Z
     const step5Calls = colTl.turns.flatMap(t => t.calls).filter(c => c.stepIndex === 5);

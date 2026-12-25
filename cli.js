@@ -32,11 +32,9 @@ const {
   getWatchBundleBuildId
 } = require('./install');
 const { restore, tryHotDispose } = require('./restore');
-const { resolvePython, syncLiveRuntimeBundle, getStagedLiveRuntime, OFFICIAL_REPO } = require('./meter-collector');
+const { syncLiveRuntimeBundle, getStagedLiveRuntime, OFFICIAL_REPO } = require('./meter-collector');
 const { compareVersions } = require('./meter-core');
 const { PROJECT_VERSION } = require('./modules-config');
-const { redactProxyUrl } = require('./meter-proxy');
-const { analyzeBinary, analyzeBinaryAsync, applyUnlock, restoreUnlock, detectCliBinary, AUTHOR_INFO } = require('./meter-context-unlock');
 
 const asar = loadAsarEngine();
 
@@ -704,12 +702,24 @@ function discoverHostOriginsWithoutCdp(options = {}) {
     hubs = options._discoverDaemonHubOrigins(options) || [];
   } else {
     try {
-      const { discoverDaemonHubOrigins } = require('./meter-accounts');
-      hubs = discoverDaemonHubOrigins({
-        ...(options.daemonDir ? { daemonDir: options.daemonDir } : {}),
-        ...(options.homeDir ? { homeDir: options.homeDir } : {}),
-        ...(typeof options.isPidAlive === 'function' ? { isPidAlive: options.isPidAlive } : {})
-      });
+      const daemonDir = options.daemonDir
+        ? path.resolve(String(options.daemonDir))
+        : path.join(options.homeDir ? path.resolve(String(options.homeDir)) : os.homedir(), '.gemini', 'antigravity', 'daemon');
+      const pidAliveFn = typeof options.isPidAlive === 'function' ? options.isPidAlive : isPidAliveForUser;
+      if (fs.existsSync(daemonDir)) {
+        for (const f of fs.readdirSync(daemonDir)) {
+          if (!f.endsWith('.json')) continue;
+          try {
+            const d = JSON.parse(fs.readFileSync(path.join(daemonDir, f), 'utf8'));
+            if (d?.pid && !pidAliveFn(d.pid)) continue;
+            const port = Number(d?.httpsPort || d?.httpPort || 0);
+            if (port > 0) {
+              const proto = d?.httpsPort ? 'https' : 'http';
+              hubs.push({ origin: `${proto}://127.0.0.1:${port}`, pid: d.pid || null });
+            }
+          } catch { }
+        }
+      }
     } catch { }
   }
 
@@ -1675,7 +1685,6 @@ async function cmdStatus(customPath, cdpOptions = {}) {
     }
   } catch {}
   const watchPid = readWatchPid();
-  const py = resolvePython();
   let hostRecovery = null;
   try {
     const { inspectHostRecoveryState } = require('./host-recovery');
@@ -1709,8 +1718,7 @@ async function cmdStatus(customPath, cdpOptions = {}) {
       effectiveBackendVersion: live.effectiveBackendVersion || live.liveBridgeAttached?.version || null
     },
     liveSession: liveSessionInfo,
-    liveWindow: live,
-    pythonAttachmentScanner: py || 'unavailable (optional)'
+    liveWindow: live
   };
   console.log(JSON.stringify(report, null, 2));
   return report;
@@ -1739,8 +1747,6 @@ async function cmdCheck(customPath, cdpOptions = {}) {
     console.log(`  - macOS 代码签名: ${macIntegrity.signatureStatus}${macIntegrity.teamIdentifier ? ` (TeamIdentifier=${macIntegrity.teamIdentifier})` : ''}${macIntegrity.hardenedRuntime ? ' [Hardened Runtime]' : ''}`);
     console.log(`  - macOS 推荐入口: ${macIntegrity.recommendedEntry} (${macIntegrity.reason})`);
   }
-  const py = resolvePython();
-  console.log(`  - Python 附件深度解析器: ${py || '未检测到（基础上下文统计不受影响）'}`);
   let hasPreflightBlocker = false;
   try {
     const { inspectHostRecoveryState } = require('./host-recovery');
@@ -1910,76 +1916,42 @@ async function runLiveCommand(cdpOptions = {}, customPath = null) {
 }
 
 const CLI_VALUE_FLAGS = new Set([
-  '--path', '--backup', '--port', '--proxy-url', '--bypass', '--out', '--name',
-  '--mode', '--limit', '--tier', '--title', '--context', '--brand', '--lang',
-  '--account', '-a', '--model', '--session', '--cwd', '--interval', '--cli-path',
-  '--ag-dir', '--cli-dir', '--state-dir'
+  '--path', '--backup', '--port', '--state-dir'
 ]);
 
 const CLI_BOOLEAN_FLAGS = new Set([
-  '--force', '--all', '--cli', '--no-cli-sync', '--no-sync', '--previous', '--in-place', '--no-shortcut',
-  '--today', '--week', '--month', '--json', '--compact', '--once', '--dry-run',
-  '--clear', '--sync-cli-settings', '--no-open', '--relaunch', '--no-launch', '--force-mac-asar', '--disk-only',
+  '--force', '--previous', '--in-place', '--json',
+  '--relaunch', '--no-launch', '--force-mac-asar', '--disk-only',
   '--check-only', '--beta', '--silent'
 ]);
 
 const CLI_KNOWN_COMMANDS = new Set([
   'install', 'update', 'recover', 'live', 'watch', 'stop-watch', 'restore', 'uninstall',
   'autostart-status', 'autostart:enable', 'autostart:disable',
-  'install-cli', 'restore-cli', 'status-cli',
-  'unlock-status', 'unlock', 'unlock-restore',
-  'enhance-status', 'enhance', 'enhance-restore',
   'rehydrate-status', 'rehydrate:enable', 'rehydrate:disable', 'rehydrate:remove', 'rehydrate:install-python',
-  'modules', 'chinese:enable', 'chinese:disable',
-  'proxy:enable', 'proxy:disable', 'proxy:set', 'proxy:test', 'proxy:launch', 'proxy:launcher',
-  'usage', 'monitor', 'launch-cli', 'context-set', 'context-status',
-  'ui', 'dashboard', 'statusline',
   'status', 'check'
 ]);
 
-const CLI_POS_ARG_COMMANDS = new Set(['proxy:set', 'proxy:test', 'proxy:launch', 'proxy:launcher']);
+const CLI_POS_ARG_COMMANDS = new Set();
 
 function printUsage() {
   console.log(`用法:
-  node cli.js ui [--port <port>] [--no-open]   启动独立本地可视化看板 (仅监听 127.0.0.1，脱离桌面端独立运行)
-  node cli.js statusline                      输出供终端状态行 (agy statusLine) 渲染的紧凑指标单行
-  node cli.js install-cli                     适配终端直接敲 agy 即常驻显示本会话上下文 (保留代理、参数与退出码)
-  node cli.js restore-cli                     无损还原 agy 启动脚本与 settings.json 状态行
-  node cli.js status-cli                      查看 agy 启动链路与终端常驻监控状态
-  node cli.js usage [--today|--week|--month|--all] [--account <q>] [--model <q>] [--json]
-                                            在终端只读查询累计 Token 消耗 (口径与面板一致)
-  node cli.js monitor [--session <id>] [--cwd <dir>] [--compact] [--interval <ms>] [--once] [--json]
-                                            终端常驻监视 CLI 会话上下文与用量 (独立于桌面客户端)
-  node cli.js launch-cli [--account <email>] [--model <id>] [--cwd <dir>] [--dry-run] [--json]
-                                            以指定账号独立启动 agy CLI（凭据隔离，不覆盖桌面客户端）
-  node cli.js context-set --model <id> --mode <default|fixed|dynamic> [--limit N] [--clear] [--sync-cli-settings]
-                                            配置 CLI 按模型自定义上下文偏好
-  node cli.js context-status [--model <id>] [--json]
-                                            查看 CLI 按模型上下文偏好与二进制门禁状态
-  node cli.js watch [--port <port>] [--relaunch] [--no-launch]  免改盘后台守护模式（未启动则自动拉起，关闭后自动退出）
-  node cli.js stop-watch                    停止正在运行的 watch 守护进程与本地桥接服务
-  node cli.js autostart-status              查看登录自启状态 · macOS LaunchAgent 与 Windows Run 键
-  node cli.js autostart:enable [--port <port>]   写入登录自启项，登录后自动执行 watch 免改盘挂载
-  node cli.js autostart:disable             移除登录自启项 · 不影响当前正在运行的 watch
-  node cli.js live [--port <port>] [--relaunch] [--no-launch]   免改盘 CDP 热挂载（未开启调试端口时支持自动拉起/重开）
-  node cli.js update [--check-only] [--beta] [--json]          检查或下载免改盘更新，供 live / watch 加载
   node cli.js install [--path <app.asar>] [--force-mac-asar]    一键持久化安装并热注入当前运行窗口
-  node cli.js recover [--path <app.asar>] [--check-only] [--json]  检测并在宿主更新覆盖后自动备份恢复插件配置
-  node cli.js status [--port <port>]        查看安装状态与当前对话实时上下文用量
-  node cli.js check [--port <port>]         执行前置环境健康检查
-  node cli.js restore [--all]               一键无损卸载并恢复备份 (--all 含还原内核增强)
-  node cli.js proxy:launch [url] [--bypass <list>] [--port <cdp>]  免改盘直接以本地代理启动 Antigravity（不改 app.asar，跨版本可用）
-  node cli.js proxy:launcher [url] [--no-shortcut]   生成独立免 TUN 启动器（Windows 默认附桌面快捷方式）
-  node cli.js unlock-status [--cli] [--path <bin>]  检查桌面端与 agy CLI 上下文调整状态
-  node cli.js unlock [--cli] --mode <default|fixed|dynamic> [--limit N]  调整上下文长度上限
-  node cli.js unlock-restore [--cli] [--path <bin>] 恢复官方原版二进制
-  node cli.js enhance-status                检查系统提示词精简与中文标题内核状态
-  node cli.js enhance [--tier 0-4] [--title on|off] [--context default|512k|900k|dynamic] [--lang zh-CN|en] [--brand english|hidden|translated]
-  node cli.js enhance-restore               一键还原系统提示词、英文标题与默认上下文
-  node cli.js rehydrate-status              检查「改善 AGY 有损压缩」与 Python 3.10+ 状态
-  node cli.js rehydrate:enable              开启「改善 AGY 有损压缩」(写入 hooks.json)
-  node cli.js rehydrate:disable             停用「改善 AGY 有损压缩」(保留脚本与其他配置)
-  node cli.js rehydrate:remove              卸载移除「改善 AGY 有损压缩」并清理脚本`);
+  node cli.js restore [--path <app.asar>]                       一键无损卸载并恢复备份
+  node cli.js live [--port <port>] [--relaunch] [--no-launch]   免改盘 CDP 热挂载
+  node cli.js watch [--port <port>] [--relaunch] [--no-launch]  免改盘后台守护模式（不改 app.asar）
+  node cli.js stop-watch                                        停止运行中的 watch 守护与本地桥接服务
+  node cli.js autostart-status                                  查看登录自启状态
+  node cli.js autostart:enable [--port <port>]                  写入登录自启项（自动执行 watch）
+  node cli.js autostart:disable                                 移除登录自启项
+  node cli.js recover [--path <app.asar>] [--check-only] [--json]  检测并在宿主升级后恢复插件
+  node cli.js update [--check-only] [--beta] [--json]           检查或下载免改盘更新
+  node cli.js status [--port <port>]                            查看安装状态与运行中会话信息
+  node cli.js check [--port <port>]                             执行前置环境健康检查
+  node cli.js rehydrate-status                                  检查「改善 AGY 有损压缩」状态
+  node cli.js rehydrate:enable                                  开启「改善 AGY 有损压缩」(写入 hooks.json)
+  node cli.js rehydrate:disable                                 停用「改善 AGY 有损压缩」
+  node cli.js rehydrate:remove                                  卸载移除「改善 AGY 有损压缩」`);
 }
 
 /**
@@ -2063,30 +2035,6 @@ async function main() {
   const isRelaunch = args.includes('--relaunch');
   const isNoLaunch = args.includes('--no-launch');
   const isForceMacAsar = args.includes('--force-mac-asar');
-  const isCliTarget = args.includes('--cli');
-
-  const resolveUnlockCliOrCustomTarget = () => {
-    if (customPath) return customPath;
-    if (!isCliTarget) return null;
-    const cliBin = detectCliBinary(null);
-    if (!cliBin) {
-      throw new Error('未检测到 Antigravity CLI (agy) 可执行文件，请使用 --path <bin> 显式指定或将 agy 加入 PATH。');
-    }
-    return cliBin;
-  };
-
-  const printUnlockStatusBlock = (st, headerLabel) => {
-    console.log(headerLabel);
-    console.log(`- 目标文件: ${st.targetPath || '未检测到'}`);
-    console.log(`- 目标架构: ${st.arch || '未知'} (${st.format || '未知'}, ${st.mode || '未知'})`);
-    console.log(`- 磁盘模式: ${st.configuredSummary || '未知'}`);
-    console.log(`- 运行状态: [${st.statusText || st.status}] ${st.details || st.reason || ''}`);
-    if (st.scopeNotice) console.log(`- 作用范围: ${st.scopeNotice}`);
-    if (st.backupInfo) {
-      console.log(`- 备份文件: ${st.backupInfo.backupPath}${st.backupStaleReason ? ` (⚠️ ${st.backupStaleReason})` : ''}`);
-    }
-    console.log(`- ${st.author?.credit || AUTHOR_INFO.credit} (${st.author?.url || AUTHOR_INFO.url})`);
-  };
 
   if (cmd === 'install') {
     const meterVersion = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version;
@@ -2152,11 +2100,6 @@ async function main() {
       console.log('     * 运行中加载: ⏳ 未连接到支持热挂载的运行中窗口（如客户端未使用调试端口启动），请重启客户端后生效');
     }
 
-    console.log('   - 🇨🇳 客户端界面汉化: ⚪ 已永久移除（使用官方原生中文）');
-    console.log('   - 🌐 免 TUN 网络直连 (本地代理):');
-    console.log(`     * 配置状态: [配置: ${cfg.modules.proxy.enabled ? '已开启' : '已关闭'}] (代理: ${redactProxyUrl(cfg.modules.proxy.proxyUrl) || '未配置'})`);
-    console.log(`     * 磁盘组件: ${disk.proxyReady ? '✅ 已注入（支持 Session 代理与环境变量拦截）' : (disk.proxy ? '⚠️ 磁盘注入不完整' : '⚪ 未注入')}`);
-    console.log(`     * 生效说明: ${cfg.modules.proxy.enabled ? '🔍 需通过 node cli.js proxy:test 测试连通性' : '⚪ 跟随系统默认网络栈，可在客户端面板中随时配置并开启'}`);
     console.log(`✅ 运行中窗口热挂载状态: ${manifest.liveInjected ? (backendAligned ? '已即时生效（无需重启）' : '界面已挂载但后台需重启对齐') : '将在下次启动 Antigravity 时自动生效'}`);
     if (process.env.AG_EMIT_INSTALL_META === '1') {
       console.log('__AG_INSTALL_META__=' + JSON.stringify({
@@ -2288,7 +2231,6 @@ async function main() {
       }
     }
   } else if (cmd === 'restore' || cmd === 'uninstall') {
-    const restoreAll = args.includes('--all');
     const res = await restore({ path: customPath, force: isForce, ...cdpOptions });
     // 卸载时同步移除登录自启，避免登录后拉起已不存在的 watch
     if (!customPath) {
@@ -2306,132 +2248,8 @@ async function main() {
       }
     }
     console.log(`✅ 已完成卸载还原: ${res.restored}`);
-    if (restoreAll) {
-      try {
-        const { restoreAllEnhance } = require('./meter-enhance');
-        const eRes = restoreAllEnhance({});
-        if (eRes.ok) {
-          console.log('✅ 已同步恢复内核系统提示词、中文标题及上下文默认状态！');
-        } else {
-          console.log(`⚠️  内核还原部分未执行: ${eRes.error}`);
-        }
-      } catch (e) {
-        console.log(`⚠️  内核还原异常: ${e.message}`);
-      }
-      try {
-        const { restoreCliAdapter } = require('./meter-cli-adapter');
-        const cRes = restoreCliAdapter({});
-        if (cRes.ok && cRes.scriptRestored) {
-          console.log('✅ 已同步恢复 CLI 代理启动脚本与终端状态行配置！');
-        }
-      } catch (e) {
-        console.log(`⚠️  CLI 适配还原异常: ${e.message}`);
-      }
-    }
-    console.log('📦 模块清理与运行时状态说明:');
     console.log(`   - 磁盘处理方式: ${res.inPlaceCleaned ? '原位手术刀精准解构（保留宿主第三方修改）' : '官方原版备份整包还原'}`);
-    console.log('   - 磁盘清理状态:');
-    console.log('     * ⚡ 上下文与 Token 监控: 磁盘代码已移除');
-    console.log('     * 🇨🇳 客户端界面汉化: 磁盘注入已移除');
-    console.log('     * 🌐 免 TUN 网络直连: 磁盘代理拦截已移除');
-    console.log('   - 运行中残留与重启说明:');
-    console.log(`     * 上下文监控: ${res.hotDisposed ? '已通过 CDP 即时销毁运行实例' : '运行实例需重启客户端彻底清理'}`);
-    console.log('     * 界面汉化: 运行中已渲染 DOM 受客户端页面内存缓存影响，需完全重启客户端彻底恢复纯净英文');
-    console.log('     * 代理环境: 运行中进程已加载的 process.env 环境变量与 Electron session 代理无法即时热撤销，必须完全重启客户端以彻底退出代理环境');
-  } else if (cmd === 'unlock-status') {
-    const explicitTarget = resolveUnlockCliOrCustomTarget();
-    if (explicitTarget) {
-      const header = isCliTarget && !customPath
-        ? '🔍 正在检测 Antigravity CLI (agy) 上下文调整状态...'
-        : '🔍 正在检测 Antigravity 后端上下文调整状态...';
-      const st = await analyzeBinaryAsync(explicitTarget);
-      printUnlockStatusBlock(st, header);
-    } else {
-      const st = await analyzeBinaryAsync(null);
-      printUnlockStatusBlock(st, '🔍 正在检测 Antigravity 后端上下文调整状态...');
-      const cliBin = detectCliBinary(null);
-      if (cliBin && (!st.targetPath || path.resolve(cliBin) !== path.resolve(st.targetPath))) {
-        const cliSt = await analyzeBinaryAsync(cliBin);
-        console.log('');
-        printUnlockStatusBlock(cliSt, '🔍 检测到 Antigravity CLI (agy) 独立可执行文件:');
-        console.log('  💡 可通过 `node cli.js unlock --cli --mode ...` / `unlock-restore --cli` 单独管理 CLI');
-      }
-    }
-  } else if (cmd === 'unlock') {
-    const modeIdx = args.indexOf('--mode');
-    const modeVal = modeIdx >= 0 ? args[modeIdx + 1] : undefined;
-    const limitIdx = args.indexOf('--limit');
-    const limitVal = limitIdx >= 0 ? args[limitIdx + 1] : undefined;
-    const noCliSync = args.includes('--no-cli-sync') || args.includes('--no-sync');
-    const targetBin = resolveUnlockCliOrCustomTarget();
-    console.log(`⚡ 正在执行 ${isCliTarget && !customPath ? 'Antigravity CLI (agy)' : 'Antigravity 后端'}上下文长度调整...`);
-    console.log(`ℹ ${AUTHOR_INFO.credit} (${AUTHOR_INFO.url})`);
-    console.log(`⚠️  ${AUTHOR_INFO.disclaimer}`);
-    const res = applyUnlock({ targetPath: targetBin, mode: modeVal, limitTokens: limitVal, syncConfigFiles: true, syncCliConfigs: !noCliSync });
-    if (!res.ok) {
-      throw new Error(res.error);
-    }
-    console.log(`✅ ${res.message || '调整完成！'}`);
-    if (res.warnings?.length) {
-      for (const w of res.warnings) console.log(`⚠️  ${w}`);
-    }
-    if (res.backupPath) console.log(`📁 原版备份已安全保存至: ${res.backupPath}`);
-  } else if (cmd === 'unlock-restore') {
-    const noCliSync = args.includes('--no-cli-sync') || args.includes('--no-sync');
-    const targetBin = resolveUnlockCliOrCustomTarget();
-    console.log(`🔄 正在恢复 ${isCliTarget && !customPath ? 'Antigravity CLI (agy)' : 'Antigravity 官方原版'}二进制...`);
-    const res = restoreUnlock({ targetPath: targetBin, syncConfigFiles: true, syncCliConfigs: !noCliSync });
-    if (!res.ok) {
-      throw new Error(res.error);
-    }
-    console.log(`✅ ${res.message || '恢复完成！'}`);
-  } else if (cmd === 'enhance-status') {
-    const { getEnhanceStatus } = require('./meter-enhance');
-    const st = getEnhanceStatus();
-    console.log(JSON.stringify(st, null, 2));
-  } else if (cmd === 'enhance') {
-    const { applyEnhancePatch } = require('./meter-enhance');
-    const getFlag = (flag) => {
-      const i = args.indexOf(flag);
-      return i >= 0 ? args[i + 1] : undefined;
-    };
-    const tierVal = getFlag('--tier');
-    const titleVal = getFlag('--title');
-    const ctxVal = getFlag('--context');
-    const limitVal = getFlag('--limit');
-    const brandVal = getFlag('--brand');
-    const langVal = getFlag('--lang');
-    if (brandVal || langVal) {
-      const { loadModulesConfig, saveModulesConfig, normalizeBrandTitle, normalizeClientLanguage } = require('./modules-config');
-      const cfg = loadModulesConfig();
-      if (langVal) {
-        const nl = normalizeClientLanguage(langVal, cfg.modules.chinese.enabled);
-        cfg.modules.chinese.language = nl;
-        cfg.modules.chinese.enabled = nl === 'zh-CN';
-      }
-      if (brandVal) {
-        cfg.modules.chinese.brandTitle = normalizeBrandTitle(brandVal);
-      }
-      cfg.modules.chinese.lastUpdated = new Date().toISOString();
-      saveModulesConfig(cfg);
-      console.log(`✅ 已更新界面语言/品牌配置: language=${cfg.modules.chinese.language}, brandTitle=${cfg.modules.chinese.brandTitle}（重启客户端后生效）`);
-    }
-    if (tierVal !== undefined || titleVal !== undefined || ctxVal !== undefined) {
-      const res = applyEnhancePatch({
-        promptTier: tierVal,
-        chineseTitle: titleVal,
-        contextMode: ctxVal,
-        contextLimitTokens: limitVal ? Number(limitVal) : undefined
-      });
-      if (!res.ok) throw new Error(res.error);
-      for (const l of (res.logs || [])) console.log('  ', l);
-      console.log('✅ 内核增强应用完成！');
-    }
-  } else if (cmd === 'enhance-restore') {
-    const { restoreAllEnhance } = require('./meter-enhance');
-    const res = restoreAllEnhance({});
-    if (!res.ok) throw new Error(res.error);
-    console.log('✅ 已还原官方原版系统提示词、英文会话标题与默认上下文上限！');
+    console.log(`   - 运行中实例: ${res.hotDisposed ? '已通过 CDP 即时销毁运行实例' : '将在下次重启客户端后彻底清理'}`);
   } else if (cmd === 'rehydrate-status') {
     const { getRehydrateStatus } = require('./meter-rehydrate');
     const st = getRehydrateStatus();
@@ -2460,458 +2278,6 @@ async function main() {
     const res = await installPythonRuntimeAsync();
     if (!res.ok) throw new Error(res.error);
     console.log(`✅ Python 运行环境就绪: Python ${res.python?.version || '3.10+'} (${res.python?.executable || res.python?.command || ''})`);
-  } else if (cmd === 'modules') {
-    const { loadModulesConfig, detectAndMigrateLegacyConfigs } = require('./modules-config');
-    const cfg = loadModulesConfig();
-    const asarPath = findAsarPath(customPath);
-    let asarUtils = '';
-    let asarPreload = '';
-    try {
-      asarUtils = asar.extractFile(asarPath, 'dist/utils.js').toString('utf8');
-      asarPreload = asar.extractFile(asarPath, 'dist/preload.js').toString('utf8');
-    } catch {}
-
-    console.log('📦 [Antigravity 统一模块状态总览]');
-    console.log('1. 上下文与 Token 监控 (ContextMeter):');
-    console.log(`   - 配置状态: ${cfg.modules.meter.enabled ? '🟢 已启用' : '⚪ 已禁用'}`);
-    console.log(`   - 磁盘注入: ${asarUtils.includes('installContextMeter') ? '✅ 已注入' : '⚪ 未注入'}`);
-
-    console.log('2. 客户端界面汉化 (Chinese Desktop):');
-    console.log(`   - 配置状态: ${cfg.modules.chinese.enabled ? '🟢 已启用' : '⚪ 已禁用'}`);
-    console.log(`   - 磁盘注入: ${asarPreload.includes('Antigravity Chinese Localization') ? '✅ 已注入' : '⚪ 未注入'}`);
-    if (cfg.modules.chinese.migratedFrom) {
-      console.log(`   - 迁移来源: ${cfg.modules.chinese.migratedFrom}`);
-    }
-
-    console.log('3. 免 TUN 网络直连 (ProxyNoTun):');
-    console.log(`   - 配置状态: ${cfg.modules.proxy.enabled ? '🟢 已启用' : '⚪ 已禁用'}`);
-    console.log(`   - 代理地址: ${cfg.modules.proxy.proxyUrl || '未配置'}`);
-    console.log(`   - 绕过列表: ${cfg.modules.proxy.bypassList || '默认'}`);
-    console.log(`   - 磁盘注入: ${asarUtils.includes('Antigravity Proxy NoTun') ? '✅ 已注入' : '⚪ 未注入'}`);
-    if (cfg.modules.proxy.migratedFrom) {
-      console.log(`   - 迁移来源: ${cfg.modules.proxy.migratedFrom}`);
-    }
-  } else if (cmd === 'chinese:enable' || cmd === 'chinese:disable') {
-    const { loadModulesConfig, saveModulesConfig } = require('./modules-config');
-    const cfg = loadModulesConfig();
-    const enable = cmd === 'chinese:enable';
-    cfg.modules.chinese.enabled = enable;
-    cfg.modules.chinese.language = enable ? 'zh-CN' : 'en';
-    cfg.modules.chinese.lastUpdated = new Date().toISOString();
-    saveModulesConfig(cfg);
-    await install({ path: customPath, modules: { chinese: { enabled: enable, language: cfg.modules.chinese.language } } });
-    console.log(`✅ 客户端界面汉化模块已${enable ? '开启' : '关闭'}并完成 ASAR 注入同步！`);
-  } else if (cmd === 'proxy:enable' || cmd === 'proxy:disable') {
-    const { loadModulesConfig, saveModulesConfig } = require('./modules-config');
-    const cfg = loadModulesConfig();
-    const enable = cmd === 'proxy:enable';
-    cfg.modules.proxy.enabled = enable;
-    cfg.modules.proxy.lastUpdated = new Date().toISOString();
-    saveModulesConfig(cfg);
-    await install({ path: customPath, modules: { proxy: { enabled: enable } } });
-    console.log(`✅ 免 TUN 网络直连模块已${enable ? '开启' : '关闭'}并完成 ASAR 注入同步！`);
-  } else if (cmd === 'proxy:set') {
-    const rawUrl = args[1] && !args[1].startsWith('-') ? args[1] : args[2];
-    if (!rawUrl) throw new Error('请提供有效的代理地址，例如: node cli.js proxy:set http://127.0.0.1:7890');
-    const { parseAndValidateProxyUrl } = require('./meter-proxy');
-    const check = parseAndValidateProxyUrl(rawUrl);
-    if (!check.ok) {
-      throw new Error(check.error || '代理地址格式错误，需包含有效协议(http/https/socks5)与端口(1-65535)');
-    }
-    const newUrl = check.value;
-    const { loadModulesConfig, saveModulesConfig } = require('./modules-config');
-    const cfg = loadModulesConfig();
-    cfg.modules.proxy.proxyUrl = newUrl;
-    cfg.modules.proxy.lastUpdated = new Date().toISOString();
-    saveModulesConfig(cfg);
-    if (cfg.modules.proxy.enabled) {
-      await install({ path: customPath, modules: { proxy: { proxyUrl: newUrl } } });
-    }
-    console.log(`✅ 代理地址已更新为: ${newUrl}`);
-  } else if (cmd === 'proxy:test') {
-    const { loadModulesConfig, testProxyHealth } = require('./modules-config');
-    const cfg = loadModulesConfig();
-    const urlToTest = args[1] && !args[1].startsWith('-') ? args[1] : cfg.modules.proxy.proxyUrl;
-    console.log(`🔍 正在分层检测代理地址连通性: ${urlToTest}...`);
-    const r = await testProxyHealth(urlToTest);
-    console.log(`  - 1. 配置格式验证: ${r.configValid ? '✅ 合法' : '❌ 错误'}`);
-    console.log(`  - 2. 本地代理端口: ${r.proxyReachable ? '✅ 可连接' : '❌ 无法连接'}`);
-    console.log(`  - 3. 实际网络连通: ${r.internetReachable ? '✅ 可访问公网' : '⚠️ 无法访问公网 (可能节点无境外连接)'}`);
-    console.log(`  - 4. 真实模型请求: 待通过真实在线会话验证 (分层标定)`);
-    if (r.error) console.log(`  ⚠️ 诊断提示: ${r.error}`);
-  } else if (cmd === 'proxy:launch' || cmd === 'proxy:launcher') {
-    const {
-      resolveAntigravityExecutable,
-      isProxyLaunchHostRunning,
-      buildHostProxyLaunchSpec,
-      createStandaloneNoTunLauncher,
-      redactProxyUrl
-    } = require('./meter-proxy');
-    const { loadModulesConfig } = require('./modules-config');
-    const getFlagVal = (flag) => {
-      const idx = args.indexOf(flag);
-      return idx >= 0 && idx + 1 < args.length ? args[idx + 1] : undefined;
-    };
-    let posUrl = null;
-    for (let i = 1; i < args.length; i++) {
-      if (CLI_VALUE_FLAGS.has(args[i])) { i++; continue; }
-      if (args[i].startsWith('-')) continue;
-      posUrl = args[i];
-      break;
-    }
-    const cfg = loadModulesConfig();
-    const proxyUrl = getFlagVal('--proxy-url') || posUrl || cfg?.modules?.proxy?.proxyUrl || '';
-    const bypassFlag = getFlagVal('--bypass');
-    const noProxy = bypassFlag !== undefined ? bypassFlag : cfg?.modules?.proxy?.bypassList;
-
-    if (cmd === 'proxy:launch') {
-      const exePath = resolveAntigravityExecutable({ asarPath: customPath });
-      if (!exePath) throw new Error('未检测到 Antigravity 可执行文件，请通过 --path 指定 app.asar 路径');
-      if (isProxyLaunchHostRunning(exePath)) throw new Error('请先完整退出 Antigravity，再使用免 TUN 启动器打开');
-      await tryAutoRecoverBeforeLaunch(customPath, cdpOptions, 'proxy:launch');
-      const spec = buildHostProxyLaunchSpec({ proxyUrl, noProxy });
-      const proxyLaunchArgs = explicitPort
-        ? [...spec.args, `--remote-debugging-port=${explicitPort}`]
-        : spec.args;
-      const child = spawn(exePath, proxyLaunchArgs, {
-        detached: true,
-        stdio: 'ignore',
-        env: spec.env,
-        windowsHide: false
-      });
-      child.unref();
-      console.log(`✅ 已免改盘启动 Antigravity (PID: ${child.pid || 'unknown'})`);
-      console.log(`   - 可执行文件: ${exePath}`);
-      console.log(`   - 本地代理: ${redactProxyUrl(spec.proxyUrl)}`);
-      console.log('   - 说明: 不修改 app.asar，Antigravity 自动升级后依然可用。');
-    } else {
-      const res = createStandaloneNoTunLauncher({
-        asarPath: customPath,
-        proxyUrl,
-        noProxy,
-        outDir: getFlagVal('--out'),
-        shortcutName: getFlagVal('--name'),
-        createShortcut: !args.includes('--no-shortcut'),
-        recoverCliPath: path.join(__dirname, 'cli.js')
-      });
-      console.log('✅ 已生成独立免 TUN 启动器（零改 app.asar，跨客户端升级有效）：');
-      console.log(`   - 启动脚本: ${res.launcherPath}`);
-      if (res.shortcutPath) console.log(`   - 桌面快捷方式: ${res.shortcutPath}`);
-      console.log(`   - 目标程序: ${res.exePath}`);
-      console.log(`   - 本地代理: ${redactProxyUrl(res.proxyUrl)}`);
-    }
-  } else if (cmd === 'usage') {
-    const { queryCliUsage, formatCliUsageText } = require('./meter-cli-monitor');
-    const getVal = (flag) => {
-      const idx = args.indexOf(flag);
-      return idx >= 0 ? args[idx + 1] : null;
-    };
-    let period = 'all';
-    if (args.includes('--today')) period = 'today';
-    else if (args.includes('--week')) period = 'week';
-    else if (args.includes('--month')) period = 'month';
-    const wantJson = args.includes('--json');
-    const res = await queryCliUsage({
-      period,
-      account: getVal('--account'),
-      model: getVal('--model'),
-      agDir: getVal('--ag-dir') || undefined,
-      agCliDir: getVal('--cli-dir') || undefined,
-      stateDir: getVal('--state-dir') || undefined,
-      readOnly: true
-    });
-    if (wantJson) {
-      console.log(JSON.stringify(res, null, 2));
-    } else {
-      console.log(formatCliUsageText(res));
-    }
-    if (!res.ok) process.exitCode = 1;
-  } else if (cmd === 'monitor') {
-    const { runCliMonitor } = require('./meter-cli-monitor');
-    const getVal = (flag) => {
-      const idx = args.indexOf(flag);
-      return idx >= 0 ? args[idx + 1] : null;
-    };
-    const intervalVal = getVal('--interval');
-    await runCliMonitor({
-      sessionFilter: getVal('--session'),
-      cwdFilter: getVal('--cwd'),
-      compact: args.includes('--compact'),
-      once: args.includes('--once'),
-      json: args.includes('--json'),
-      intervalMs: intervalVal ? Number(intervalVal) : 2000,
-      agDir: getVal('--ag-dir') || undefined,
-      agCliDir: getVal('--cli-dir') || undefined,
-      stateDir: getVal('--state-dir') || undefined,
-      readOnly: true
-    });
-  } else if (cmd === 'launch-cli') {
-    const { resolveCliExecutable, launchCliSession } = require('./meter-cli-launcher');
-    const getVal = (flag) => {
-      const idx = args.indexOf(flag);
-      return idx >= 0 ? args[idx + 1] : null;
-    };
-    const cliPathArg = getVal('--cli-path');
-    const cwdArg = getVal('--cwd');
-    const modelArg = getVal('--model');
-    const accountArg = getVal('--account') || getVal('-a');
-    const dryRun = args.includes('--dry-run');
-    const wantJson = args.includes('--json');
-    const detectRes = resolveCliExecutable(cliPathArg);
-    if (!detectRes.ok) {
-      if (wantJson) console.log(JSON.stringify(detectRes, null, 2));
-      else console.error(`❌ ${detectRes.error}`);
-      process.exitCode = 1;
-      return;
-    }
-    const launchRes = await launchCliSession({
-      cliPath: detectRes.cliPath,
-      cwd: cwdArg || process.cwd(),
-      model: modelArg || undefined,
-      account: accountArg || undefined,
-      stateDir: getVal('--state-dir') || undefined,
-      dryRun
-    });
-    if (wantJson) {
-      console.log(JSON.stringify(launchRes, null, 2));
-    } else if (launchRes.ok) {
-      const accLabel = launchRes.account ? `, 独立账号: ${launchRes.account}` : '';
-      console.log(`✅ CLI ${dryRun ? '预检' : '启动'}成功: ${launchRes.cliPath} (工作区: ${launchRes.cwd}, 模型: ${launchRes.model}${accLabel})`);
-      if (launchRes.isolatedDir) {
-        console.log(`   凭据隔离: ${launchRes.isolatedDir} (已隔离系统 Keyring，互不覆盖)`);
-      }
-    } else {
-      console.error(`❌ CLI 启动失败: ${launchRes.error}`);
-    }
-    if (!launchRes.ok) process.exitCode = 1;
-  } else if (cmd === 'context-set') {
-    const { saveCliModelContextPreference, parseCliWindowString } = require('./meter-cli-monitor');
-    const getVal = (flag) => {
-      const idx = args.indexOf(flag);
-      return idx >= 0 ? args[idx + 1] : null;
-    };
-    const modelArg = getVal('--model');
-    const modeArg = getVal('--mode') || 'fixed';
-    const limitArg = getVal('--limit');
-    const clearFlag = args.includes('--clear');
-    const syncCli = args.includes('--sync-cli-settings');
-    const wantJson = args.includes('--json');
-    const parsedLimit = limitArg != null ? parseCliWindowString(limitArg) : null;
-    const res = saveCliModelContextPreference({
-      model: modelArg,
-      mode: modeArg,
-      limitTokens: parsedLimit,
-      clear: clearFlag,
-      syncCliSettings: syncCli,
-      stateDir: getVal('--state-dir') || undefined,
-      agCliDir: getVal('--cli-dir') || undefined
-    });
-    if (wantJson) {
-      console.log(JSON.stringify(res, null, 2));
-    } else if (res.ok) {
-      console.log(`✅ 已立即保存模型 ${res.model} 的 CLI 上下文偏好 (${res.mode}${res.limitTokens ? `: ${res.limitTokens}` : ''}).`);
-      console.log(`   生效时机: ${res.effectiveTiming.explanation}`);
-    } else {
-      console.error(`❌ 保存失败: ${res.error}`);
-    }
-    if (!res.ok) process.exitCode = 1;
-  } else if (cmd === 'context-status') {
-    const { resolveCliModelContextBudget } = require('./meter-cli-monitor');
-    const { getPluginSettings } = require('./meter-collector');
-    const getVal = (flag) => {
-      const idx = args.indexOf(flag);
-      return idx >= 0 ? args[idx + 1] : null;
-    };
-    const modelArg = getVal('--model');
-    const stateDirArg = getVal('--state-dir') || undefined;
-    const cliDirArg = getVal('--cli-dir') || undefined;
-    const wantJson = args.includes('--json');
-    const cliBin = detectCliBinary(null);
-    const cliGate = cliBin ? await analyzeBinaryAsync(cliBin) : null;
-    const settingsSnap = getPluginSettings({ stateDir: stateDirArg });
-    const resolved = modelArg
-      ? resolveCliModelContextBudget(modelArg, { stateDir: stateDirArg, agCliDir: cliDirArg })
-      : null;
-    const report = {
-      ok: true,
-      cliBinary: cliBin || null,
-      binaryGate: cliGate ? {
-        status: cliGate.status,
-        mode: cliGate.mode,
-        origLimit: cliGate.gate3a?.origLimit || null,
-        currentLimit: cliGate.gate3a?.limit ?? null
-      } : null,
-      contextPreferences: settingsSnap?.contextPreferences || {},
-      ...(resolved ? { selectedModelBudget: resolved } : {})
-    };
-    if (wantJson) {
-      console.log(JSON.stringify(report, null, 2));
-    } else {
-      console.log(`🔍 CLI 上下文状态 | 二进制: ${cliBin || '未检测到'}${cliGate ? ` (${cliGate.status}, Gate3A=${cliGate.gate3a?.limit ?? '动态'})` : ''}`);
-      if (resolved) {
-        console.log(`   模型 ${resolved.model}: 有效上限=${resolved.limitTokens ?? '未知'} (来源: ${resolved.budgetSource})`);
-      }
-      console.log(`   已保存按模型偏好数: ${Object.keys(report.contextPreferences).length}`);
-    }
-  } else if (cmd === 'ui' || cmd === 'dashboard') {
-    const { startCliUiServer } = require('./meter-cli-ui');
-    const portArg = args.includes('--port') ? Number(args[args.indexOf('--port') + 1]) : undefined;
-    const noOpen = args.includes('--no-open');
-    const stateDirArg = args.includes('--state-dir') ? args[args.indexOf('--state-dir') + 1] : undefined;
-    const srv = await startCliUiServer({
-      port: portArg,
-      noOpen,
-      stateDir: stateDirArg
-    });
-    if (srv.reused) {
-      console.log(`🌐 [Antigravity CLI 看板] 已复用运行中实例: ${srv.url} (PID: ${srv.pid})`);
-    } else {
-      console.log(`🚀 [Antigravity CLI 看板] 已启动 (仅监听 127.0.0.1): ${srv.url} (PID: ${srv.pid})`);
-      console.log('   💡 脱离 Antigravity 桌面端也能独立运行与实时监控并发多 CLI 会话. 按 Ctrl+C 退出.');
-      await new Promise(() => {});
-    }
-  } else if (cmd === 'statusline') {
-    const { scanCliSessions, formatCliStatusLine, resolveCliModelContextBudget } = require('./meter-cli-monitor');
-    const { getProcessSessionBinding, recordProcessSessionBinding } = require('./meter-cli-companion');
-    const stateDirArg = args.includes('--state-dir') ? args[args.indexOf('--state-dir') + 1] : undefined;
-    const agDirArg = args.includes('--ag-dir') ? args[args.indexOf('--ag-dir') + 1] : undefined;
-    const cliDirArg = args.includes('--cli-dir') ? args[args.indexOf('--cli-dir') + 1] : undefined;
-    const sessionArg = args.includes('--session') ? args[args.indexOf('--session') + 1] : undefined;
-    const pidArg = args.includes('--target-pid') ? Number(args[args.indexOf('--target-pid') + 1]) : process.ppid;
-    const companionPidEnv = Number(process.env.AG_METER_COMPANION_PID || 0);
-
-    // 尝试非阻塞检查 stdin 是否传入了 JSON 数据 (例如 StatusLineData)，绝不使用同步阻塞 readFileSync(0)
-    let stdinSessionId = null;
-    let stdinModel = null;
-    let stdinCwd = null;
-    if (!process.stdin.isTTY) {
-      try {
-        const stdinBuf = await new Promise((resolve) => {
-          let chunks = '';
-          const timer = setTimeout(() => {
-            try { process.stdin.pause(); } catch {}
-            resolve(chunks);
-          }, 80);
-          process.stdin.setEncoding('utf8');
-          process.stdin.on('data', chunk => {
-            chunks += chunk;
-            if (chunks.includes('}') || chunks.length > 4096) {
-              clearTimeout(timer);
-              resolve(chunks);
-            }
-          });
-          process.stdin.on('end', () => {
-            clearTimeout(timer);
-            resolve(chunks);
-          });
-          process.stdin.on('error', () => {
-            clearTimeout(timer);
-            resolve('');
-          });
-          process.stdin.resume();
-        });
-        if (stdinBuf && stdinBuf.trim().startsWith('{')) {
-          const parsed = JSON.parse(stdinBuf.trim());
-          stdinSessionId = parsed.session_id || parsed.sessionId || parsed.conversation_id || null;
-          stdinCwd = parsed.cwd || parsed.workspace?.current_dir || parsed.workspace?.project_dir || null;
-          if (typeof parsed.model === 'string') {
-            stdinModel = parsed.model.trim();
-          } else if (parsed.model && typeof parsed.model === 'object') {
-            stdinModel = String(parsed.model.id || parsed.model.model || parsed.model.display_name || parsed.model.name || '').trim() || null;
-          }
-          const bindTarget = stdinSessionId || sessionArg;
-          if (bindTarget) {
-            if (pidArg) {
-              recordProcessSessionBinding({ pid: pidArg, sessionId: bindTarget, cwd: stdinCwd, stateDir: stateDirArg });
-            }
-            if (Number.isInteger(companionPidEnv) && companionPidEnv > 0 && companionPidEnv !== pidArg) {
-              recordProcessSessionBinding({ pid: companionPidEnv, sessionId: bindTarget, cwd: stdinCwd, stateDir: stateDirArg });
-            }
-          }
-        }
-      } catch {}
-    }
-
-    const scan = scanCliSessions({ stateDir: stateDirArg, agDir: agDirArg, agCliDir: cliDirArg });
-    let currentSession = null;
-
-    // 1. 优先通过显式传入的 --session 绑定
-    if (sessionArg) {
-      currentSession = scan.sessions?.find(s => s.sessionId === sessionArg || s.shortId === sessionArg) || null;
-    }
-    // 2. 其次通过 stdin 传入的 session_id 绑定
-    if (!currentSession && stdinSessionId) {
-      currentSession = scan.sessions?.find(s => s.sessionId === stdinSessionId) || null;
-    }
-    // 3. 再次通过进程绑定注册表 (PPID / targetPid / companionPid) 查找
-    if (!currentSession) {
-      const pidList = [pidArg, companionPidEnv].filter(p => Number.isInteger(p) && p > 0);
-      for (const p of pidList) {
-        const binding = getProcessSessionBinding(p, { stateDir: stateDirArg });
-        if (binding && binding.sessionId) {
-          currentSession = scan.sessions?.find(s => s.sessionId === binding.sessionId) || null;
-          if (currentSession) break;
-        }
-      }
-    }
-
-    // 4. 若 stdin 传来已绑定会话的最新模型（例如首轮尚未落盘 ledger 或刚切换模型），同步重算模型上限
-    if (currentSession && stdinModel) {
-      const budget = resolveCliModelContextBudget([stdinModel, currentSession.model, currentSession.modelLabel], {
-        stateDir: stateDirArg,
-        agCliDir: cliDirArg
-      });
-      if (budget.limitTokens) {
-        currentSession = {
-          ...currentSession,
-          model: stdinModel,
-          contextLimitTokens: budget.limitTokens,
-          contextLimitSource: budget.budgetSource,
-          contextPercent: currentSession.contextUsedTokens !== null
-            ? Math.min(999, Math.round((currentSession.contextUsedTokens / budget.limitTokens) * 1000) / 10)
-            : null
-        };
-      }
-    }
-
-    // 5. 严格防串线约束：若绑定尚未建立，保持 currentSession = null，显示等待当前会话，严禁借用其他会话数字
-    const line = formatCliStatusLine(currentSession);
-    process.stdout.write(line + '\n');
-  } else if (cmd === 'install-cli' || (cmd === 'install' && isCliTarget)) {
-    const { installCliAdapter } = require('./meter-cli-adapter');
-    const proxyArg = args.includes('--proxy-script') ? args[args.indexOf('--proxy-script') + 1] : undefined;
-    const res = installCliAdapter({ proxyScript: proxyArg });
-    if (!res.ok) {
-      throw new Error(res.error || 'CLI 终端常驻适配安装失败');
-    }
-    console.log(`✅ [Antigravity CLI 常驻监控] 安装成功:`);
-    console.log(`   - 代理入口脚本: ${res.proxyScript} (已备份至 ${path.basename(res.backupPath)})`);
-    console.log(`   - 状态行联动: ${res.statusLineConfigured ? `已注入 ${res.settingsPath}` : '未配置'}`);
-    console.log(`   - 终端生效: 普通 CMD / PowerShell 直接输入 agy 即可在窗口标题栏与状态行实时常驻显示上下文！`);
-  } else if (cmd === 'restore-cli' || (cmd === 'restore' && isCliTarget)) {
-    const { restoreCliAdapter } = require('./meter-cli-adapter');
-    const proxyArg = args.includes('--proxy-script') ? args[args.indexOf('--proxy-script') + 1] : undefined;
-    const res = restoreCliAdapter({ proxyScript: proxyArg });
-    if (!res.ok) {
-      throw new Error(res.error || 'CLI 终端常驻适配还原失败');
-    }
-    console.log(`✅ [Antigravity CLI 常驻监控] 已无损还原:`);
-    console.log(`   - 代理脚本还原: ${res.scriptRestored ? '已恢复官方原版/备份' : '无需变更'}`);
-    console.log(`   - 状态行配置还原: ${res.statusLineRestored ? '已清理 settings.json' : '未配置'}`);
-  } else if (cmd === 'status-cli') {
-    const { statusCliAdapter } = require('./meter-cli-adapter');
-    const st = statusCliAdapter();
-    console.log(`🔍 [Antigravity CLI 启动链路与监控状态]`);
-    console.log(`   - 代理入口: ${st.proxyScript || '未检测到'}`);
-    console.log(`   - 常驻监视状态: ${st.isAdapted ? '已挂接伴随监视' : '未挂接'}`);
-    console.log(`   - 原版备份存在: ${st.backupExists ? '是' : '否'}`);
-    console.log(`   - agy statusLine 钩子: ${st.statusLineConfigured ? '已启用' : '未启用'}`);
-    if (st.chainInfo?.chain?.length) {
-      console.log(`   - 完整启动链路:`);
-      for (const p of st.chainInfo.chain) {
-        console.log(`     * ${p}`);
-      }
-    }
   } else if (cmd === 'status') {
     await cmdStatus(customPath, cdpOptions);
   } else if (cmd === 'check') {

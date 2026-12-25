@@ -587,19 +587,6 @@ test('热加载 1：旧 electron-ipc(v0.8.5) 存在时优先切换至新版 live
     assert.equal(h.shadowElements.get('quota-banner').hidden, true);
     assert.equal(h.shadowElements.get('quota-badge-val').textContent, '88%');
 
-    // 验证上下文模型列表已同步新版 cascadeModelConfigs 且状态与看板一致
-    h.sandbox.__AGContextMeter.switchContextTabForTest('models');
-    await h.flush();
-    const collectTexts = (node) => {
-      if (!node || typeof node !== 'object') return [];
-      const out = node.textContent ? [String(node.textContent)] : [];
-      for (const ch of (node.children || [])) out.push(...collectTexts(ch));
-      return out;
-    };
-    const listText = collectTexts(h.shadowElements.get('ctx-model-list')).join(' | ');
-    assert.match(listText, /88%/);
-    assert.match(listText, /无权限/);
-
     // 验证重启入口仍精确走 Electron 主进程 restartHost，而非被 live-host 吞掉
     const restartRes = await h.sandbox.window.contextMeterAPI.restartHost();
     assert.equal(restartHits, 1);
@@ -919,9 +906,8 @@ test('更新下载稳定性与脱敏诊断：瞬态 ETIMEDOUT 触发有限次干
   const { dir, stateDir } = createIsolatedEnvDir('ag-upd-retry-');
   try {
     await withStateDir(stateDir, async () => {
-      // 确保默认不改变用户代理选择（插件代理默认关闭）
+      // 确保核心配置读写不干扰外部网络直连
       const cfg = loadModulesConfig();
-      cfg.modules.proxy.enabled = false;
       saveModulesConfig(cfg);
 
       const zipBuf = createSimpleZipBuffer({
@@ -1038,37 +1024,6 @@ test('更新下载稳定性与脱敏诊断：瞬态 ETIMEDOUT 触发有限次干
       assert.equal(failRes.diagnostics.phase, 'download_checksums');
       assert.equal(failRes.diagnostics.timeoutPhase, 'tcp_connect');
       assert.equal(failRes.diagnostics.attemptsCount, 2);
-
-      // 测试真实 requestGithubUrl 在开启带凭据自定义代理并连接失败时，诊断必须剥离用户名密码
-      const deadSrv = http.createServer();
-      await new Promise(r => deadSrv.listen(0, '127.0.0.1', r));
-      const deadPort = deadSrv.address().port;
-      await new Promise(r => deadSrv.close(r));
-
-      cfg.modules.proxy.enabled = true;
-      cfg.modules.proxy.proxyUrl = `http://secretUser:secretPass99@127.0.0.1:${deadPort}`;
-      cfg.modules.proxy.bypassList = '';
-      saveModulesConfig(cfg);
-
-      let caught = null;
-      try {
-        await requestGithubUrl('https://release-assets.githubusercontent.com/test.zip', {
-          timeout: 1200,
-          phase: 'download_package',
-          proxyConfigOptions: { configPath: path.join(stateDir, 'modules.json') }
-        });
-      } catch (e) {
-        caught = e;
-      }
-      assert.ok(caught);
-      assert.equal(caught.diagnostics.phase, 'download_package');
-      assert.equal(caught.diagnostics.targetHost, 'release-assets.githubusercontent.com');
-      assert.equal(caught.diagnostics.proxySource, 'plugin_config');
-      assert.equal(caught.diagnostics.proxyProtocol, 'http:');
-      assert.equal(caught.diagnostics.proxyEndpoint, `http://127.0.0.1:${deadPort}`);
-      assert.equal(caught.diagnostics.timeoutPhase, 'proxy_tunnel_connect');
-      const serialized = JSON.stringify(caught.diagnostics) + ' ' + caught.message;
-      assert.ok(!serialized.includes('secretUser') && !serialized.includes('secretPass99'), '任何诊断和报错绝对不得泄漏代理凭据');
     });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -1086,10 +1041,9 @@ test('热加载 7：PROJECT_VERSION 精确跟随本插件 package.json 但不误
     fs.copyFileSync(path.join(__dirname, 'modules-config.js'), path.join(distDir, 'modules-config.js'));
     fs.copyFileSync(path.join(__dirname, 'asar-engine.js'), path.join(distDir, 'asar-engine.js'));
     fs.copyFileSync(path.join(__dirname, 'meter-storage.js'), path.join(distDir, 'meter-storage.js'));
-    fs.copyFileSync(path.join(__dirname, 'meter-proxy.js'), path.join(distDir, 'meter-proxy.js'));
 
     const hostModCfg = require(path.join(distDir, 'modules-config.js'));
-    assert.equal(hostModCfg.PROJECT_VERSION, '0.9.0', '未存在插件自身 package.json 时必须回退插件版本，绝不能误读宿主 2.32.1');
+    assert.equal(hostModCfg.PROJECT_VERSION, PROJECT_VERSION, '未存在插件自身 package.json 时必须回退插件版本，绝不能误读宿主 2.32.1');
 
     // 同目录存在本插件 package.json 时，应动态对齐新版本（例如 0.8.9）
     const extDir = path.join(dir, 'ext');
@@ -1098,7 +1052,6 @@ test('热加载 7：PROJECT_VERSION 精确跟随本插件 package.json 但不误
     fs.copyFileSync(path.join(__dirname, 'modules-config.js'), path.join(extDir, 'modules-config.js'));
     fs.copyFileSync(path.join(__dirname, 'asar-engine.js'), path.join(extDir, 'asar-engine.js'));
     fs.copyFileSync(path.join(__dirname, 'meter-storage.js'), path.join(extDir, 'meter-storage.js'));
-    fs.copyFileSync(path.join(__dirname, 'meter-proxy.js'), path.join(extDir, 'meter-proxy.js'));
     const extModCfg = require(path.join(extDir, 'modules-config.js'));
     assert.equal(extModCfg.PROJECT_VERSION, '0.8.9', '存在本插件 package.json 时 PROJECT_VERSION 必须随包版本动态更新');
 
@@ -1132,7 +1085,7 @@ test('热加载 7：PROJECT_VERSION 精确跟随本插件 package.json 但不误
     });
     const vEl = h.shadowElements.get('v');
     vEl.textContent = 'v0.8.8';
-    h.shadowElements.get('btn-check-update').click();
+    vEl.click();
     await h.flush(40);
     h.shadowElements.get('btn-apply-update').click();
     await h.flush(60);
@@ -1288,11 +1241,9 @@ test('热加载 10：dropdown 自定义套餐设置与热力图视图切换保�
     });
     await h.flush(30);
     h.shadowElements.get('h-tab-weekly').click();
-    h.shadowElements.get('btn-custom-plan-clear').click();
     await h.flush(30);
     assert.equal(ipcSaveHits, 0, '旧版 IPC 不得在热加载新版 live-host 就绪时劫持保存设置');
     assert.ok(liveReqs.some(r => r.url.endsWith('/save-settings') && r.body.savedHeatView === 'weekly'));
-    assert.ok(liveReqs.some(r => r.url.endsWith('/save-settings') && r.body.clearPlan === true));
   } finally {
     try { h?.cleanup?.(); } catch { }
     fs.rmSync(dir, { recursive: true, force: true });
@@ -1329,10 +1280,7 @@ test('热加载 12：build-renderer 检测到 truncated for diff preview 时立�
     fs.mkdirSync(tmpSrc, { recursive: true });
     fs.writeFileSync(path.join(tmpRoot, 'package.json'), JSON.stringify({ name: 'antigravity-context-viewer', version: '0.8.7' }), 'utf8');
     for (const f of [
-      'styles.css', 'template.html', 'colors.js', 'i18n.js', 'context-budget-engine.js',
-      'dropdown.js', 'dashboard-grid.js', 'next-prompt.js', 'context-settings-ui.js', 'host-settings.js',
-      'trend-pulse.js', 'context-inspector.js',
-      'execution-trace.js', 'agent-collab-hub.js', 'audit-widgets.js', 'cross-session-insights.js', 'heatmap.js'
+      'styles.css', 'template.html', 'theme.js', 'i18n.js', 'scroll-memory.js', 'heatmap.js'
     ]) {
       fs.copyFileSync(path.join(__dirname, 'src', 'renderer', f), path.join(tmpSrc, f));
     }

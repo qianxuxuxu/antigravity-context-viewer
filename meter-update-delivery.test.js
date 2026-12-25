@@ -134,7 +134,7 @@ function writeStreamAsync(stream, chunk) {
   });
 }
 
-test('交付验证 1: 发布包内容检查（确保包含解锁引擎与所有必要资源）', () => {
+test('交付验证 1: 发布包内容检查（确保包含所有核心依赖与恢复资源）', () => {
   const root = path.resolve(__dirname);
   const commonFiles = [
     'cli.js',
@@ -145,9 +145,10 @@ test('交付验证 1: 发布包内容检查（确保包含解锁引擎与所有�
     'meter-renderer.js',
     'meter-collector.js',
     'meter-storage.js',
-    'meter-proxy.js',
-    'meter-cli-launcher.js',
-    'meter-context-unlock.js',
+    'meter-rehydrate.js',
+    'local-api.js',
+    'live-host.js',
+    'host-recovery.js',
     'package.json'
   ];
 
@@ -157,12 +158,9 @@ test('交付验证 1: 发布包内容检查（确保包含解锁引擎与所有�
     assert.ok(fs.statSync(full).size > 0, `文件体积不能为 0: ${rel}`);
   }
 
-  // 验证 install.js 的 additions 中包含 meter-context-unlock.js
   const installSrc = fs.readFileSync(path.join(root, 'install.js'), 'utf8');
-  assert.ok(installSrc.includes("'meter-context-unlock.js'"), 'install.js 的 additions 必须包含 meter-context-unlock.js');
-  assert.ok(installSrc.includes('getContextUnlockStatus'), 'install.js 的 preload 必须暴露 getContextUnlockStatus');
-  assert.ok(installSrc.includes('applyContextUnlock'), 'install.js 的 preload 必须暴露 applyContextUnlock');
-  assert.ok(installSrc.includes('restoreContextUnlock'), 'install.js 的 preload 必须暴露 restoreContextUnlock');
+  assert.ok(installSrc.includes("'meter-rehydrate.js'"), 'install.js 的 additions 必须包含 meter-rehydrate.js');
+  assert.ok(installSrc.includes("'local-api.js'"), 'install.js 的 additions 必须包含 local-api.js');
 });
 
 test('交付验证 2: 隔离环境模拟更新检查 (checkUpdateAsync)', async () => {

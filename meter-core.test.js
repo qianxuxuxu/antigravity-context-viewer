@@ -575,7 +575,8 @@ test('install script exposes recordCalls in preload and includes local-api in bu
   const fs = require('fs');
   const path = require('path');
   const installSrc = fs.readFileSync(path.join(__dirname, 'install.js'), 'utf8');
-  assert.ok(installSrc.includes('recordCalls: (calls) => electron_1.ipcRenderer.invoke("context-meter:record-calls", calls)'));
+  const modularSrc = fs.readFileSync(path.join(__dirname, 'modular-installer.js'), 'utf8');
+  assert.ok(modularSrc.includes('recordCalls: (calls) => electron_1.ipcRenderer.invoke("context-meter:record-calls", calls)'));
   assert.ok(installSrc.includes("'local-api.js'"));
 });
 
@@ -980,70 +981,6 @@ test('plugin settings persistence: distinct country, subscriptionRegion, currenc
     fs.rmSync(badDir, { recursive: true, force: true });
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-});
-
-test('CLI resolution & workspace handling: Chinese/space paths, fallback directory, and missing CLI error feedback', async () => {
-  const fs = require('node:fs');
-  const os = require('node:os');
-  const path = require('node:path');
-  const { pathToFileURL } = require('node:url');
-  const {
-    resolveCliExecutable,
-    resolveCliWorkspace,
-    launchCliSession
-  } = require('./meter-collector');
-
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-cli-test-'));
-  try {
-    // 1. 创建含中文与空格的项目目录及模拟 CLI 文件
-    const cnSpaceDir = path.join(tmpRoot, '测试 项目 (中文 Space Dir)');
-    fs.mkdirSync(cnSpaceDir, { recursive: true });
-    const fakeCli = path.join(tmpRoot, 'agy.exe');
-    fs.writeFileSync(fakeCli, 'fake-binary', 'utf8');
-
-    // 2. 验证显式传入及 file:// URI 编码的中文空格路径解析
-    const encodedUri = pathToFileURL(cnSpaceDir).href;
-    const wsFromUri = await resolveCliWorkspace({ cwd: encodedUri });
-    assert.equal(wsFromUri.ok, true);
-    assert.equal(wsFromUri.cwd, cnSpaceDir);
-
-    // 3. 验证 dryRun 启动命令组装与参数传递
-    const dryRes = await launchCliSession({
-      cliPath: fakeCli,
-      cwd: cnSpaceDir,
-      model: 'gemini-3.8-flash-high',
-      args: ['--continue'],
-      dryRun: true
-    });
-    assert.equal(dryRes.ok, true);
-    assert.equal(dryRes.exePath, fakeCli);
-    assert.equal(dryRes.cwd, cnSpaceDir);
-    assert.deepEqual(dryRes.args, ['--model', 'gemini-3.8-flash-high', '--continue']);
-
-    // 4. 验证 CLI 不存在时的明确报错反馈
-    const missingCliPath = path.join(tmpRoot, 'nonexistent-dir', 'missing-agy.exe');
-    const missingRes = await launchCliSession({
-      cliPath: missingCliPath,
-      cwd: cnSpaceDir
-    });
-    assert.equal(missingRes.ok, false);
-    assert.equal(missingRes.code, 'CLI_NOT_FOUND');
-    assert.match(missingRes.error, /不存在|不可用/);
-
-    // 5. 验证未打开项目时的默认目录回退
-    const fallbackWs = await resolveCliWorkspace({
-      cascadeId: '00000000-0000-0000-0000-000000000000',
-      agDir: tmpRoot,
-      appDataDir: tmpRoot,
-      configDir: tmpRoot,
-      defaultDir: cnSpaceDir
-    });
-    assert.equal(fallbackWs.ok, true);
-    assert.equal(fallbackWs.cwd, cnSpaceDir);
-    assert.equal(fallbackWs.source, 'default_fallback');
-  } finally {
-    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
 
