@@ -77,7 +77,7 @@
       const d = addDays(win.winStart, i);
       const key = formatLocalYmd(d);
       const isFuture = d.getTime() > win.today.getTime();
-      const rec = ANTIGRAVITY_TOKEN_DATA.dailyMap[key];
+      const rec = isFuture ? null : ANTIGRAVITY_TOKEN_DATA.dailyMap[key];
       const tokens = rec ? rec.total : 0;
       const isUnactivated = !isFuture && tokens === 0 && Boolean(firstKey && key < firstKey);
       list.push({ date: d, key, tokens, rec, isFuture, isToday: key === todayKey, isUnactivated });
@@ -106,7 +106,7 @@
                 : `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`);
             heatPopDate.textContent = `${dateLabel}${meta.isToday ? t('heat.today') : (meta.key === meta.firstStr ? t('heat.firstUse') : '')}`;
             const costInfo = (typeof calculateDailyHybridCost === 'function' ? calculateDailyHybridCost : getDailyModelCost)(meta.rec, meta.key, activeCostModel, { mode: activeCostMode });
-            const costStr = costInfo.costUSD > 0 ? ` · ${formatUsdMetricDisplay(costInfo.costUSD, { detail: true })}` : '';
+            const costStr = (costInfo.costUSD > 0 ? ` · ${formatUsdMetricDisplay(costInfo.costUSD, { detail: true })}` : '') + unpricedCostNote(costInfo);
             heatPopVal.textContent = meta.tokens > 0
               ? `${fmtYi(meta.tokens)} Tokens${costStr}`
               : (meta.isFuture ? t('heat.future') : (meta.isUnactivated ? t('tokens.heat.unactivatedTip') : '0 Tokens'));
@@ -219,7 +219,7 @@
         const k = formatLocalYmd(d);
         if (!sDate) sDate = d;
         eDate = d;
-        const rec = ANTIGRAVITY_TOKEN_DATA.dailyMap[k];
+        const rec = d.getTime() > todayTs ? null : ANTIGRAVITY_TOKEN_DATA.dailyMap[k];
         if (rec) sum += rec.total;
       }
       const isFutureWeek = Boolean(sDate && sDate.getTime() > todayTs && sum === 0);
@@ -282,10 +282,13 @@
           mode: activeCostMode,
           todayStr: formatLocalYmd(win.today)
         });
-        const costStr = costAgg.totalCostUSD > 0 ? ` · ${formatUsdMetricDisplay(costAgg.totalCostUSD, { detail: true })}` : '';
+        const costStr = (costAgg.totalCostUSD > 0 ? ` · ${formatUsdMetricDisplay(costAgg.totalCostUSD, { detail: true })}` : '') + unpricedCostNote(costAgg);
         heatPopDate.textContent = `${w.sDate.getFullYear()}.${w.sDate.getMonth() + 1}.${w.sDate.getDate()} - ${w.eDate.getMonth() + 1}.${w.eDate.getDate()}`;
         heatPopVal.textContent = w.sum > 0 ? `${fmtYi(w.sum)} Tokens${costStr}` : (w.isFutureWeek ? t('tokens.heat.futureTip') : '0 Tokens');
-        heatPopDet.innerHTML = `<span>${t('heat.weeklyTotal', { avg: costAgg.dailyAverageUSD.toFixed(2) })}</span>`;
+        const weeklyAvgText = costAgg.allPricedUnknown
+          ? t('heat.weeklyTotal', { avg: '—' }).replace('$—', '—')
+          : t('heat.weeklyTotal', { avg: costAgg.dailyAverageUSD.toFixed(2) });
+        heatPopDet.innerHTML = `<span>${weeklyAvgText}</span>`;
         heatPopDet.style.display = 'block';
         const r = col.getBoundingClientRect();
         heatPop.style.left = `${r.left + r.width / 2}px`;
@@ -346,7 +349,7 @@
       mode: activeCostMode,
       todayStr: todayKey
     });
-    const costText = formatUsdMetricDisplay(costAgg.totalCostUSD);
+    const costText = costAgg.allPricedUnknown ? '—' : formatUsdMetricDisplay(costAgg.totalCostUSD);
 
     const scrollBox = el('h-scroll-box') || box.parentElement;
     const rect = scrollBox && typeof scrollBox.getBoundingClientRect === 'function' ? scrollBox.getBoundingClientRect() : null;
@@ -392,7 +395,9 @@
     headCost.className = 'cum-head-cost';
     headCost.id = 'cum-head-cost';
     headCost.textContent = costText;
-    headCost.title = formatUsdMetricTooltip(costAgg.totalCostUSD);
+    headCost.title = (costAgg.allPricedUnknown
+      ? (currentPanelLanguage === 'en' ? 'Priced spend unavailable' : (currentPanelLanguage === 'zh-TW' ? '已計價金額暫不可用' : '已计价金额暂不可用'))
+      : formatUsdMetricTooltip(costAgg.totalCostUSD)) + unpricedCostNote(costAgg);
 
     headRow.appendChild(headLeft);
     headRow.appendChild(headCost);
@@ -539,7 +544,7 @@
     const showSegPop = (seg, anchorNode) => {
       const segDates = seg.days.map(d => d.date);
       const segCost = (typeof calculateIntervalHybridCost === 'function' ? calculateIntervalHybridCost : calculateIntervalCost)(map, segDates, activeCostModel, { mode: activeCostMode, todayStr: todayKey });
-      const costSuffix = segCost.totalCostUSD > 0 ? ` · ${formatUsdMetricDisplay(segCost.totalCostUSD, { detail: true })}` : '';
+      const costSuffix = (segCost.totalCostUSD > 0 ? ` · ${formatUsdMetricDisplay(segCost.totalCostUSD, { detail: true })}` : '') + unpricedCostNote(segCost);
       const dateTitle = seg.startDate === seg.endDate
         ? seg.startDate
         : `${seg.startDate} – ${seg.endDate} (${seg.daysCount}d)`;
@@ -861,19 +866,38 @@
     });
 
     sumTokensEl.textContent = `${fmtYi(costAgg.totalTokens)} Tokens`;
-    sumCostEl.textContent = formatUsdMetricDisplay(costAgg.totalCostUSD);
-    sumCostEl.title = formatUsdMetricTooltip(costAgg.totalCostUSD);
-    sumDailyAvgEl.textContent = `$${costAgg.dailyAverageUSD.toFixed(2)}`;
-    sumActiveAvgEl.textContent = t('heat.activeDays', { avg: costAgg.activeDailyAverageUSD.toFixed(2), days: costAgg.activeDays });
-    if (typeof currentPanelLanguage === 'string' && currentPanelLanguage === 'zh-CN' && typeof formatCnyFromUsd === 'function') {
-      const fx = typeof getEffectiveUsdToCnyRate === 'function' ? getEffectiveUsdToCnyRate() : 7.18;
-      sumCostEl.setAttribute('data-cny-display', formatCnyFromUsd(costAgg.totalCostUSD));
-      sumDailyAvgEl.setAttribute('data-cny-display', `¥${(costAgg.dailyAverageUSD * fx).toFixed(2)}`);
-      sumActiveAvgEl.setAttribute('data-cny-display', `¥${(costAgg.activeDailyAverageUSD * fx).toFixed(2)}（${costAgg.activeDays}天）`);
+    if (costAgg.allPricedUnknown) {
+      sumCostEl.textContent = '—';
+      sumCostEl.title = (currentPanelLanguage === 'en' ? 'Priced spend unavailable' : (currentPanelLanguage === 'zh-TW' ? '已計價金額暫不可用' : '已计价金额暂不可用')) + unpricedCostNote(costAgg);
+      sumDailyAvgEl.textContent = '—';
+      sumActiveAvgEl.textContent = '—';
+      if (typeof currentPanelLanguage === 'string' && currentPanelLanguage === 'zh-CN') {
+        sumCostEl.setAttribute('data-cny-display', '—');
+        sumDailyAvgEl.setAttribute('data-cny-display', '—');
+        sumActiveAvgEl.setAttribute('data-cny-display', '—');
+      } else {
+        sumCostEl.removeAttribute('data-cny-display');
+        sumDailyAvgEl.removeAttribute('data-cny-display');
+        sumActiveAvgEl.removeAttribute('data-cny-display');
+      }
     } else {
-      sumCostEl.removeAttribute('data-cny-display');
-      sumDailyAvgEl.removeAttribute('data-cny-display');
-      sumActiveAvgEl.removeAttribute('data-cny-display');
+      sumCostEl.textContent = formatUsdMetricDisplay(costAgg.totalCostUSD);
+      sumCostEl.title = formatUsdMetricTooltip(costAgg.totalCostUSD) + unpricedCostNote(costAgg);
+      sumDailyAvgEl.textContent = `$${costAgg.dailyAverageUSD.toFixed(2)}`;
+      const avgActiveDays = (costAgg.pricedCostUnknown && !costAgg.allPricedUnknown)
+        ? Number(costAgg.knownActiveDays ?? costAgg.activeDays)
+        : costAgg.activeDays;
+      sumActiveAvgEl.textContent = t('heat.activeDays', { avg: costAgg.activeDailyAverageUSD.toFixed(2), days: avgActiveDays });
+      if (typeof currentPanelLanguage === 'string' && currentPanelLanguage === 'zh-CN' && typeof formatCnyFromUsd === 'function') {
+        const fx = typeof getEffectiveUsdToCnyRate === 'function' ? getEffectiveUsdToCnyRate() : 7.18;
+        sumCostEl.setAttribute('data-cny-display', formatCnyFromUsd(costAgg.totalCostUSD));
+        sumDailyAvgEl.setAttribute('data-cny-display', `¥${(costAgg.dailyAverageUSD * fx).toFixed(2)}`);
+        sumActiveAvgEl.setAttribute('data-cny-display', `¥${(costAgg.activeDailyAverageUSD * fx).toFixed(2)}（${avgActiveDays}天）`);
+      } else {
+        sumCostEl.removeAttribute('data-cny-display');
+        sumDailyAvgEl.removeAttribute('data-cny-display');
+        sumActiveAvgEl.removeAttribute('data-cny-display');
+      }
     }
 
     renderPeriodSavingsAdvisor(viewType, dateKeys, costAgg);
@@ -913,12 +937,15 @@
     let totalTokens = 0;
     let uncachedTokens = 0;
     let cacheTokens = 0;
+    let periodPricedUnknown = false;
+    let periodLegacyHybridUSD = 0;
+    let pricedKnownDays = 0;
     const byModelCost = new Map();
 
     const todayStr = formatLocalYmd(new Date());
     const resolveKey = (rawKey) => {
       if (typeof resolveDailyModelKeyForPricing === 'function') {
-        return resolveDailyModelKeyForPricing(rawKey, metaMap, 'gemini-3.8-flash');
+        return resolveDailyModelKeyForPricing(rawKey, metaMap, null);
       }
       const raw = String(rawKey || '').trim();
       if (!raw || raw === '__unattributed__') return 'gemini-3.8-flash';
@@ -935,13 +962,44 @@
       if (dKey > todayStr) continue;
       const dayTok = dMap[dKey] || null;
       const authDay = dailyCostMap && typeof dailyCostMap === 'object' ? dailyCostMap[dKey] : null;
-      if (authDay && typeof authDay === 'object') {
-        actualUSD += Number(authDay.hybridCostUSD || 0);
-        const cat = authDay.byCategoryCostUSD || {};
-        inputUSD += Number(cat.hybridInputUSD ?? cat.inputUSD ?? 0);
-        cacheWriteUSD += Number(cat.hybridCacheWriteUSD ?? cat.cacheWriteUSD ?? 0);
-        cacheReadUSD += Number(cat.hybridCacheReadUSD ?? cat.cacheReadUSD ?? 0);
-        outputUSD += Number(cat.hybridOutputUSD ?? cat.outputUSD ?? 0);
+      const dayModels = dmMap[dKey];
+      const hasModelEntries = Boolean(dayModels && typeof dayModels === 'object'
+        && Object.values(dayModels).some(r => r && (Number(r.total) > 0 || Number(r.input) > 0 || Number(r.output) > 0 || Number(r.cache) > 0)));
+      const hasPriced = authDay && typeof authDay === 'object'
+        && authDay.pricedCostUSD !== null && authDay.pricedCostUSD !== undefined && authDay.pricedCostUSD !== ''
+        && Number.isFinite(Number(authDay.pricedCostUSD));
+      const hasLegacyHybrid = !hasPriced && authDay && typeof authDay === 'object'
+        && authDay.hybridCostUSD !== null && authDay.hybridCostUSD !== undefined && authDay.hybridCostUSD !== ''
+        && Number.isFinite(Number(authDay.hybridCostUSD));
+      if (hasPriced || (hasLegacyHybrid && !hasModelEntries)) {
+        if (hasPriced) {
+          actualUSD += Number(authDay.pricedCostUSD);
+          const hasDayTok = Boolean(dayTok && Number(dayTok.total) > 0);
+          const isFailedOnlyAuthDay = !hasDayTok && !hasModelEntries
+            && Number(authDay.pricedCostUSD) <= 0
+            && Number(authDay.effectiveCallsCount || 0) <= 0
+            && Number(authDay.unpricedTokens || 0) <= 0
+            && Number(authDay.failedCallsCount || 0) > 0;
+          if (!isFailedOnlyAuthDay) pricedKnownDays++;
+          const cat = authDay.byCategoryCostUSD || {};
+          inputUSD += Number(cat.inputUSD ?? 0);
+          cacheWriteUSD += Number(cat.cacheWriteUSD ?? 0);
+          cacheReadUSD += Number(cat.cacheReadUSD ?? 0);
+          outputUSD += Number(cat.outputUSD ?? 0);
+          if (authDay.byModelCostUSD && typeof authDay.byModelCostUSD === 'object') {
+            for (const [mKey, mv] of Object.entries(authDay.byModelCostUSD)) {
+              if (!mv || Number(mv.costUSD || 0) <= 0) continue;
+              const prev = byModelCost.get(mKey) || { label: mv.modelLabel || mKey, usd: 0, calls: 0, tokens: 0 };
+              prev.usd += Number(mv.costUSD || 0);
+              prev.calls += Number(mv.calls || 0);
+              prev.tokens += Number(mv.tokens || 0);
+              byModelCost.set(mKey, prev);
+            }
+          }
+        } else {
+          periodPricedUnknown = true;
+          periodLegacyHybridUSD += Number(authDay.hybridCostUSD);
+        }
         coldMissLossUSD += Number(authDay.coldMissLossUSD || 0);
         coldMissCallsCount += Number(authDay.coldMissCallsCount || 0);
         failedUSD += Number(authDay.failedCostUSD || 0);
@@ -952,21 +1010,11 @@
           uncachedTokens += Math.max(0, Number(dayTok.input) || 0);
           cacheTokens += Math.max(0, Number(dayTok.cache) || 0);
         }
-        if (authDay.byModelCostUSD && typeof authDay.byModelCostUSD === 'object') {
-          for (const [mKey, mv] of Object.entries(authDay.byModelCostUSD)) {
-            if (!mv || Number(mv.costUSD || 0) <= 0) continue;
-            const prev = byModelCost.get(mKey) || { label: mv.modelLabel || mKey, usd: 0, calls: 0, tokens: 0 };
-            prev.usd += Number(mv.costUSD || 0);
-            prev.calls += Number(mv.calls || 0);
-            prev.tokens += Number(mv.tokens || 0);
-            byModelCost.set(mKey, prev);
-          }
-        }
         continue;
       }
 
-      const dayModels = dmMap[dKey];
-      if (dayModels && typeof dayModels === 'object' && Object.keys(dayModels).length > 0) {
+      if (hasModelEntries) {
+        pricedKnownDays++;
         for (const [rawKey, rec] of Object.entries(dayModels)) {
           if (!rec || typeof rec !== 'object') continue;
           const inp = Math.max(0, Number(rec.input) || 0);
@@ -979,9 +1027,13 @@
 
           const usage = { inputTokens: pureInp, cacheWriteTokens: cw, cacheTokens: ca, outputTokens: out, totalTokens: tot };
           const mk = resolveKey(rawKey);
-          let cAct = core.calculateReferenceModelCost(usage, mk, { pricingDate: dKey, mode: 'all', isAggregate: true });
+          const normMk = mk && (typeof core.normalizeModelId === 'function' ? core.normalizeModelId(mk) : mk);
+          const cAct = normMk && core.calculateReferenceModelCost(usage, normMk, { pricingDate: dKey, mode: 'all', isAggregate: true, allowPeerFallback: false });
           if (!cAct || cAct.isPriced === false || cAct.totalCostUSD == null) {
-            cAct = core.calculateReferenceModelCost(usage, 'gemini-3.8-flash', { pricingDate: dKey, mode: 'all', isAggregate: true });
+            totalTokens += tot;
+            uncachedTokens += inp;
+            cacheTokens += ca;
+            continue;
           }
           const actUsd = Number(cAct?.totalCostUSD || 0);
           actualUSD += actUsd;
@@ -1001,29 +1053,46 @@
           byModelCost.set(rawKey, prev);
         }
       } else if (dayTok && Number(dayTok.total) > 0) {
+        pricedKnownDays++;
         const inp = Math.max(0, Number(dayTok.input) || 0);
         const ca = Math.max(0, Number(dayTok.cache) || 0);
         const out = Math.max(0, Number(dayTok.output) || 0);
         const tot = Math.max(0, Number(dayTok.total) || (inp + ca + out));
-        const usage = { inputTokens: inp, cacheTokens: ca, outputTokens: out, totalTokens: tot };
-        const cAct = core.calculateReferenceModelCost(usage, 'gemini-3.8-flash', { pricingDate: dKey, mode: 'all', isAggregate: true });
-        actualUSD += Number(cAct?.totalCostUSD || 0);
-        inputUSD += Number(cAct?.inputCostUSD || 0);
-        cacheReadUSD += Number(cAct?.cacheCostUSD || 0);
-        outputUSD += Number(cAct?.outputCostUSD || 0);
         totalTokens += tot;
         uncachedTokens += inp;
         cacheTokens += ca;
       }
     }
 
-    if (totalTokens <= 0 && actualUSD <= 0 && failedCallsCount <= 0) {
+    if (totalTokens <= 0 && actualUSD <= 0 && failedCallsCount <= 0 && !periodPricedUnknown) {
       card.hidden = true;
       return;
     }
+    const allPricedUnknown = periodPricedUnknown && pricedKnownDays === 0;
 
     card.hidden = false;
-    const periodNames = {
+    const isEn = typeof currentPanelLanguage === 'string' && currentPanelLanguage === 'en';
+    const isTw = typeof currentPanelLanguage === 'string' && currentPanelLanguage === 'zh-TW';
+    const useUsd = isEn || isTw;
+    const periodNames = isEn ? {
+      daily: 'Last 12 Months Daily Window',
+      weekly: 'Last 52 Weeks',
+      monthly: (() => {
+        const d = new Date(new Date().getFullYear(), new Date().getMonth() + (typeof heatMonthOffset === 'number' ? heatMonthOffset : 0), 1);
+        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+      })(),
+      yearly: `${new Date().getFullYear() + (typeof heatYearOffset === 'number' ? heatYearOffset : 0)} Full Year`,
+      cum: 'Cumulative Range'
+    } : isTw ? {
+      daily: '近12月每日視窗',
+      weekly: '近52週週期',
+      monthly: (() => {
+        const d = new Date(new Date().getFullYear(), new Date().getMonth() + (typeof heatMonthOffset === 'number' ? heatMonthOffset : 0), 1);
+        return `${d.getFullYear()}年${d.getMonth() + 1}月`;
+      })(),
+      yearly: `${new Date().getFullYear() + (typeof heatYearOffset === 'number' ? heatYearOffset : 0)}全年`,
+      cum: '累計區間'
+    } : {
       daily: '近12月每日窗口',
       weekly: '近52周周期',
       monthly: (() => {
@@ -1033,10 +1102,17 @@
       yearly: `${new Date().getFullYear() + (typeof heatYearOffset === 'number' ? heatYearOffset : 0)}全年`,
       cum: '累计区间'
     };
-    const pLabel = periodNames[viewType] || '当前所选周期';
-    titleEl.textContent = `所选周期消耗实测分析 · ${pLabel}`;
+    const pLabel = periodNames[viewType] || (isEn ? 'Selected Period' : (isTw ? '目前所選週期' : '当前所选周期'));
+    titleEl.textContent = isEn
+      ? `Period Cost Audit · ${pLabel}`
+      : (isTw ? `所選週期消耗實測分析 · ${pLabel}` : `所选周期消耗实测分析 · ${pLabel}`);
 
     const fmtCny = (usd) => {
+      if (useUsd) {
+        const u = Number(usd || 0);
+        if (u <= 0) return '$0.00';
+        return u < 0.01 ? '<$0.01' : `$${u.toFixed(2)}`;
+      }
       const cny = Number(usd || 0) * fx;
       if (cny <= 0) return '¥0.00';
       return cny < 0.01 ? '<¥0.01' : `¥${cny.toFixed(2)}`;
@@ -1050,52 +1126,156 @@
       .join(' · ');
     const hitPctAll = (uncachedTokens + cacheTokens) > 0 ? ((cacheTokens / (uncachedTokens + cacheTokens)) * 100).toFixed(1) : '0.0';
 
-    const totalCatUSD = Math.max(0.000001, inputUSD + cacheWriteUSD + cacheReadUSD + outputUSD);
-    const inPct = Math.round(((inputUSD + cacheWriteUSD) / totalCatUSD) * 100);
-    const cachePct = Math.round((cacheReadUSD / totalCatUSD) * 100);
-    const outPct = Math.max(0, 100 - inPct - cachePct);
+    const rawCatUSD = inputUSD + cacheWriteUSD + cacheReadUSD + outputUSD;
+    const inPct = rawCatUSD > 0 ? Math.round(((inputUSD + cacheWriteUSD) / rawCatUSD) * 100) : 0;
+    const cachePct = rawCatUSD > 0 ? Math.round((cacheReadUSD / rawCatUSD) * 100) : 0;
+    const outPct = rawCatUSD > 0 ? Math.max(0, 100 - inPct - cachePct) : 0;
 
     const coldLossCny = coldMissLossUSD * fx;
     const failedCny = failedUSD * fx;
     if (failedCallsCount > 0 && failedCny >= 1) {
       badgeEl.setAttribute('data-tone', 'save');
-      badgeEl.textContent = `已剔除 ${failedCallsCount} 次失败/超时 (${fmtCny(failedUSD)})`;
+      badgeEl.textContent = isEn
+        ? `Excluded ${failedCallsCount} failed/timeout (${fmtCny(failedUSD)})`
+        : (isTw
+          ? `已剔除 ${failedCallsCount} 次失敗/逾時 (${fmtCny(failedUSD)})`
+          : `已剔除 ${failedCallsCount} 次失败/超时 (${fmtCny(failedUSD)})`);
     } else if (coldLossCny >= 1) {
       badgeEl.setAttribute('data-tone', 'save');
-      badgeEl.textContent = `断缓存冷读损耗 ${fmtCny(coldMissLossUSD)}`;
+      badgeEl.textContent = isEn
+        ? `Cache-miss cold loss ${fmtCny(coldMissLossUSD)}`
+        : (isTw
+          ? `斷快取冷讀損耗 ${fmtCny(coldMissLossUSD)}`
+          : `断缓存冷读损耗 ${fmtCny(coldMissLossUSD)}`);
     } else {
       badgeEl.setAttribute('data-tone', 'good');
-      badgeEl.textContent = `周期实测命中 ${hitPctAll}%`;
+      badgeEl.textContent = isEn
+        ? `Cache hit ${hitPctAll}%`
+        : (isTw ? `週期實測命中 ${hitPctAll}%` : `周期实测命中 ${hitPctAll}%`);
     }
 
     if (reasonEl) {
-      const parts = [`本周期有效花费 ${fmtCny(actualUSD)}（共 ${fmtYi(totalTokens)} Token · 加权缓存命中 ${hitPctAll}%${topFamilies ? ` · 主要支出 ${topFamilies}` : ''}）。`];
+      const noteObj = periodPricedUnknown
+        ? { ...(costAgg || {}), pricedCostUnknown: true, legacyHybridOnlyUSD: Math.max(Number(costAgg?.legacyHybridOnlyUSD || 0), periodLegacyHybridUSD) }
+        : costAgg;
+      const note = unpricedCostNote(noteObj);
+      const parts = isEn
+        ? [allPricedUnknown
+          ? `Priced spend unavailable (${fmtYi(totalTokens)} tokens · weighted cache hit ${hitPctAll}%).`
+          : `Priced spend ${fmtCny(actualUSD)} (${fmtYi(totalTokens)} tokens · weighted cache hit ${hitPctAll}%${topFamilies ? ` · top ${topFamilies}` : ''}).`]
+        : isTw
+          ? [allPricedUnknown
+            ? `本週期已計價金額暫不可用（共 ${fmtYi(totalTokens)} Token · 加權快取命中 ${hitPctAll}%）。`
+            : `本週期已計價花費 ${fmtCny(actualUSD)}（共 ${fmtYi(totalTokens)} Token · 加權快取命中 ${hitPctAll}%${topFamilies ? ` · 主要支出 ${topFamilies}` : ''}）。`]
+          : [allPricedUnknown
+            ? `本周期已计价金额暂不可用（共 ${fmtYi(totalTokens)} Token · 加权缓存命中 ${hitPctAll}%）。`
+            : `本周期已计价花费 ${fmtCny(actualUSD)}（共 ${fmtYi(totalTokens)} Token · 加权缓存命中 ${hitPctAll}%${topFamilies ? ` · 主要支出 ${topFamilies}` : ''}）。`];
+      if (note) parts.push(isEn ? `${note.slice(3)}.` : `${note.slice(3)}。`);
       if (coldMissCallsCount > 0 && coldMissLossUSD > 0) {
-        parts.push(`非首步大上下文（≥20K）低命中（<80%）共 ${coldMissCallsCount} 次，实测产生冷输入损耗 ${fmtCny(coldMissLossUSD)}。`);
+        parts.push(isEn
+          ? `${coldMissCallsCount} large non-first-step calls (≥20K, <80% hit) incurred ${fmtCny(coldMissLossUSD)} cold-input loss.`
+          : (isTw
+            ? `非首步大上下文（≥20K）低命中（<80%）共 ${coldMissCallsCount} 次，實測產生冷輸入損耗 ${fmtCny(coldMissLossUSD)}。`
+            : `非首步大上下文（≥20K）低命中（<80%）共 ${coldMissCallsCount} 次，实测产生冷输入损耗 ${fmtCny(coldMissLossUSD)}。`));
       }
       if (failedCallsCount > 0) {
-        parts.push(`另已自动剥离 ${failedCallsCount} 次失败/超时/取消请求（约 ${fmtCny(failedUSD)} 不计入有效花费）。`);
+        parts.push(isEn
+          ? `Excluded ${failedCallsCount} failed/timeout/canceled requests (~${fmtCny(failedUSD)} omitted from spend).`
+          : (isTw
+            ? `另已自動剝離 ${failedCallsCount} 次失敗/逾時/取消請求（約 ${fmtCny(failedUSD)} 不計入有效花費）。`
+            : `另已自动剥离 ${failedCallsCount} 次失败/超时/取消请求（约 ${fmtCny(failedUSD)} 不计入有效花费）。`));
       }
-      reasonEl.textContent = parts.join('');
+      reasonEl.textContent = parts.join(isEn ? ' ' : '');
     }
 
-    const breakdownMeta = [
+    const breakdownMeta = isEn ? [
+      `Input ${fmtCny(inputUSD)}`,
+      ...(cacheWriteUSD > 0 ? [`Cache write ${fmtCny(cacheWriteUSD)}`] : []),
+      `Cache read ${fmtCny(cacheReadUSD)}`,
+      `Output ${fmtCny(outputUSD)}`
+    ].join(' · ') : isTw ? [
+      `冷輸入 ${fmtCny(inputUSD)}`,
+      ...(cacheWriteUSD > 0 ? [`快取寫 ${fmtCny(cacheWriteUSD)}`] : []),
+      `快取讀 ${fmtCny(cacheReadUSD)}`,
+      `輸出 ${fmtCny(outputUSD)}`
+    ].join(' · ') : [
       `冷输入 ${fmtCny(inputUSD)}`,
       ...(cacheWriteUSD > 0 ? [`缓存写 ${fmtCny(cacheWriteUSD)}`] : []),
       `缓存读 ${fmtCny(cacheReadUSD)}`,
       `输出 ${fmtCny(outputUSD)}`
     ].join(' · ');
 
-    const cards = [
+    const costRatioVal = rawCatUSD > 0 ? `${inPct}% / ${cachePct}% / ${outPct}%` : '—';
+    const spendVal = allPricedUnknown ? '—' : fmtCny(actualUSD);
+    const spendMetaEn = allPricedUnknown
+      ? `${fmtYi(totalTokens)} tokens · legacy mixed split unavailable`
+      : `${fmtYi(totalTokens)} tokens · ${effectiveCallsCount > 0 ? `${effectiveCallsCount} effective calls` : 'mixed pricing'}`;
+    const spendMetaTw = allPricedUnknown
+      ? `${fmtYi(totalTokens)} Token · 舊版未拆分已計價金額`
+      : `${fmtYi(totalTokens)} Token · ${effectiveCallsCount > 0 ? `${effectiveCallsCount} 次有效呼叫` : '混合計價'}`;
+    const spendMetaZh = allPricedUnknown
+      ? `${fmtYi(totalTokens)} Token · 旧版未拆分已计价金额`
+      : `${fmtYi(totalTokens)} Token · ${effectiveCallsCount > 0 ? `${effectiveCallsCount} 次有效调用` : '混合计价'}`;
+    const cards = isEn ? [
+      {
+        lbl: 'Priced Spend',
+        val: spendVal,
+        meta: spendMetaEn,
+        best: !allPricedUnknown && coldLossCny < 1 && failedCallsCount === 0
+      },
+      {
+        lbl: 'Breakdown (In/Cache/Out)',
+        val: costRatioVal,
+        meta: breakdownMeta,
+        best: false
+      },
+      {
+        lbl: 'Top Model Spend',
+        val: topModel ? `${String(topModel.label || '').replace(/^Gemini 4 /i, '').replace(/^Gemini /i, '')} ${fmtCny(topModel.usd)}` : '—',
+        meta: topFamilies || 'No priced model breakdown',
+        best: false
+      },
+      {
+        lbl: 'Cache-Miss Loss & Excluded',
+        val: fmtCny(coldMissLossUSD),
+        meta: `${coldMissCallsCount > 0 ? `${coldMissCallsCount} misses` : 'No large cache misses'}${failedCallsCount > 0 ? ` · excluded ${failedCallsCount} (${fmtCny(failedUSD)})` : ' · 0 excluded'}`,
+        best: false
+      }
+    ] : isTw ? [
+      {
+        lbl: '本週期有效花費',
+        val: spendVal,
+        meta: spendMetaTw,
+        best: !allPricedUnknown && coldLossCny < 1 && failedCallsCount === 0
+      },
+      {
+        lbl: '費用構成（入/快取/出）',
+        val: costRatioVal,
+        meta: breakdownMeta,
+        best: false
+      },
+      {
+        lbl: '高耗模型 / 檔位分佈',
+        val: topModel ? `${String(topModel.label || '').replace(/^Gemini 4 /i, '').replace(/^Gemini /i, '')} ${fmtCny(topModel.usd)}` : '—',
+        meta: topFamilies || '暫無分模型計價記錄',
+        best: false
+      },
+      {
+        lbl: '斷快取損耗與異常剔除',
+        val: fmtCny(coldMissLossUSD),
+        meta: `${coldMissCallsCount > 0 ? `${coldMissCallsCount} 次斷快取` : '無大上下文斷快取'}${failedCallsCount > 0 ? ` · 剔除 ${failedCallsCount} 異常(${fmtCny(failedUSD)})` : ' · 0 失敗剔除'}`,
+        best: false
+      }
+    ] : [
       {
         lbl: '本周期有效花费',
-        val: fmtCny(actualUSD),
-        meta: `${fmtYi(totalTokens)} Token · ${effectiveCallsCount > 0 ? `${effectiveCallsCount} 次有效调用` : '混合计价'}`,
-        best: coldLossCny < 1 && failedCallsCount === 0
+        val: spendVal,
+        meta: spendMetaZh,
+        best: !allPricedUnknown && coldLossCny < 1 && failedCallsCount === 0
       },
       {
         lbl: '费用构成（入/缓/出）',
-        val: `${inPct}% / ${cachePct}% / ${outPct}%`,
+        val: costRatioVal,
         meta: breakdownMeta,
         best: false
       },
@@ -1185,7 +1365,7 @@
       dateKeys.push(k);
       const isFuture = d.getTime() > today.getTime();
       const isToday = k === todayKey;
-      const rec = ANTIGRAVITY_TOKEN_DATA.dailyMap[k];
+      const rec = isFuture ? null : ANTIGRAVITY_TOKEN_DATA.dailyMap[k];
       const tokens = rec ? rec.total : 0;
       const isUnactivated = !isFuture && tokens === 0 && Boolean(firstKey && k < firstKey);
       const lvl = getLvl(tokens);
@@ -1212,7 +1392,7 @@
 
       const showPop = () => {
         const costInfo = (typeof calculateDailyHybridCost === 'function' ? calculateDailyHybridCost : getDailyModelCost)(rec, k, activeCostModel, { mode: activeCostMode });
-        const costStr = costInfo.costUSD > 0 ? ` · ${formatUsdMetricDisplay(costInfo.costUSD, { detail: true })}` : '';
+        const costStr = (costInfo.costUSD > 0 ? ` · ${formatUsdMetricDisplay(costInfo.costUSD, { detail: true })}` : '') + unpricedCostNote(costInfo);
         const mDateLabel = currentPanelLanguage === 'en'
           ? `${targetYear}-${String(targetMonth + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`
           : (currentPanelLanguage === 'zh-TW'
@@ -1285,7 +1465,7 @@
         const k = formatLocalYmd(dateObj);
         mDates.push(k);
         allYearDates.push(k);
-        const rec = ANTIGRAVITY_TOKEN_DATA.dailyMap[k];
+        const rec = dateObj.getTime() > today.getTime() ? null : ANTIGRAVITY_TOKEN_DATA.dailyMap[k];
         if (rec) mTokens += rec.total;
       }
       const isCurrent = (targetYear === thisYear && m === thisMonth);
@@ -1488,13 +1668,16 @@
           mode: activeCostMode,
           todayStr: formatLocalYmd(win.today)
         });
-        const costStr = costAgg.totalCostUSD > 0 ? ` · ${formatUsdMetricDisplay(costAgg.totalCostUSD, { detail: true })}` : '';
+        const costStr = (costAgg.totalCostUSD > 0 ? ` · ${formatUsdMetricDisplay(costAgg.totalCostUSD, { detail: true })}` : '') + unpricedCostNote(costAgg);
         const yearMonthLabel = currentPanelLanguage === 'en' ? `${item.monthName} ${targetYear}` : `${targetYear}年${item.monthName}`;
         heatPopDate.textContent = `${yearMonthLabel}${item.isCurrent ? t('heatmap.pop.inProgress') : (item.monthIndex === peakMonthIndex ? t('heatmap.pop.peak') : '')}`;
         heatPopVal.textContent = item.tokens > 0
           ? `${fmtYi(item.tokens)} Tokens${costStr}`
           : (item.isFuture ? t('heatmap.pop.future') : (item.isUnactivated ? t('tokens.heat.unactivatedTip') : '0 Tokens'));
-        heatPopDet.innerHTML = `<span>${t('heatmap.pop.monthlyDet', { avg: costAgg.dailyAverageUSD.toFixed(2), days: costAgg.activeDays })}</span>`;
+        const monthlyDetText = costAgg.allPricedUnknown
+          ? t('heatmap.pop.monthlyDet', { avg: '—', days: costAgg.activeDays }).replace('$—/d', '—').replace('$—', '—')
+          : t('heatmap.pop.monthlyDet', { avg: costAgg.dailyAverageUSD.toFixed(2), days: costAgg.activeDays });
+        heatPopDet.innerHTML = `<span>${monthlyDetText}</span>`;
         heatPopDet.style.display = 'block';
 
         const r = g.getBoundingClientRect ? g.getBoundingClientRect() : { left: cx, top: cy, width: radius * 2 };

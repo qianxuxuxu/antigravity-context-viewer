@@ -391,7 +391,7 @@
     radialMenuOpen: false, radialClosing: false, radialAnchorMode: 'floating', radialCloseTimer: null, radialAlignTimer: null,
     orbLinkedPanel: null, orbCliFeedbackUntil: 0, orbCliFeedbackTimer: null, orbSwapAnimTimer: null,
     orbLastSnapshotKey: '', orbOverrideForTest: null,
-    lastTimelineFetchAt: 0, lastTimelineCallSig: '', callRenderTimer: null,
+    lastTimelineFetchAt: 0, lastTimelineAttemptAt: 0, lastTimelineCallSig: '', callRenderTimer: null,
     callEnterAnimTimer: null,
     speedBreakdownOpen: false, livePendingRequest: null, liveWaitTickTimer: null,
     lastRequestedModelByCascade: new Map(),
@@ -898,36 +898,99 @@
     return base;
   }
 
+  function unpricedCostNote(cost) {
+    const tokens = Number(cost?.unpricedTokens || 0);
+    const count = Number(cost?.unpricedCallsCount || 0);
+    const ref = Number(cost?.residualCostUSD || 0);
+    const legacyMixed = cost?.pricedCostUnknown ? Number(cost?.legacyHybridOnlyUSD || 0) : 0;
+    if (!tokens && !count && !ref && !cost?.pricedCostUnknown) return '';
+    const en = currentPanelLanguage === 'en';
+    const tw = currentPanelLanguage === 'zh-TW';
+    const parts = [];
+    if (cost?.pricedCostUnknown) {
+      parts.push(en
+        ? `Legacy mixed ≈ $${legacyMixed.toFixed(4)} (priced split unavailable)`
+        : (tw
+          ? `舊版混合值 ≈ $${legacyMixed.toFixed(4)}（未拆分已計價金額）`
+          : `旧版混合值 ≈ $${legacyMixed.toFixed(4)}（未拆分已计价金额）`));
+    }
+    if (tokens || count || ref) {
+      const uParts = [en ? 'Unpriced' : (tw ? '未計價' : '未计价')];
+      if (count) uParts.push(count + (en ? ' calls' : ' 次'));
+      if (tokens) uParts.push(tokens.toLocaleString('en-US') + ' Tokens');
+      if (ref) uParts.push((en ? 'Flash reference' : (tw ? 'Flash 參考估值' : 'Flash 参考估值')) + ' ≈ $' + ref.toFixed(4));
+      parts.push(uParts.join(' / '));
+    }
+    return ' · ' + parts.join(' · ');
+  }
+
   function calculateDailyHybridCost(dayRecord, dateKey, fallbackModelKey = 'gemini-3.8-flash', options = {}) {
     const core = typeof __AGContextMeterCore !== 'undefined' ? __AGContextMeterCore : null;
     const authDailyCost = options.mode !== 'ref' ? ANTIGRAVITY_TOKEN_DATA?.dailyCostMap?.[dateKey] : null;
-    if (authDailyCost && typeof authDailyCost === 'object' && Number.isFinite(Number(authDailyCost.hybridCostUSD))) {
+    const hasExplicitPriced = authDailyCost && typeof authDailyCost === 'object'
+      && authDailyCost.pricedCostUSD !== null && authDailyCost.pricedCostUSD !== undefined && authDailyCost.pricedCostUSD !== ''
+      && Number.isFinite(Number(authDailyCost.pricedCostUSD));
+    const hasLegacyHybridOnly = !hasExplicitPriced && authDailyCost && typeof authDailyCost === 'object'
+      && authDailyCost.hybridCostUSD !== null && authDailyCost.hybridCostUSD !== undefined && authDailyCost.hybridCostUSD !== ''
+      && Number.isFinite(Number(authDailyCost.hybridCostUSD));
+    if (hasExplicitPriced) {
       const cat = authDailyCost.byCategoryCostUSD || {};
       return {
-        costUSD: Number(authDailyCost.hybridCostUSD) || 0,
+        costUSD: Number(authDailyCost.pricedCostUSD) || 0,
+        hybridCostUSD: Number(authDailyCost.hybridCostUSD) || 0,
+        unpricedTokens: Number(authDailyCost.unpricedTokens) || 0,
+        unpricedCallsCount: Number(authDailyCost.unpricedEffectiveCallsCount) || 0,
         pricedCostUSD: Number(authDailyCost.pricedCostUSD) || 0,
+        pricedCostUnknown: false,
         residualCostUSD: Number(authDailyCost.residualCostUSD) || 0,
         failedCostUSD: Number(authDailyCost.failedCostUSD) || 0,
         failedCallsCount: Number(authDailyCost.failedCallsCount) || 0,
         effectiveCallsCount: Number(authDailyCost.effectiveCallsCount) || 0,
         coldMissLossUSD: Number(authDailyCost.coldMissLossUSD) || 0,
         coldMissCallsCount: Number(authDailyCost.coldMissCallsCount) || 0,
-        inputCost: Number(cat.hybridInputUSD ?? cat.inputUSD) || 0,
-        cacheWriteCost: Number(cat.hybridCacheWriteUSD ?? cat.cacheWriteUSD) || 0,
-        cacheCost: Number(cat.hybridCacheReadUSD ?? cat.cacheReadUSD) || 0,
-        outputCost: Number(cat.hybridOutputUSD ?? cat.outputUSD) || 0,
+        inputCost: Number(cat.inputUSD) || 0,
+        cacheWriteCost: Number(cat.cacheWriteUSD) || 0,
+        cacheCost: Number(cat.cacheReadUSD) || 0,
+        outputCost: Number(cat.outputUSD) || 0,
         byModelCostUSD: authDailyCost.byModelCostUSD || null,
         fromAuthoritativeLedger: true
       };
     }
     const dModelDay = ANTIGRAVITY_TOKEN_DATA?.dailyModelMap?.[dateKey];
+    const hasModelEntries = Boolean(dModelDay && typeof dModelDay === 'object'
+      && Object.values(dModelDay).some(r => r && (Number(r.total) > 0 || Number(r.input) > 0 || Number(r.output) > 0 || Number(r.cache) > 0)));
+    if (hasLegacyHybridOnly && (!hasModelEntries || !core || typeof core.calculateReferenceModelCost !== 'function')) {
+      const legacyHybrid = Number(authDailyCost.hybridCostUSD) || 0;
+      return {
+        costUSD: null,
+        pricedCostUSD: null,
+        pricedCostUnknown: true,
+        legacyHybridOnlyUSD: legacyHybrid,
+        hybridCostUSD: legacyHybrid,
+        unpricedTokens: Number(authDailyCost.unpricedTokens) || 0,
+        unpricedCallsCount: Number(authDailyCost.unpricedEffectiveCallsCount) || 0,
+        residualCostUSD: Number(authDailyCost.residualCostUSD) || 0,
+        failedCostUSD: Number(authDailyCost.failedCostUSD) || 0,
+        failedCallsCount: Number(authDailyCost.failedCallsCount) || 0,
+        effectiveCallsCount: Number(authDailyCost.effectiveCallsCount) || 0,
+        coldMissLossUSD: Number(authDailyCost.coldMissLossUSD) || 0,
+        coldMissCallsCount: Number(authDailyCost.coldMissCallsCount) || 0,
+        inputCost: null,
+        cacheWriteCost: null,
+        cacheCost: null,
+        outputCost: null,
+        byModelCostUSD: authDailyCost.byModelCostUSD || null,
+        fromAuthoritativeLedger: true
+      };
+    }
     const metaMap = ANTIGRAVITY_TOKEN_DATA?.modelMetaByKey || {};
     if (dModelDay && typeof dModelDay === 'object' && core && typeof core.calculateReferenceModelCost === 'function') {
       const entries = Object.entries(dModelDay).filter(([, r]) => r && (Number(r.total) > 0 || Number(r.input) > 0 || Number(r.output) > 0 || Number(r.cache) > 0));
       if (entries.length > 0) {
         let costUSD = 0, inputCost = 0, cacheWriteCost = 0, cacheCost = 0, outputCost = 0;
+        let residualCostUSD = 0, unpricedTokens = 0, unpricedCallsCount = 0;
         for (const [rawKey, rec] of entries) {
-          let resolvedKey = resolveDailyModelKeyForPricing(rawKey, metaMap, fallbackModelKey);
+          const resolvedKey = resolveDailyModelKeyForPricing(rawKey, metaMap, null);
           const cw = Math.max(0, Number(rec.cacheWrite) || 0);
           const rawInp = Math.max(0, Number(rec.input) || 0);
           const pureInp = cw > 0 ? Math.max(0, rawInp - cw) : rawInp;
@@ -938,9 +1001,14 @@
             outputTokens: Math.max(0, Number(rec.output) || 0),
             totalTokens: Math.max(0, Number(rec.total) || (rawInp + (Number(rec.cache) || 0) + (Number(rec.output) || 0)))
           };
-          let calc = core.calculateReferenceModelCost(usage, resolvedKey, { pricingDate: dateKey, mode: 'all', isAggregate: true });
+          const normResolvedKey = resolvedKey && (typeof core.normalizeModelId === 'function' ? core.normalizeModelId(resolvedKey) : resolvedKey);
+          const calc = normResolvedKey && core.calculateReferenceModelCost(usage, normResolvedKey, { pricingDate: dateKey, mode: 'all', isAggregate: true, allowPeerFallback: false });
           if (!calc || calc.isPriced === false || calc.totalCostUSD == null) {
-            calc = core.calculateReferenceModelCost(usage, fallbackModelKey, { pricingDate: dateKey, mode: 'all', isAggregate: true });
+            const ref = core.calculateReferenceModelCost(usage, 'gemini-3.8-flash', { pricingDate: dateKey, mode: 'all', isAggregate: true });
+            residualCostUSD += Number(ref?.totalCostUSD || 0);
+            unpricedTokens += usage.totalTokens;
+            unpricedCallsCount += Number(rec.steps || 0);
+            continue;
           }
           costUSD += Number(calc?.totalCostUSD || 0);
           inputCost += Number(calc?.inputCostUSD ?? calc?.breakdownCostUSD?.input ?? 0);
@@ -948,36 +1016,62 @@
           cacheCost += Number(calc?.cacheCostUSD ?? calc?.breakdownCostUSD?.cache ?? 0);
           outputCost += Number(calc?.outputCostUSD ?? calc?.breakdownCostUSD?.output ?? 0);
         }
-        return { costUSD, inputCost, cacheWriteCost, cacheCost, outputCost };
+        return { costUSD, pricedCostUSD: costUSD, hybridCostUSD: costUSD + residualCostUSD, residualCostUSD, unpricedTokens, unpricedCallsCount, inputCost, cacheWriteCost, cacheCost, outputCost };
       }
     }
-    return getDailyModelCost(dayRecord, dateKey, fallbackModelKey, { ...options, mode: 'ref' });
+    const ref = getDailyModelCost(dayRecord, dateKey, 'gemini-3.8-flash', { ...options, mode: 'ref' });
+    if (options.mode === 'ref') return ref;
+    return { costUSD: 0, pricedCostUSD: 0, hybridCostUSD: ref.costUSD, residualCostUSD: ref.costUSD,
+      unpricedTokens: Number(dayRecord?.total || 0), unpricedCallsCount: 0 };
   }
 
   function calculateIntervalHybridCost(dailyMap = {}, dateKeys = [], fallbackModelKey = 'gemini-3.8-flash', options = {}) {
     const todayStr = options.todayStr || getTodayLocalYmd();
     let totalTokens = 0, inputTokens = 0, cacheTokens = 0, outputTokens = 0, totalCostUSD = 0;
     let pricedCostUSD = 0, residualCostUSD = 0, failedCostUSD = 0, failedCallsCount = 0;
+    let unpricedTokens = 0, unpricedCallsCount = 0, hybridCostUSD = 0;
+    let pricedCostUnknown = false, legacyHybridOnlyUSD = 0, pricedKnownDays = 0;
     let effectiveCallsCount = 0, coldMissLossUSD = 0, coldMissCallsCount = 0;
     let inputCostUSD = 0, cacheWriteCostUSD = 0, cacheReadCostUSD = 0, outputCostUSD = 0;
     let pastDays = 0, activeDays = 0;
+    let knownPastDays = 0, knownActiveDays = 0;
     for (const key of dateKeys) {
-      if (key <= todayStr) pastDays++;
+      if (key > todayStr) continue;
+      pastDays++;
       const rec = dailyMap?.[key];
       const dModelDay = ANTIGRAVITY_TOKEN_DATA?.dailyModelMap?.[key];
       const dCostDay = ANTIGRAVITY_TOKEN_DATA?.dailyCostMap?.[key];
       const hasModelEntries = Boolean(dModelDay && typeof dModelDay === 'object' && Object.values(dModelDay).some(r => r && Number(r.total) > 0));
-      const hasAuthCost = Boolean(dCostDay && (Number(dCostDay.hybridCostUSD) > 0 || Number(dCostDay.failedCallsCount) > 0));
+      const hasAuthCost = Boolean(dCostDay && (Number(dCostDay.unpricedTokens) > 0 || Number(dCostDay.pricedCostUSD) > 0 || Number(dCostDay.hybridCostUSD) > 0 || Number(dCostDay.failedCallsCount) > 0));
       if ((rec && rec.total > 0) || hasModelEntries || hasAuthCost) {
-        if ((rec && rec.total > 0) || hasModelEntries) activeDays++;
+        const isActiveDay = Boolean((rec && rec.total > 0) || hasModelEntries);
+        if (isActiveDay) activeDays++;
         totalTokens += Number(rec?.total || 0);
         inputTokens += Number(rec?.input || 0);
         cacheTokens += Number(rec?.cache || 0);
         outputTokens += Number(rec?.output || 0);
         const c = calculateDailyHybridCost(rec, key, fallbackModelKey, options);
-        totalCostUSD += Number(c?.costUSD || 0);
-        pricedCostUSD += Number(c?.pricedCostUSD ?? c?.costUSD ?? 0);
+        if (c?.pricedCostUnknown) {
+          pricedCostUnknown = true;
+          legacyHybridOnlyUSD += Number(c.legacyHybridOnlyUSD || 0);
+        } else {
+          const isFailedOnlyDay = !isActiveDay
+            && Number(c?.costUSD || 0) <= 0
+            && Number(c?.effectiveCallsCount || 0) <= 0
+            && Number(c?.unpricedTokens || 0) <= 0
+            && Number(c?.failedCallsCount || 0) > 0;
+          if (!isFailedOnlyDay) {
+            pricedKnownDays++;
+            knownPastDays++;
+            if (isActiveDay) knownActiveDays++;
+          }
+          totalCostUSD += Number(c?.costUSD || 0);
+          pricedCostUSD += Number(c?.pricedCostUSD ?? c?.costUSD ?? 0);
+        }
         residualCostUSD += Number(c?.residualCostUSD || 0);
+        unpricedTokens += Number(c?.unpricedTokens || 0);
+        unpricedCallsCount += Number(c?.unpricedCallsCount || 0);
+        hybridCostUSD += Number(c?.hybridCostUSD ?? c?.costUSD ?? 0);
         failedCostUSD += Number(c?.failedCostUSD || 0);
         failedCallsCount += Number(c?.failedCallsCount || 0);
         effectiveCallsCount += Number(c?.effectiveCallsCount || 0);
@@ -987,19 +1081,28 @@
         cacheWriteCostUSD += Number(c?.cacheWriteCost || 0);
         cacheReadCostUSD += Number(c?.cacheCost || 0);
         outputCostUSD += Number(c?.outputCost || 0);
+      } else {
+        knownPastDays++;
       }
     }
+    const allPricedUnknown = pricedCostUnknown && pricedKnownDays === 0;
     const safePastDays = Math.max(1, pastDays);
-    const dailyAverageUSD = Number((totalCostUSD / safePastDays).toFixed(4));
-    const activeDailyAverageUSD = activeDays > 0 ? Number((totalCostUSD / activeDays).toFixed(4)) : 0;
+    const avgPastDenom = pricedCostUnknown ? Math.max(1, knownPastDays) : safePastDays;
+    const avgActiveDenom = pricedCostUnknown ? knownActiveDays : activeDays;
+    const dailyAverageUSD = allPricedUnknown ? null : Number((totalCostUSD / avgPastDenom).toFixed(4));
+    const activeDailyAverageUSD = allPricedUnknown ? null : (avgActiveDenom > 0 ? Number((totalCostUSD / avgActiveDenom).toFixed(4)) : 0);
     return {
       totalTokens,
       inputTokens,
       cacheTokens,
       outputTokens,
-      totalCostUSD,
-      pricedCostUSD,
+      totalCostUSD: allPricedUnknown ? null : totalCostUSD,
+      pricedCostUSD: allPricedUnknown ? null : pricedCostUSD,
+      pricedCostUnknown,
+      allPricedUnknown,
+      legacyHybridOnlyUSD,
       residualCostUSD,
+      unpricedTokens, unpricedCallsCount, hybridCostUSD,
       failedCostUSD,
       failedCallsCount,
       effectiveCallsCount,
@@ -1011,6 +1114,8 @@
       outputCostUSD,
       pastDays: safePastDays,
       activeDays,
+      knownPastDays,
+      knownActiveDays,
       dailyAverageUSD,
       activeDailyAverageUSD
     };
@@ -1182,6 +1287,7 @@
       '/quota': 'quota',
       '/scan': 'scan',
       '/token-history': 'tokenHistory',
+      '/session-timeline': 'sessionTimeline',
       '/record-calls': 'recordCalls',
       '/get-settings': 'settings',
       '/save-settings': 'settings',
@@ -2226,11 +2332,6 @@
     return 400;
   }
 
-  let sessionCostCalls = null;
-  let sessionCostSubSig = '';
-  let sessionRealMainUsd = 0;
-  let sessionRealSubUsd = 0;
-
   function isRendererFailedCall(c) {
     if (!c || typeof c !== 'object') return false;
     const core = typeof __AGContextMeterCore !== 'undefined' ? __AGContextMeterCore : null;
@@ -2250,6 +2351,7 @@
       outputUSD: 0,
       failedUSD: 0,
       failedCount: 0,
+      unpricedCount: 0,
       effectiveCount: 0,
       totalInputTokens: 0,
       totalUncachedTokens: 0,
@@ -2264,7 +2366,7 @@
     if (!Array.isArray(calls) || calls.length === 0) return emptyRes;
     const core = typeof __AGContextMeterCore !== 'undefined' ? __AGContextMeterCore : null;
     const todayYmd = getTodayLocalYmd();
-    let sawFirstEffectiveMain = false;
+    const seenSessions = new Set();
 
     for (const c of calls) {
       if (!c || typeof c !== 'object') continue;
@@ -2302,27 +2404,6 @@
         });
         if (reqCalc && reqCalc.isPriced) calc = reqCalc;
       }
-      if (!calc && tot > 0 && core && typeof core.calculateReferenceModelCost === 'function') {
-        const usage = { inputTokens: inp, cacheWriteTokens: cw, cacheWrite1hTokens: cw1h, cacheTokens: cr, outputTokens: out, totalTokens: tot };
-        const rawM = String(c.modelExactId || c.modelId || c.modelRaw || c.model || c.attributedModelLabel || c.modelLabel || '').trim();
-        let ref = rawM ? core.calculateReferenceModelCost(usage, rawM, { pricingDate: dStr, mode: 'all', singleRequest: true }) : null;
-        if (!ref || !Number.isFinite(Number(ref.totalCostUSD)) || Number(ref.totalCostUSD) <= 0) {
-          ref = core.calculateReferenceModelCost(usage, 'gemini-3.8-flash', { pricingDate: dStr, mode: 'all', singleRequest: true });
-        }
-        if (ref) {
-          calc = {
-            isPriced: true,
-            costUSD: Number(ref.totalCostUSD || 0),
-            inputCostUSD: Number(ref.inputCostUSD || 0),
-            cacheWriteCostUSD: Number(ref.cacheWriteCostUSD || 0),
-            cacheReadCostUSD: Number(ref.cacheCostUSD || 0),
-            outputCostUSD: Number(ref.outputCostUSD || 0),
-            matchedTier: ref.matchedTier,
-            modelKey: ref.modelKey
-          };
-        }
-      }
-
       const rawCallUsd = calc ? Number(calc.costUSD || 0) : (c.isPriced && Number.isFinite(Number(c.costUSD)) ? Number(c.costUSD) : 0);
       if (isFailed) {
         emptyRes.failedCount += 1;
@@ -2331,6 +2412,7 @@
       }
       if (tot <= 0 && rawCallUsd <= 0) continue;
 
+      if (!calc && !(c.isPriced && Number.isFinite(c.costUSD))) emptyRes.unpricedCount++;
       emptyRes.effectiveCount += 1;
       emptyRes.billedUSD += rawCallUsd;
       emptyRes.inputUSD += Number(calc?.inputCostUSD || 0);
@@ -2353,9 +2435,9 @@
       prevM.cacheRead += cr;
       emptyRes.byModel.set(modelLabel, prevM);
 
-      const isSub = c.agentRole === 'subagent';
-      const isFirstStep = !isSub && !sawFirstEffectiveMain;
-      if (!isSub) sawFirstEffectiveMain = true;
+      const sessionKey = String(c.cascadeId || c.agentRole || 'main').toLowerCase();
+      const isFirstStep = !seenSessions.has(sessionKey);
+      seenSessions.add(sessionKey);
       const callTotIn = inp + cw + cr;
       const callHit = callTotIn > 0 ? cr / callTotIn : 1;
       if (!isFirstStep && callTotIn >= 20000 && callHit < 0.80 && calc?.matchedTier) {
@@ -2375,128 +2457,42 @@
     return summarizeCallsCostDetail(calls).billedUSD;
   }
 
+  function belongsToChild(c) {
+    return c?.agentRole === 'subagent' && !sameRouteId(c.cascadeId, state.route);
+  }
+
+  // Use one set of canonical child records for both the footer and the session card.
+  // Only the collector can project a descendant step onto the root conversation.
   function attachSubagentsToTurns(turns = []) {
-    if (!Array.isArray(turns) || turns.length === 0) return turns;
-    const allMain = turns.flatMap(t => Array.isArray(t?.calls) ? t.calls : []);
-    const getCallKey = (c) => {
-      if (!c) return '';
-      if (c.callId && String(c.callId).trim() && String(c.callId).trim() !== 'unknown') return `id:${String(c.callId).trim()}`;
-      const cid = String(c.cascadeId || '').toLowerCase();
-      if (cid && c.stepIndex != null) return `cs:${cid}#${c.stepIndex}`;
-      return `fp:${c.timestamp || ''}:${c.inputTokens || 0}:${c.cacheReadTokens ?? c.cacheTokens ?? 0}:${c.outputTokens || 0}`;
-    };
-    const seen = new Set(allMain.map(getCallKey).filter(Boolean));
-
-    // 1. 优先保留后端按 parentStepIndex 精确归属到各轮的 verifiedSubagentCalls
-    for (const tr of turns) {
-      if (!tr) continue;
-      tr.subagentCalls = [];
-      const verified = Array.isArray(tr.verifiedSubagentCalls) ? tr.verifiedSubagentCalls : [];
-      for (const vc of verified) {
-        const k = getCallKey(vc);
-        if (!k || seen.has(k)) continue;
-        seen.add(k);
-        tr.subagentCalls.push(vc);
-      }
-    }
-
-    // 2. 仅对剩余未归属子代理做严格基于 parentStepIndex 或时间戳范围的归属（绝不将无时间残余误塞进最后一轮）
-    const extraSubs = collectDeduplicatedSessionSubagentCalls(allMain).filter(sc => {
-      const k = getCallKey(sc);
-      return Boolean(k && !seen.has(k));
-    });
-    if (extraSubs.length === 0) return turns;
-
-    const turnStarts = turns.map(tr => {
-      const tsList = (tr?.calls || []).map(c => Number(c?.timestamp || 0)).filter(v => v > 0);
-      return tsList.length ? Math.min(...tsList) : 0;
-    });
-    const turnStepBounds = turns.map((tr, idx) => {
-      const startStep = Number.isInteger(tr?.stepIndex) ? tr.stepIndex : null;
-      const nextStep = (idx + 1 < turns.length && Number.isInteger(turns[idx + 1]?.stepIndex)) ? turns[idx + 1].stepIndex : null;
-      return { startStep, nextStep };
-    });
-
-    for (const sc of extraSubs) {
-      const k = getCallKey(sc);
-      let targetIdx = -1;
-      if (Number.isInteger(sc?.parentStepIndex)) {
-        for (let i = turns.length - 1; i >= 0; i--) {
-          const b = turnStepBounds[i];
-          if (b.startStep !== null && sc.parentStepIndex >= b.startStep && (b.nextStep === null || sc.parentStepIndex < b.nextStep)) {
-            targetIdx = i;
-            break;
-          }
-        }
-      }
-      if (targetIdx < 0) {
-        const sTs = Number(sc?.timestamp || 0);
-        if (sTs > 0 && turnStarts.some(v => v > 0)) {
-          for (let i = turns.length - 1; i >= 0; i--) {
-            if (turnStarts[i] > 0 && turnStarts[i] <= sTs) {
-              targetIdx = i;
-              break;
-            }
-          }
-        }
-      }
-      if (targetIdx >= 0) {
-        seen.add(k);
-        turns[targetIdx].subagentCalls.push(sc);
-      }
+    const remaining = new Set(collectDeduplicatedSessionSubagentCalls(turns.flatMap(t => t.calls || [])));
+    for (const turn of turns) {
+      turn.subagentCalls = (turn.verifiedSubagentCalls || []).filter(c =>
+        c.turnAttribution !== 'ambiguous' && remaining.delete(c));
     }
     return turns;
   }
 
   function collectDeduplicatedSessionSubagentCalls(mainCalls = []) {
     const tl = state.sessionTimeline;
-    if (!tl || typeof tl !== 'object') return [];
-    const routeLower = state.route ? String(state.route).toLowerCase() : '';
-    if (routeLower && tl.cascadeId && String(tl.cascadeId).toLowerCase() !== routeLower) return [];
-
-    const getCallKeys = (c) => {
-      if (!c) return [];
-      const keys = [];
-      if (c.callId && String(c.callId).trim() && String(c.callId).trim() !== 'unknown') {
-        keys.push(`id:${String(c.callId).trim()}`);
-      }
-      const cr = Number(c.cacheReadTokens ?? c.cacheTokens ?? 0);
-      const inp = Number(c.inputTokens || 0);
-      const out = Number(c.outputTokens || 0);
-      const ts = c.timestamp ?? '';
-      const cid = String(c.cascadeId || '').toLowerCase();
-      if (cid && c.stepIndex != null) keys.push(`cs:${cid}#${c.stepIndex}`);
-      if (ts !== '' && (inp > 0 || cr > 0 || out > 0)) keys.push(`fp:${ts}:${inp}:${cr}:${out}`);
-      return keys;
-    };
-
-    const mainSeen = new Set();
-    for (const mc of (Array.isArray(mainCalls) ? mainCalls : [])) {
-      for (const k of getCallKeys(mc)) mainSeen.add(k);
-    }
-
+    if (!tl || (state.route && tl.cascadeId && !sameRouteId(tl.cascadeId, state.route))) return [];
+    const ids = new Set();
     const extraSubs = [];
-    const subSeen = new Set();
-    const tryAdd = (c) => {
-      if (!c || typeof c !== 'object') return;
-      const cKeys = getCallKeys(c);
-      if (cKeys.some(k => mainSeen.has(k) || subSeen.has(k))) return;
-      for (const k of cKeys) subSeen.add(k);
-      extraSubs.push(c);
-    };
-
-    if (Array.isArray(tl.turns)) {
-      for (const tr of tl.turns) {
-        if (!Array.isArray(tr?.calls)) continue;
-        for (const c of tr.calls) {
-          if (c && c.agentRole === 'subagent') tryAdd(c);
-        }
-      }
+    function remember(c) {
+      if (!c) return false;
+      const cid = String(c.cascadeId || '').toLowerCase();
+      const id = c.callId && c.callId !== 'unknown' ? String(c.callId).replace(/@1$/, '') : '';
+      const key = id && cid + '|' + id;
+      if (key && ids.has(key)) return false;
+      if (key) ids.add(key);
+      // The timeline already reconciled fallback aliases and numbered retries.
+      return true;
     }
-    if (Array.isArray(tl.unlinkedSubagentCalls)) {
-      for (const c of tl.unlinkedSubagentCalls) {
-        tryAdd(c);
-      }
+    for (const c of mainCalls) remember(c);
+    for (const turn of tl.turns || []) {
+      for (const c of turn?.calls || []) if (belongsToChild(c) && remember(c)) extraSubs.push(c);
+    }
+    for (const c of tl.unlinkedSubagentCalls || []) {
+      if (c && !sameRouteId(c.cascadeId, state.route) && remember(c)) extraSubs.push(c);
     }
     return extraSubs;
   }
@@ -2505,32 +2501,37 @@
     const roundCostText = el('round-cost-text');
     const sessionCostText = el('session-cost-text');
     if (!roundCostText || !sessionCostText) return;
-    const activeCalls = state.sessionCalls || [];
+    const mainView = buildAuthoritativeMainTurns();
+    const authTurns = attachSubagentsToTurns(mainView.turns);
+    const en = currentPanelLanguage === 'en';
+    const tw = currentPanelLanguage === 'zh-TW';
+    const syncNote = mainView.source === 'pending' || state.timelineError
+      ? (en ? ' · pending sync' : (tw ? ' · 待同步' : ' · 待同步')) : '';
+    const activeCalls = authTurns.flatMap(t => t.calls);
     const latestCall = activeCalls[activeCalls.length - 1];
     const subagentCalls = collectDeduplicatedSessionSubagentCalls(activeCalls);
-    let subTokSum = 0;
-    let subErrCnt = 0;
-    for (const sc of subagentCalls) {
-      subTokSum += Number(sc?.inputTokens || 0) + Number(sc?.cacheWriteTokens ?? sc?.cacheCreationInputTokens ?? 0) + Number(sc?.cacheReadTokens ?? sc?.cacheTokens ?? 0) + Number(sc?.outputTokens || 0);
-      if (isRendererFailedCall(sc)) subErrCnt += 1;
-    }
-    const mainTokSum = activeCalls.reduce((s, c) => s + Number(c?.inputTokens || 0) + Number(c?.cacheWriteTokens ?? c?.cacheCreationInputTokens ?? 0) + Number(c?.cacheReadTokens ?? c?.cacheTokens ?? 0) + Number(c?.outputTokens || 0), 0);
-    const nextSubSig = `${state.route || ''}:${activeCalls.length}:${mainTokSum}:${subagentCalls.length}:${subTokSum}:${subErrCnt}:${state.lastTimelineFetchAt || 0}`;
-    if (sessionCostCalls !== activeCalls || sessionCostSubSig !== nextSubSig) {
-      sessionCostCalls = activeCalls;
-      sessionCostSubSig = nextSubSig;
-      const mainDet = summarizeCallsCostDetail(activeCalls);
-      const subDet = subagentCalls.length > 0 ? summarizeCallsCostDetail(subagentCalls) : { billedUSD: 0, failedCount: 0, failedUSD: 0 };
-      sessionRealMainUsd = mainDet.billedUSD;
-      sessionRealSubUsd = subDet.billedUSD;
-    }
-    const mainTotal = sessionRealMainUsd;
-    const subTotal = sessionRealSubUsd;
+    const assigned = new Set(authTurns.flatMap(t => t.subagentCalls));
+    const pending = subagentCalls.filter(c => !assigned.has(c) && !isRendererFailedCall(c));
+    const mainDet = summarizeCallsCostDetail(activeCalls);
+    const subDet = summarizeCallsCostDetail(subagentCalls);
+    const mainTotal = mainDet.billedUSD;
+    const subTotal = subDet.billedUSD;
     const sessTotal = mainTotal + subTotal;
-    const sessFailedDet = summarizeCallsCostDetail([...activeCalls, ...subagentCalls]);
+    if (state.sessionTimeline && sameRouteId(state.sessionTimeline.cascadeId, state.route)) state.sessionCostTotal = sessTotal;
+    const sessFailedDet = {
+      failedCount: mainDet.failedCount + subDet.failedCount,
+      failedUSD: mainDet.failedUSD + subDet.failedUSD
+    };
+    const unpriced = mainDet.unpricedCount + subDet.unpricedCount;
+    const pendingUSD = summarizeCallsRealModelCostUsd(pending);
+    const pendingNote = !pending.length ? '' : en
+      ? ` · pending assignment ${pending.length} · $${pendingUSD.toFixed(4)}`
+      : (tw
+        ? ` · 其中待分輪 ${pending.length} 次 $${pendingUSD.toFixed(4)}`
+        : ` · 其中待分轮 ${pending.length} 次 ${formatCnyFromUsd(pendingUSD)}`);
+    const sessionNote = syncNote + pendingNote + (!unpriced ? '' : en ? ` · unpriced ${unpriced}` : (tw ? ` · 未計價 ${unpriced} 次` : ` · 未计价 ${unpriced} 次`));
 
-    // 「本轮」按完整最新一轮（含该轮所有工具调用 + 归属子代理，自动剔除失败/超时调用）真实模型费率合计
-    const authTurns = typeof buildAuthoritativeMainTurns === 'function' ? attachSubagentsToTurns(buildAuthoritativeMainTurns()?.turns || []) : [];
+    // 「本轮」与页脚使用同一组已归属调用。
     const latestTurn = authTurns.length > 0 ? authTurns[authTurns.length - 1] : null;
     const latestTurnMainDet = latestTurn ? summarizeCallsCostDetail(latestTurn.calls || []) : (latestCall ? summarizeCallsCostDetail([latestCall]) : { billedUSD: 0, failedCount: 0, failedUSD: 0 });
     const latestTurnSubDet = latestTurn && Array.isArray(latestTurn.subagentCalls) && latestTurn.subagentCalls.length > 0
@@ -2544,40 +2545,76 @@
 
     if (roundTotalUsd > 0) {
       const roundCostStr = roundTotalUsd < 0.01 ? '<$0.01' : `≈$${roundTotalUsd.toFixed(4)}`;
+      const roundUnknown = (latestTurnMainDet.unpricedCount || 0) + (latestTurnSubDet.unpricedCount || 0);
       const estLabel = latestCall?.status === 'streaming' ? t('cost.streamingEst') : t('cost.returnedEst');
       roundCostText.textContent = t('cost.latestTurn', { val: roundCostStr, label: estLabel });
       if (currentPanelLanguage === 'zh-CN') {
         const subPart = latestTurnSubUsd > 0 ? `（含子代理 ${formatCnyFromUsd(latestTurnSubUsd, { prefix: '' })}）` : '';
-        roundCostText.setAttribute('data-cny-display', `本轮：${formatCnyFromUsd(roundTotalUsd)}${subPart}`);
+        roundCostText.setAttribute('data-cny-display', `本轮：${formatCnyFromUsd(roundTotalUsd)}${subPart}${roundUnknown ? ` · 未计价 ${roundUnknown} 次` : ''}`);
       } else {
         roundCostText.removeAttribute('data-cny-display');
       }
-      const turnCallCnt = latestTurn ? (latestTurn.calls?.length || 0) : (latestCall ? 1 : 0);
-      const turnSubCnt = latestTurn?.subagentCalls?.length || 0;
-      const failNote = roundFailedCnt > 0 ? ` · 已剔除 ${roundFailedCnt} 次失败/超时 (${formatCnyFromUsd(roundFailedUsd)})` : '';
-      roundCostText.title = turnSubCnt > 0
+      const turnCallCnt = latestTurnMainDet.effectiveCount || 0;
+      const turnSubCnt = latestTurnSubDet.effectiveCount || 0;
+      const failNote = roundFailedCnt > 0
+        ? (tw
+          ? ` · 已剔除 ${roundFailedCnt} 次失敗/逾時 ($${roundFailedUsd.toFixed(4)})`
+          : ` · 已剔除 ${roundFailedCnt} 次失败/超时 (${formatCnyFromUsd(roundFailedUsd)})`)
+        : '';
+      roundCostText.title = en
+        ? `Main ${turnCallCnt} · subagent ${turnSubCnt} · $${roundTotalUsd.toFixed(4)} · excluded ${roundFailedCnt}${roundUnknown ? ` · unpriced ${roundUnknown}` : ''}`
+        : tw
+        ? (turnSubCnt > 0
+          ? `本輪主對話 ${turnCallCnt} 次 ($${latestTurnMainUsd.toFixed(4)}) + 子代理 ${turnSubCnt} 次 ($${latestTurnSubUsd.toFixed(4)}，1:1 同口徑計費)${failNote}`
+          : `本輪共 ${turnCallCnt} 次呼叫 · 合計 $${roundTotalUsd.toFixed(4)}${failNote}`)
+        : turnSubCnt > 0
         ? `本轮主对话 ${turnCallCnt} 次 (${formatCnyFromUsd(latestTurnMainUsd)}) + 子代理 ${turnSubCnt} 次 (${formatCnyFromUsd(latestTurnSubUsd)}，1:1 同口径计费)${failNote}`
         : `本轮共 ${turnCallCnt} 次调用 · 合计 ${formatCnyFromUsd(roundTotalUsd)}${failNote}`;
-    } else if (latestCall) {
+    } else if (roundFailedCnt && !latestTurnMainDet.effectiveCount && !latestTurnSubDet.effectiveCount) {
+      roundCostText.textContent = t('cost.latestDash');
+      roundCostText.removeAttribute('data-cny-display');
+      roundCostText.title = en
+        ? `Failed or canceled requests excluded · ${roundFailedCnt}`
+        : (tw ? `已剔除 ${roundFailedCnt} 次失敗、逾時或取消請求` : `已剔除 ${roundFailedCnt} 次失败、超时或取消请求`);
+    } else if (latestCall || latestTurn) {
       roundCostText.textContent = t('cost.unpriced');
       roundCostText.removeAttribute('data-cny-display');
-      roundCostText.title = latestCall.model ? t('cost.unpricedTip', { model: latestCall.model }) : t('cost.missingModel');
+      roundCostText.title = latestCall?.model ? t('cost.unpricedTip', { model: latestCall.model }) : t('cost.missingModel');
     } else {
       roundCostText.textContent = t('cost.latestDash');
       roundCostText.removeAttribute('data-cny-display');
       roundCostText.title = '';
     }
     sessionCostText.textContent = sessTotal > 0 ? t('cost.sessionTotal', { val: sessTotal.toFixed(4) }) : t('session.sessionCost.dash');
+    if (!sessTotal && unpriced) sessionCostText.textContent = t('cost.unpriced');
     if (sessTotal > 0 && currentPanelLanguage === 'zh-CN') {
       const subSuffix = subTotal > 0 ? `（含子代理 ${formatCnyFromUsd(subTotal, { prefix: '' })}）` : '';
-      sessionCostText.setAttribute('data-cny-display', `当前会话合计：${formatCnyFromUsd(sessTotal)}${subSuffix}`);
+      sessionCostText.setAttribute('data-cny-display', `当前会话合计：${formatCnyFromUsd(sessTotal)}${subSuffix}${sessionNote}`);
     } else {
       sessionCostText.removeAttribute('data-cny-display');
     }
-    const sessFailTip = sessFailedDet.failedCount > 0 ? ` · 另剔除 ${sessFailedDet.failedCount} 次失败/超时 (${formatCnyFromUsd(sessFailedDet.failedUSD)})` : '';
-    sessionCostText.title = subTotal > 0
-      ? `主对话 ${formatCnyFromUsd(mainTotal)} + 子代理 ${formatCnyFromUsd(subTotal)}（${subagentCalls.length} 次调用，与主对话 1:1 同口径计费）${sessFailTip}`
+    const sessFailTip = sessFailedDet.failedCount > 0
+      ? (tw
+        ? ` · 另剔除 ${sessFailedDet.failedCount} 次失敗/逾時 ($${sessFailedDet.failedUSD.toFixed(4)})`
+        : ` · 另剔除 ${sessFailedDet.failedCount} 次失败/超时 (${formatCnyFromUsd(sessFailedDet.failedUSD)})`)
+      : '';
+    sessionCostText.title = en
+      ? `Main $${mainTotal.toFixed(4)} · subagents ${subDet.effectiveCount} · $${subTotal.toFixed(4)} · excluded ${sessFailedDet.failedCount}`
+      : tw
+      ? (subTotal > 0
+        ? `主對話 $${mainTotal.toFixed(4)} + 子代理 $${subTotal.toFixed(4)}（${subDet.effectiveCount} 次呼叫，與主對話 1:1 同口徑計費）${sessFailTip}`
+        : (sessFailTip ? `主對話 $${mainTotal.toFixed(4)}${sessFailTip}` : ''))
+      : subTotal > 0
+      ? `主对话 ${formatCnyFromUsd(mainTotal)} + 子代理 ${formatCnyFromUsd(subTotal)}（${subDet.effectiveCount} 次调用，与主对话 1:1 同口径计费）${sessFailTip}`
       : (sessFailTip ? `主对话 ${formatCnyFromUsd(mainTotal)}${sessFailTip}` : '');
+    if (sessionNote) sessionCostText.title += sessionNote;
+    if (syncNote) {
+      for (const node of [roundCostText, sessionCostText]) {
+        const shown = node.getAttribute('data-cny-display');
+        if (shown && !shown.includes(syncNote)) node.setAttribute('data-cny-display', shown + syncNote);
+        if (!shown && !node.textContent.includes(syncNote)) node.textContent += syncNote;
+      }
+    }
     if (typeof renderRouteAdvisorCard === 'function') renderRouteAdvisorCard();
   }
 
@@ -2625,14 +2662,22 @@
     if (!badgeEl || !gridEl) return;
 
     const todayYmd = getTodayLocalYmd();
+    const isEn = currentPanelLanguage === 'en';
+    const isTw = currentPanelLanguage === 'zh-TW';
+    const useUsd = isEn || isTw;
     const fx = getEffectiveUsdToCnyRate();
-    const fmtCny = (usd) => {
+    const fmtMoney = (usd) => {
+      if (useUsd) {
+        const u = Number(usd || 0);
+        if (u <= 0) return '$0.00';
+        return u < 0.01 ? '<$0.01' : `$${u.toFixed(2)}`;
+      }
       const cny = Number(usd || 0) * fx;
       if (cny <= 0) return '¥0.00';
       return cny < 0.01 ? '<¥0.01' : `¥${cny.toFixed(2)}`;
     };
 
-    const mainCalls = Array.isArray(state.sessionCalls) ? state.sessionCalls : [];
+    const mainCalls = buildAuthoritativeMainTurns().turns.flatMap(t => t.calls);
     const subCalls = collectDeduplicatedSessionSubagentCalls(mainCalls);
     const allCalls = [...mainCalls, ...subCalls];
     const det = summarizeCallsCostDetail(allCalls);
@@ -2642,13 +2687,21 @@
 
     if (det.effectiveCount === 0 && det.failedCount === 0) {
       badgeEl.setAttribute('data-winner', 'neon');
-      badgeEl.textContent = '等待首次调用实测';
+      badgeEl.textContent = isEn ? 'Awaiting first call' : (isTw ? '等待首次呼叫實測' : '等待首次调用实测');
       if (reasonEl) {
-        reasonEl.textContent = '开始对话后将 100% 按本会话真实请求展示费用构成、高耗模型分布、非首步断缓存冷读损耗及超时失败剔除统计。';
+        reasonEl.textContent = isEn
+          ? 'Once a conversation starts, this card displays measured cost breakdown, top models, non-first-step cache misses, and excluded failed/timed-out calls.'
+          : (isTw
+            ? '開始對話後將 100% 依本工作階段真實請求顯示費用構成、高耗模型分布、非首步斷快取冷讀損耗及逾時失敗剔除統計。'
+            : '开始对话后将 100% 按本会话真实请求展示费用构成、高耗模型分布、非首步断缓存冷读损耗及超时失败剔除统计。');
       }
       if (typeof gridEl.replaceChildren === 'function') gridEl.replaceChildren();
       if (ruleEl) {
-        ruleEl.textContent = `纯实测口径 · 按今日 ${todayYmd} 官方费率与汇率 ${fx.toFixed(2)} 计算（零经验倍率假设）`;
+        ruleEl.textContent = isEn
+          ? `Measured usage only · calculated with official ${todayYmd} USD rates`
+          : (isTw
+            ? `純實測口徑 · 依今日 ${todayYmd} 官方美元費率計算`
+            : `纯实测口径 · 按今日 ${todayYmd} 官方费率与汇率 ${fx.toFixed(2)} 计算（零经验倍率假设）`);
       }
       return;
     }
@@ -2664,33 +2717,110 @@
     const thinkSharePct = det.totalOutputTokens > 0 && det.totalThinkingTokens > 0
       ? Math.round((det.totalThinkingTokens / det.totalOutputTokens) * 100)
       : 0;
-    const coldLossCny = det.coldMissLossUSD * fx;
+    const coldLossThreshold = useUsd ? (0.5 / fx) : 0.5;
+    const coldLossMetric = useUsd ? det.coldMissLossUSD : (det.coldMissLossUSD * fx);
 
-    const costBreakdownMeta = [
-      `冷输入 ${fmtCny(det.inputUSD)}`,
-      ...(det.cacheWriteUSD > 0 ? [`缓存写 ${fmtCny(det.cacheWriteUSD)}`] : []),
-      `缓存读 ${fmtCny(det.cacheReadUSD)}`,
-      `输出 ${fmtCny(det.outputUSD)}`
+    const costBreakdownMeta = isEn ? [
+      `Cold in ${fmtMoney(det.inputUSD)}`,
+      ...(det.cacheWriteUSD > 0 ? [`Cache write ${fmtMoney(det.cacheWriteUSD)}`] : []),
+      `Cache read ${fmtMoney(det.cacheReadUSD)}`,
+      `Output ${fmtMoney(det.outputUSD)}`
+    ].join(' · ') : isTw ? [
+      `冷輸入 ${fmtMoney(det.inputUSD)}`,
+      ...(det.cacheWriteUSD > 0 ? [`快取寫 ${fmtMoney(det.cacheWriteUSD)}`] : []),
+      `快取讀 ${fmtMoney(det.cacheReadUSD)}`,
+      `輸出 ${fmtMoney(det.outputUSD)}`
+    ].join(' · ') : [
+      `冷输入 ${fmtMoney(det.inputUSD)}`,
+      ...(det.cacheWriteUSD > 0 ? [`缓存写 ${fmtMoney(det.cacheWriteUSD)}`] : []),
+      `缓存读 ${fmtMoney(det.cacheReadUSD)}`,
+      `输出 ${fmtMoney(det.outputUSD)}`
     ].join(' · ');
 
-    const cards = [
+    const cards = isEn ? [
+      {
+        label: 'Cost Breakdown',
+        val: fmtMoney(det.billedUSD),
+        meta: costBreakdownMeta,
+        highlight: coldLossMetric < coldLossThreshold && det.failedCount === 0
+      },
+      {
+        label: 'Top Spend Model',
+        val: topModel ? `${topModel.label}` : '—',
+        meta: topModel
+          ? `${fmtMoney(topModel.usd)} (${topModel.calls} calls) · ${topModelsText}`
+          : 'No priced model calls yet',
+        highlight: false
+      },
+      {
+        label: 'Cache-Miss Cold Input Loss',
+        val: fmtMoney(det.coldMissLossUSD),
+        meta: det.coldMissCount > 0
+          ? `${det.coldMissCount} non-first-step calls ≥20K with <80% hit rate`
+          : `Hit ${hitPct != null ? `${hitPct}%` : '—'} · no large-context miss`,
+        highlight: false
+      },
+      {
+        label: det.failedCount > 0 ? 'Output Share · Excluded' : 'Output & Thinking Share',
+        val: `${fmtMoney(det.outputUSD)} (${outSharePct}%)`,
+        meta: det.failedCount > 0
+          ? `Excluded ${det.failedCount} failed/timed-out (${fmtMoney(det.failedUSD)} unbilled)`
+          : (thinkSharePct > 0
+            ? `Thinking ${thinkSharePct}% of output · 0 failed`
+            : `${det.effectiveCount} valid calls · 0 failed`),
+        highlight: false
+      }
+    ] : isTw ? [
+      {
+        label: '費用構成拆解',
+        val: fmtMoney(det.billedUSD),
+        meta: costBreakdownMeta,
+        highlight: coldLossMetric < coldLossThreshold && det.failedCount === 0
+      },
+      {
+        label: '實測主要開銷模型',
+        val: topModel ? `${topModel.label}` : '—',
+        meta: topModel
+          ? `${fmtMoney(topModel.usd)} (${topModel.calls}次) · ${topModelsText}`
+          : '暫無已計價模型記錄',
+        highlight: false
+      },
+      {
+        label: '斷快取冷輸入實測損耗',
+        val: fmtMoney(det.coldMissLossUSD),
+        meta: det.coldMissCount > 0
+          ? `${det.coldMissCount} 次非首步 ≥20K 且命中 <80% 呼叫`
+          : `命中 ${hitPct != null ? `${hitPct}%` : '—'} · 無大上下文斷快取`,
+        highlight: false
+      },
+      {
+        label: det.failedCount > 0 ? '輸出佔比 · 異常已剔除' : '輸出與思考費用佔比',
+        val: `${fmtMoney(det.outputUSD)} (${outSharePct}%)`,
+        meta: det.failedCount > 0
+          ? `已剔除 ${det.failedCount} 次失敗/逾時 (${fmtMoney(det.failedUSD)} 未計費)`
+          : (thinkSharePct > 0
+            ? `思考佔輸出 Token ${thinkSharePct}% · 0 次失敗`
+            : `有效呼叫 ${det.effectiveCount} 次 · 0 次失敗`),
+        highlight: false
+      }
+    ] : [
       {
         label: '费用构成拆解',
-        val: fmtCny(det.billedUSD),
+        val: fmtMoney(det.billedUSD),
         meta: costBreakdownMeta,
-        highlight: coldLossCny < 0.5 && det.failedCount === 0
+        highlight: coldLossMetric < coldLossThreshold && det.failedCount === 0
       },
       {
         label: '实测主要开销模型',
         val: topModel ? `${topModel.label}` : '—',
         meta: topModel
-          ? `${fmtCny(topModel.usd)} (${topModel.calls}次) · ${topModelsText}`
+          ? `${fmtMoney(topModel.usd)} (${topModel.calls}次) · ${topModelsText}`
           : '暂无已计价模型记录',
         highlight: false
       },
       {
         label: '断缓存冷输入实测损耗',
-        val: fmtCny(det.coldMissLossUSD),
+        val: fmtMoney(det.coldMissLossUSD),
         meta: det.coldMissCount > 0
           ? `${det.coldMissCount} 次非首步 ≥20K 且命中 <80% 调用`
           : `命中 ${hitPct != null ? `${hitPct}%` : '—'} · 无大上下文断缓存`,
@@ -2698,9 +2828,9 @@
       },
       {
         label: det.failedCount > 0 ? '输出占比 · 异常已剔除' : '输出与思考费用占比',
-        val: `${fmtCny(det.outputUSD)} (${outSharePct}%)`,
+        val: `${fmtMoney(det.outputUSD)} (${outSharePct}%)`,
         meta: det.failedCount > 0
-          ? `已剔除 ${det.failedCount} 次失败/超时 (${fmtCny(det.failedUSD)} 未计费)`
+          ? `已剔除 ${det.failedCount} 次失败/超时 (${fmtMoney(det.failedUSD)} 未计费)`
           : (thinkSharePct > 0
             ? `思考占输出 Token ${thinkSharePct}% · 0 次失败`
             : `有效调用 ${det.effectiveCount} 次 · 0 次失败`),
@@ -2729,31 +2859,61 @@
       gridEl.replaceChildren(...cols);
     }
 
-    if (coldLossCny >= 0.5) {
+    if (coldLossMetric >= coldLossThreshold) {
       badgeEl.setAttribute('data-winner', 'orch');
-      badgeEl.textContent = `断缓存冷读 ${fmtCny(det.coldMissLossUSD)} (${det.coldMissCount}次)`;
+      badgeEl.textContent = isEn
+        ? `Cache miss ${fmtMoney(det.coldMissLossUSD)} (${det.coldMissCount}x)`
+        : (isTw ? `斷快取冷讀 ${fmtMoney(det.coldMissLossUSD)} (${det.coldMissCount}次)` : `断缓存冷读 ${fmtMoney(det.coldMissLossUSD)} (${det.coldMissCount}次)`);
     } else if (det.failedCount > 0) {
       badgeEl.setAttribute('data-winner', 'neon');
-      badgeEl.textContent = `实测 ${fmtCny(det.billedUSD)} · 剔除 ${det.failedCount} 异常`;
+      badgeEl.textContent = isEn
+        ? `Measured ${fmtMoney(det.billedUSD)} · ${det.failedCount} excluded`
+        : (isTw ? `實測 ${fmtMoney(det.billedUSD)} · 剔除 ${det.failedCount} 異常` : `实测 ${fmtMoney(det.billedUSD)} · 剔除 ${det.failedCount} 异常`);
     } else {
       badgeEl.setAttribute('data-winner', 'neon');
-      badgeEl.textContent = `实测 ${fmtCny(det.billedUSD)} · 命中 ${hitPct != null ? `${hitPct}%` : '—'}`;
+      badgeEl.textContent = isEn
+        ? `Measured ${fmtMoney(det.billedUSD)} · Hit ${hitPct != null ? `${hitPct}%` : '—'}`
+        : (isTw ? `實測 ${fmtMoney(det.billedUSD)} · 命中 ${hitPct != null ? `${hitPct}%` : '—'}` : `实测 ${fmtMoney(det.billedUSD)} · 命中 ${hitPct != null ? `${hitPct}%` : '—'}`);
     }
 
     if (reasonEl) {
       const mainEffCnt = summarizeCallsCostDetail(mainCalls).effectiveCount;
       const subEffCnt = subCalls.length > 0 ? summarizeCallsCostDetail(subCalls).effectiveCount : 0;
-      const parts = [
-        `本会话有效调用 ${det.effectiveCount} 次（主对话 ${mainEffCnt} 次${subEffCnt > 0 ? ` + 子代理 ${subEffCnt} 次` : ''}），按官方 API 单价实测合计 ${fmtCny(det.billedUSD)}${hitPct != null ? `，加权缓存命中 ${hitPct}%` : ''}。`
-      ];
-      if (det.failedCount > 0) {
-        parts.push(`已自动剥离 ${det.failedCount} 次失败/超时/取消请求（约 ${fmtCny(det.failedUSD)} 不计入有效花费）。`);
+      if (isEn) {
+        const parts = [
+          `${det.effectiveCount} valid calls (main ${mainEffCnt}${subEffCnt > 0 ? ` + subagents ${subEffCnt}` : ''}), measured total ${fmtMoney(det.billedUSD)} at official API rates${hitPct != null ? `, weighted cache hit ${hitPct}%` : ''}.`
+        ];
+        if (det.failedCount > 0) {
+          parts.push(` Excluded ${det.failedCount} failed/timed-out/canceled requests (~${fmtMoney(det.failedUSD)} unbilled).`);
+        }
+        parts.push(' Note: subscription quota weights are private; API reference amounts may not scale linearly with 5h/7d bar changes.');
+        reasonEl.textContent = parts.join('');
+      } else if (isTw) {
+        const parts = [
+          `本工作階段有效呼叫 ${det.effectiveCount} 次（主對話 ${mainEffCnt} 次${subEffCnt > 0 ? ` + 子代理 ${subEffCnt} 次` : ''}），依官方 API 單價實測合計 ${fmtMoney(det.billedUSD)}${hitPct != null ? `，加權快取命中 ${hitPct}%` : ''}。`
+        ];
+        if (det.failedCount > 0) {
+          parts.push(`已自動剔除 ${det.failedCount} 次失敗/逾時/取消請求（約 ${fmtMoney(det.failedUSD)} 不計入有效花費）。`);
+        }
+        parts.push('註：訂閱額度內部扣費權重非公開，API 參考金額與 5h/7d 進度條變動並非嚴格線性比例。');
+        reasonEl.textContent = parts.join('');
+      } else {
+        const parts = [
+          `本会话有效调用 ${det.effectiveCount} 次（主对话 ${mainEffCnt} 次${subEffCnt > 0 ? ` + 子代理 ${subEffCnt} 次` : ''}），按官方 API 单价实测合计 ${fmtMoney(det.billedUSD)}${hitPct != null ? `，加权缓存命中 ${hitPct}%` : ''}。`
+        ];
+        if (det.failedCount > 0) {
+          parts.push(`已自动剥离 ${det.failedCount} 次失败/超时/取消请求（约 ${fmtMoney(det.failedUSD)} 不计入有效花费）。`);
+        }
+        parts.push('注：订阅额度内部扣费权重非公开，API 参考金额与 5h/7d 进度条变动并非严格线性比例。');
+        reasonEl.textContent = parts.join('');
       }
-      parts.push('注：订阅额度内部扣费权重非公开，API 参考金额与 5h/7d 进度条变动并非严格线性比例。');
-      reasonEl.textContent = parts.join('');
     }
     if (ruleEl) {
-      ruleEl.textContent = `100% 基于本会话真实请求 · 按 ${todayYmd} 官方费率与汇率 ${fx.toFixed(2)} 核算（零拍脑袋倍率与伪对比）`;
+      ruleEl.textContent = isEn
+        ? `100% based on real calls in this session · calculated with ${todayYmd} official USD rates`
+        : (isTw
+          ? `100% 基於本工作階段真實請求 · 依 ${todayYmd} 官方美元費率核算`
+          : `100% 基于本会话真实请求 · 按 ${todayYmd} 官方费率与汇率 ${fx.toFixed(2)} 核算（零拍脑袋倍率与伪对比）`);
     }
   }
 
@@ -3343,9 +3503,7 @@
       if (activeContextTab === 'session' && !isContextSettingsView) {
         if (typeof renderSessionBentoSections === 'function') renderSessionBentoSections();
         if (typeof renderRouteAdvisorCard === 'function') renderRouteAdvisorCard();
-        if (state.route && !state.sessionTimeline && !state.timelineLoading && typeof fetchSessionTimeline === 'function') {
-          void fetchSessionTimeline(state.route, { force: false });
-        }
+        scheduleLatestCallRefresh({ allowTimelineRefresh: true });
       }
       if (isContextSettingsView) {
         if (typeof refreshRehydrateStatus === 'function') void refreshRehydrateStatus();
@@ -3948,7 +4106,8 @@
     }
 
     const firstUse = ANTIGRAVITY_TOKEN_DATA.firstUseDate || ANTIGRAVITY_TOKEN_DATA.summary?.firstUseDate || null;
-    const allModelDates = Object.keys(dailyModelMap || {}).filter(k => /^\d{4}-\d{2}-\d{2}$/.test(k)).sort();
+    const todayModelStr = formatLocalYmd(new Date());
+    const allModelDates = Object.keys(dailyModelMap || {}).filter(k => /^\d{4}-\d{2}-\d{2}$/.test(k) && k <= todayModelStr).sort();
     const earliestKnown = allModelDates[0] && (!firstUse || allModelDates[0] < firstUse) ? allModelDates[0] : firstUse;
     const prevBtn = el('btn-model-win-prev');
     const nextBtn = el('btn-model-win-next');
@@ -5010,8 +5169,8 @@
       for (const turn of tl.turns) {
         if (!turn) continue;
         const tCalls = Array.isArray(turn.calls) ? turn.calls.filter(c => c && c.agentRole !== 'subagent') : [];
-        const tSubs = Array.isArray(turn.calls) ? turn.calls.filter(c => c && c.agentRole === 'subagent') : [];
-        if (tCalls.length > 0) {
+        const tSubs = Array.isArray(turn.calls) ? turn.calls.filter(belongsToChild) : [];
+        if (tCalls.length || tSubs.length) {
           validTurns.push({
             turnKey: `turn-${turn.turnIndex ?? turn.stepIndex ?? validTurns.length}`,
             turnIndex: turn.turnIndex,
@@ -5022,10 +5181,98 @@
         }
       }
       if (validTurns.length > 0) {
-        return { source: 'timeline', turns: validTurns };
+        const live = (state.sessionCalls || []).filter(c => c?.callId && !belongsToChild(c)
+          && (!c.cascadeId || !state.route || sameRouteId(c.cascadeId, state.route)));
+        const byId = new Map(validTurns.flatMap(t => t.calls).map(c => [c.callId, c]));
+        for (const c of Array.from(byId.values())) if (c.mergedFallbackKey && !byId.has(c.mergedFallbackKey)) byId.set(c.mergedFallbackKey, c);
+        const added = [];
+        let pending = false;
+        for (const call of live) {
+          let known = byId.get(call.callId);
+          if (known && /#\d+$/.test(call.callId) && !call.dateIsProvisional && call.timestamp && call.timestamp !== known.timestamp) {
+            const prefixAt = call.callId + '@';
+            const mirrors = Array.from(new Set(byId.values())).filter(c =>
+              (c.callId?.startsWith(prefixAt) || c.mergedFallbackKey?.startsWith(prefixAt)) &&
+              !c.dateIsProvisional && c.timestamp === call.timestamp &&
+              (c.inputTokens || 0) === (call.inputTokens || 0) &&
+              (c.cacheReadTokens ?? c.cacheTokens ?? 0) === (call.cacheReadTokens ?? call.cacheTokens ?? 0) &&
+              (c.cacheWriteTokens ?? c.cacheCreationInputTokens ?? 0) === (call.cacheWriteTokens ?? call.cacheCreationInputTokens ?? 0) &&
+              (c.cacheWrite1hTokens ?? c.cacheCreation1hInputTokens ?? 0) === (call.cacheWrite1hTokens ?? call.cacheCreation1hInputTokens ?? 0) &&
+              (c.outputTokens || 0) === (call.outputTokens || 0));
+            if (mirrors.length === 1) known = mirrors[0];
+            else if (known.status === 'final' && call.status === 'final' && !known.dateIsProvisional) {
+              const kRev = extractSourceRevision(known), cRev = extractSourceRevision(call);
+              if (!(kRev !== null && cRev !== null && cRev > kRev)) known = null;
+            }
+          }
+          const knownRev = known ? extractSourceRevision(known) : null;
+          const callRev = extractSourceRevision(call);
+          const hasExplicitRevPair = knownRev !== null && callRev !== null;
+          const revision = compareSourceRevision(callRev, knownRev);
+          const callTot = (Number(call.inputTokens) || 0) + (Number(call.cacheWriteTokens ?? call.cacheCreationInputTokens) || 0)
+            + (Number(call.cacheReadTokens ?? call.cacheTokens) || 0) + (Number(call.outputTokens) || 0);
+          const knownTot = known ? ((Number(known.inputTokens) || 0) + (Number(known.cacheWriteTokens ?? known.cacheCreationInputTokens) || 0)
+            + (Number(known.cacheReadTokens ?? known.cacheTokens) || 0) + (Number(known.outputTokens) || 0)) : 0;
+          const callExplicitSuccess = Boolean(call.explicitSuccess ?? (call.outcomeStatus === 'success'));
+          const knownExplicitSuccess = Boolean(known?.explicitSuccess ?? (known?.outcomeStatus === 'success'));
+          const usageGrew = Boolean(known && !isRendererFailedCall(known) && !isRendererFailedCall(call) && (
+            callTot > knownTot
+            || Number(call.outputTokens || 0) > Number(known.outputTokens || 0)
+            || Number(call.inputTokens || 0) > Number(known.inputTokens || 0)
+            || Number(call.cacheWriteTokens ?? call.cacheCreationInputTokens ?? 0) > Number(known.cacheWriteTokens ?? known.cacheCreationInputTokens ?? 0)
+            || Number(call.cacheWrite1hTokens ?? call.cacheCreation1hInputTokens ?? 0) > Number(known.cacheWrite1hTokens ?? known.cacheCreation1hInputTokens ?? 0)
+          ));
+          if (!known) {
+            added.push(call);
+          } else if (call.status !== 'streaming' && !(hasExplicitRevPair && revision < 0) && revision >= 0 && (
+            known.status === 'streaming'
+            || (hasExplicitRevPair && revision > 0)
+            || revision > 0
+            || (isRendererFailedCall(known) && !isRendererFailedCall(call) && call.status === 'final' && callExplicitSuccess)
+            || (isRendererFailedCall(call) && !isRendererFailedCall(known) && !knownExplicitSuccess)
+            || usageGrew
+          )) {
+            const turn = validTurns.find(t => t.calls.includes(known));
+            if (turn) turn.calls[turn.calls.indexOf(known)] = { ...call, callId: known.callId };
+            pending = true;
+          }
+        }
+        if (added.length) {
+          // Reuse the core's one-to-one identity rules for live fallback aliases.
+          const canonical = validTurns.flatMap(t => t.calls);
+          let missing = added;
+          if (typeof groupSessionCallsByTurns === 'function') {
+            const union = groupSessionCallsByTurns([], [...canonical, ...added], { cascadeId: state.route });
+            const unionCalls = union.turns.flatMap(t => t.calls);
+            const ids = new Map(unionCalls.map(c => [c.callId, c]));
+            missing = added.filter(c => ids.has(c.callId) && !byId.has(ids.get(c.callId).mergedFallbackKey));
+            for (const c of unionCalls) {
+              const old = byId.get(c.mergedFallbackKey);
+              if (!old || old.status !== 'streaming' || c.status === 'streaming') continue;
+              const turn = validTurns.find(t => t.calls.includes(old));
+              if (turn) {
+                turn.calls[turn.calls.indexOf(old)] = c;
+                pending = true;
+              }
+            }
+          }
+          if (missing.length) {
+            pending = true;
+            const visible = Array.from(document.querySelectorAll('[data-testid="cascade-system-message-toolbar"]'))
+              .filter(tb => !tb.closest?.('[data-testid="side-question-tab-conversation"], [data-side-question], .side-question-container')
+                && tb.getAttribute?.('data-side-question') !== 'true').length;
+            if (visible > validTurns.length) {
+              validTurns.push({ turnKey: 'pending-' + missing[0].callId, calls: missing, pending: true });
+            } else {
+              validTurns.at(-1).calls.push(...missing);
+              validTurns.at(-1).pending = true;
+            }
+          }
+        }
+        return { source: pending ? 'pending' : 'timeline', turns: validTurns };
       }
     }
-    const calls = (Array.isArray(state.sessionCalls) ? state.sessionCalls : []).filter(c => c && c.agentRole !== 'subagent');
+    const calls = (Array.isArray(state.sessionCalls) ? state.sessionCalls : []).filter(c => c && !belongsToChild(c));
     if (calls.length === 0) return { source: 'empty', turns: [] };
     if (typeof groupSessionCallsByTurns === 'function') {
       const grouped = groupSessionCallsByTurns([], calls, { cascadeId: state.route || null });
@@ -5109,8 +5356,7 @@
     try {
       if (typeof document?.querySelectorAll !== 'function') return;
       const existing = document.querySelectorAll('.ag-cm-turn-footer');
-      const rawCalls = Array.isArray(state.sessionCalls) ? state.sessionCalls : [];
-      if (!showTurnFooterStats || rawCalls.length === 0) {
+    if (!showTurnFooterStats) {
         existing.forEach(n => n.remove?.());
         return;
       }
@@ -5135,11 +5381,8 @@
       }
 
       const { source, turns: rawTurns } = buildAuthoritativeMainTurns();
-      const turns = typeof attachSubagentsToTurns === 'function' ? attachSubagentsToTurns(rawTurns) : rawTurns;
-      // 若主区回复条数多于已分段轮次数（或尚无时间线），后台静默拉取时间线做精确归属，绝不把 turns[0] 复制到每条回复
-      if (mainToolbars.length > turns.length && source !== 'timeline' && state.route && !state.timelineLoading && !state.timelineError && typeof fetchSessionTimeline === 'function') {
-        void fetchSessionTimeline(state.route, { force: false });
-      }
+      const turns = attachSubagentsToTurns(rawTurns);
+      if (mainToolbars.length) scheduleLatestCallRefresh({ allowTimelineRefresh: true, visibleTurns: mainToolbars.length });
 
       const cacheFn = typeof computeCacheHitSummary === 'function' ? computeCacheHitSummary : core?.computeCacheHitSummary;
       const boundTurnKeys = new Set();
@@ -5161,25 +5404,30 @@
           const old = row.querySelector?.('.ag-cm-turn-footer') || tb.querySelector?.('.ag-cm-turn-footer');
           if (old) old.remove?.();
         };
-        if (!turnObj || !Array.isArray(turnObj.calls) || turnObj.calls.length === 0) {
+        if (!turnObj || !Array.isArray(turnObj.calls)) {
           removeOld();
           return;
         }
         const turnCalls = turnObj.calls;
-        const lastCall = turnCalls[turnCalls.length - 1];
+        const children = turnObj.subagentCalls || [];
+        const lastCall = turnCalls.findLast(c => !isRendererFailedCall(c)) || turnCalls.at(-1) || children.at(-1);
         if (!lastCall) {
           removeOld();
           return;
         }
         const turnKey = String(turnObj.turnKey || '');
-        const isMultiCall = !forceFallbackScope && turnCalls.length > 1;
+        const isMultiCall = !forceFallbackScope && turnCalls.length > 0 && turnCalls.length + children.length > 1;
         const requestedScope = isMultiCall ? (turnFooterScopeState.get(turnKey) || 'turn') : 'request';
-        const isTurnAggregate = requestedScope === 'turn';
-        const activeCalls = isTurnAggregate ? turnCalls : [lastCall];
+        const isTurnAggregate = requestedScope === 'turn' || turnCalls.length === 0;
+        const mainScope = isTurnAggregate ? turnCalls : [lastCall];
+        const activeMain = mainScope.filter(c => !isRendererFailedCall(c));
+        const turnSubCalls = isTurnAggregate ? children.filter(c => !isRendererFailedCall(c)) : [];
+        const activeCalls = [...activeMain, ...turnSubCalls];
+        const excluded = mainScope.length + (isTurnAggregate ? children.length : 0) - activeCalls.length;
         const cs = cacheFn
           ? cacheFn(activeCalls)
           : (() => {
-            const inp = activeCalls.reduce((a, c) => a + Math.max(0, Number(c?.inputTokens || 0)) + Math.max(0, Number(c?.cacheCreationInputTokens ?? 0)), 0);
+            const inp = activeCalls.reduce((a, c) => a + Math.max(0, Number(c?.inputTokens || 0)) + Math.max(0, Number(c?.cacheWriteTokens ?? c?.cacheCreationInputTokens ?? 0)), 0);
             const cr = activeCalls.reduce((a, c) => a + Math.max(0, Number(c?.cacheReadTokens ?? c?.cacheTokens ?? 0)), 0);
             const outp = activeCalls.reduce((a, c) => a + Math.max(0, Number(c?.outputTokens || 0)), 0);
             const ti = inp + cr;
@@ -5193,7 +5441,7 @@
             };
           })();
 
-        const hasCalcUsage = Boolean(cs.hasConfirmedUsage || cs.hasRealUsageData);
+        const hasCalcUsage = Boolean(cs.hasConfirmedUsage || cs.hasRealUsageData || cs.output > 0);
         const rawHitPct = cs.hitPct ?? cs.cacheHitPct ?? null;
         const scopeLabel = isTurnAggregate ? t('turnFooter.scopeTurn') : t('turnFooter.scopeReq');
         const hitStr = rawHitPct !== null ? `${rawHitPct}%` : '—';
@@ -5239,7 +5487,7 @@
             ev.stopPropagation?.();
             const curObj = badge.__turnObj;
             if (!curObj || !Array.isArray(curObj.calls)) return;
-            if (curObj.calls.length > 1) {
+            if (badge.getAttribute('data-multi-call') === 'true') {
               const curScope = badge.getAttribute('data-scope') || 'turn';
               const nextScope = curScope === 'turn' ? 'request' : 'turn';
               const k = String(curObj.turnKey || '');
@@ -5264,33 +5512,41 @@
         // 脏检查幂等写入：数值不变时不重复改写 textContent 与 aria-label，避免唤醒 MutationObserver
         const curText = badge.getAttribute('data-ag-text') || '';
         const nextLang = typeof currentPanelLanguage === 'string' ? currentPanelLanguage : 'zh-CN';
-        const turnSubCalls = (isTurnAggregate && Array.isArray(turnObj.subagentCalls)) ? turnObj.subagentCalls : [];
-        const mainTurnCostUsd = summarizeCallsRealModelCostUsd(activeCalls);
-        const subTurnCostUsd = turnSubCalls.length > 0 ? summarizeCallsRealModelCostUsd(turnSubCalls) : 0;
-        const turnCostUsd = mainTurnCostUsd + subTurnCostUsd;
-        const priceDisplayLabel = (hasCalcUsage && turnCostUsd > 0)
-          ? (nextLang === 'en'
-            ? ` · ~$${turnCostUsd < 0.01 ? '<0.01' : turnCostUsd.toFixed(2)}${subTurnCostUsd > 0 ? ` · sub ~$${subTurnCostUsd.toFixed(2)}` : ''}`
-            : ` · ${formatCnyFromUsd(turnCostUsd)}${subTurnCostUsd > 0 ? ` · 含子代理 ${formatCnyFromUsd(subTurnCostUsd, { prefix: '' })}` : ''}`)
-          : '';
+        const isTfEn = nextLang === 'en';
+        const isTfTw = nextLang === 'zh-TW';
+        const useTfUsd = isTfEn || isTfTw;
+        const detail = summarizeCallsCostDetail(activeCalls);
+        const turnCostUsd = detail.billedUSD;
+        const subTurnCostUsd = summarizeCallsRealModelCostUsd(turnSubCalls);
+        const partial = source === 'pending' || state.timelineError || (state.timelineLoading && source !== 'timeline');
+        const fmtTfUsd = (u) => u < 0.01 ? '<$0.01' : `$${u.toFixed(2)}`;
+        const priceDisplayLabel = ((hasCalcUsage && turnCostUsd > 0)
+          ? (isTfEn
+            ? ` · ~${fmtTfUsd(turnCostUsd)}${subTurnCostUsd > 0 ? ` · sub ~${fmtTfUsd(subTurnCostUsd)}` : ''}`
+            : (isTfTw
+              ? ` · 約 ${fmtTfUsd(turnCostUsd)}${subTurnCostUsd > 0 ? ` · 含子代理 ${fmtTfUsd(subTurnCostUsd)}` : ''}`
+              : ` · ${formatCnyFromUsd(turnCostUsd)}${subTurnCostUsd > 0 ? ` · 含子代理 ${formatCnyFromUsd(subTurnCostUsd, { prefix: '' })}` : ''}`))
+          : '') + (detail.unpricedCount ? (isTfEn ? ' · unpriced' : (isTfTw ? ' · 未計價' : ' · 未计价')) : '')
+          + (!activeCalls.length && excluded ? (isTfEn ? ' · failed / excluded' : (isTfTw ? ' · 失敗已剔除' : ' · 失败已剔除')) : '')
+          + (partial ? (isTfEn ? ' · partial' : ' · 待同步') : '');
         if (curText !== text || badge.getAttribute('data-ag-lang') !== nextLang || (badge.getAttribute('data-ag-price') || '') !== priceDisplayLabel) {
           badge.setAttribute('data-ag-text', text);
           badge.setAttribute('data-ag-lang', nextLang);
           badge.setAttribute('data-ag-price', priceDisplayLabel);
-          if (nextLang !== 'en' && typeof document?.createElement === 'function' && typeof document?.createTextNode === 'function' && typeof badge.replaceChildren === 'function') {
+          if (!isTfEn && typeof document?.createElement === 'function' && typeof document?.createTextNode === 'function' && typeof badge.replaceChildren === 'function') {
             const frag = [];
             footerParts.filter(Boolean).forEach((part, idx) => {
               if (idx > 0) frag.push(document.createTextNode(' · '));
               if (part.startsWith('In ')) {
                 const sp = document.createElement('span');
                 sp.className = 'ag-tf-lbl';
-                sp.setAttribute('data-zh-label', '输入');
+                sp.setAttribute('data-zh-label', isTfTw ? '輸入' : '输入');
                 sp.textContent = 'In';
                 frag.push(sp, document.createTextNode(part.slice(2)));
               } else if (part.startsWith('Out ')) {
                 const sp = document.createElement('span');
                 sp.className = 'ag-tf-lbl';
-                sp.setAttribute('data-zh-label', '输出');
+                sp.setAttribute('data-zh-label', isTfTw ? '輸出' : '输出');
                 sp.textContent = 'Out';
                 frag.push(sp, document.createTextNode(part.slice(3)));
               } else {
@@ -5304,8 +5560,8 @@
               frag.push(pSp);
             }
             badge.replaceChildren(...frag);
-          } else if (badge.textContent !== text) {
-            badge.textContent = text;
+          } else if (badge.textContent !== text + priceDisplayLabel) {
+            badge.textContent = text + priceDisplayLabel;
           }
         }
         const nextScope = isTurnAggregate ? 'turn' : 'request';
@@ -5322,38 +5578,66 @@
         const safeCallId = desensitizeTurnCallId(lastCall.callId);
         const tipAction = isMultiCall ? t('turnFooter.tipMulti') : t('turnFooter.tipSingle');
         const modelGroups = new Map();
-        for (const c of activeCalls) {
-          const mk = String(c?.attributedModelLabel || c?.modelLabel || c?.model || '未知模型');
+        for (const c of activeMain) {
+          const mk = String(c?.attributedModelLabel || c?.modelLabel || c?.model || (isTfEn ? 'Unknown' : (isTfTw ? '未知模型' : '未知模型')));
           if (!modelGroups.has(mk)) modelGroups.set(mk, []);
           modelGroups.get(mk).push(c);
         }
         for (const sc of turnSubCalls) {
-          const sk = `子代理·${String(sc?.subagentType || sc?.attributedModelLabel || sc?.modelLabel || sc?.model || 'Subagent')}`;
+          const sk = `${isTfEn ? 'Subagent' : '子代理'}·${String(sc?.attributedModelLabel || sc?.modelLabel || sc?.model || 'Subagent')}`;
           if (!modelGroups.has(sk)) modelGroups.set(sk, []);
           modelGroups.get(sk).push(sc);
         }
         const perModelLines = [];
         if (modelGroups.size > 0 && hasCalcUsage) {
           for (const [mk, mCalls] of modelGroups.entries()) {
-            const mIn = mCalls.reduce((a, c) => a + Math.max(0, Number(c?.inputTokens || 0)) + Math.max(0, Number(c?.cacheCreationInputTokens ?? 0)) + Math.max(0, Number(c?.cacheReadTokens ?? c?.cacheTokens ?? 0)), 0);
+            const mIn = mCalls.reduce((a, c) => a + Math.max(0, Number(c?.inputTokens || 0)) + Math.max(0, Number(c?.cacheWriteTokens ?? c?.cacheCreationInputTokens ?? 0)) + Math.max(0, Number(c?.cacheReadTokens ?? c?.cacheTokens ?? 0)), 0);
             const mOut = mCalls.reduce((a, c) => a + Math.max(0, Number(c?.outputTokens || 0)), 0);
             const mUsd = summarizeCallsRealModelCostUsd(mCalls);
-            const mPriceStr = mUsd > 0 ? (nextLang === 'en' ? `$${mUsd.toFixed(4)}` : formatCnyFromUsd(mUsd)) : '—';
-            perModelLines.push(`  · ${mk} · ${mCalls.length}次: 输入 ${formatReqCompactTokens(mIn)} / 输出 ${formatReqCompactTokens(mOut)} · ${mPriceStr}`);
+            const mPriceStr = mUsd > 0 ? (useTfUsd ? `$${mUsd.toFixed(4)}` : formatCnyFromUsd(mUsd)) : '—';
+            if (isTfEn) {
+              perModelLines.push(`  · ${mk} · ${mCalls.length} calls · In ${formatReqCompactTokens(mIn)} / Out ${formatReqCompactTokens(mOut)} · ${mPriceStr}`);
+            } else if (isTfTw) {
+              perModelLines.push(`  · ${mk} · ${mCalls.length}次: 輸入 ${formatReqCompactTokens(mIn)} / 輸出 ${formatReqCompactTokens(mOut)} · ${mPriceStr}`);
+            } else {
+              perModelLines.push(`  · ${mk} · ${mCalls.length}次: 输入 ${formatReqCompactTokens(mIn)} / 输出 ${formatReqCompactTokens(mOut)} · ${mPriceStr}`);
+            }
           }
         }
-        const titleLines = [
-          `${scopeLabel}${isTurnAggregate ? ` · ${turnCalls.length} 次请求${turnSubCalls.length > 0 ? ` + ${turnSubCalls.length} 次子代理` : ''}` : ''} · 模型: ${mName || '未知'}${priceDisplayLabel}`,
+        const titleLines = isTfEn ? [
+          `${scopeLabel} · ${mName || 'Unknown'}${priceDisplayLabel}`,
+          `Request ID ${safeCallId} · ${reqTimeStr}`,
+          `Uncached input ${cs.uncachedInput.toLocaleString()} · Cache read ${cs.cacheRead.toLocaleString()} · Total input ${cs.totalInput.toLocaleString()} · Hit rate ${hitStr}`,
+          `Output ${cs.output.toLocaleString()}${tpsStr ? ' · ' + tpsStr : ''}`,
+          ...(excluded ? [`Failed or canceled requests excluded · ${excluded}`] : []),
+          ...(activeCalls.some(c => c.status === 'streaming') ? ['Includes streaming estimates'] : []),
+          ...perModelLines, tipAction
+        ] : isTfTw ? [
+          `${scopeLabel}${isTurnAggregate ? ` · ${activeMain.length} 次請求${turnSubCalls.length > 0 ? ` + ${turnSubCalls.length} 次子代理` : ''}` : ''} · 模型: ${mName || '未知'}${priceDisplayLabel}`,
+          `請求 ID: ${safeCallId} · 時間: ${reqTimeStr}`,
+          `未快取輸入: ${cs.uncachedInput.toLocaleString()} · 快取讀取: ${cs.cacheRead.toLocaleString()} · 總輸入: ${cs.totalInput.toLocaleString()} · 命中 ${hitStr}`,
+          `輸出: ${cs.output.toLocaleString()}${tpsStr ? ` · 速度: ${tpsStr}` : ''}`,
+          ...(excluded ? [`已剔除 ${excluded} 次失敗、逾時或取消請求`] : []),
+          ...(activeCalls.some(c => c.status === 'streaming') ? ['含串流用量估算'] : []),
+          ...(subTurnCostUsd > 0 ? [`子代理明細: 共 ${turnSubCalls.length} 次 · $${subTurnCostUsd.toFixed(4)} · 與主對話按 1:1 同口徑計費`] : []),
+          ...(perModelLines.length > 1 || (perModelLines.length === 1 && turnCostUsd > 0) ? ['分模型明細:', ...perModelLines] : []),
+          tipAction
+        ] : [
+          `${scopeLabel}${isTurnAggregate ? ` · ${activeMain.length} 次请求${turnSubCalls.length > 0 ? ` + ${turnSubCalls.length} 次子代理` : ''}` : ''} · 模型: ${mName || '未知'}${priceDisplayLabel}`,
           `请求 ID: ${safeCallId} · 时间: ${reqTimeStr}`,
           `未缓存输入: ${cs.uncachedInput.toLocaleString()} · 缓存读取: ${cs.cacheRead.toLocaleString()} · 总输入: ${cs.totalInput.toLocaleString()} · 命中 ${hitStr}`,
           `输出: ${cs.output.toLocaleString()}${tpsStr ? ` · 速度: ${tpsStr}` : ''}`,
+          ...(excluded ? [`已剔除 ${excluded} 次失败、超时或取消请求`] : []),
+          ...(activeCalls.some(c => c.status === 'streaming') ? ['含流式用量估算'] : []),
           ...(subTurnCostUsd > 0 ? [`子代理明细: 共 ${turnSubCalls.length} 次 · ${formatCnyFromUsd(subTurnCostUsd)} · 与主对话按 1:1 同口径计费`] : []),
           ...(perModelLines.length > 1 || (perModelLines.length === 1 && turnCostUsd > 0) ? ['分模型明细:', ...perModelLines] : []),
           tipAction
         ];
         const nextTitle = titleLines.join('\n');
         if (badge.title !== nextTitle) badge.title = nextTitle;
-        const nextAria = `${text}。${titleLines.slice(1).join('；')}`;
+        const nextAria = isTfEn
+          ? `${text}. ${titleLines.slice(1).join('; ')}`
+          : `${text}。${titleLines.slice(1).join('；')}`;
         if (badge.getAttribute('aria-label') !== nextAria) badge.setAttribute('aria-label', nextAria);
       };
 
@@ -5374,8 +5658,12 @@
             applyFooterToToolbar(mainToolbars[i], tr);
           }
         } else {
-          // 缺历史轮次边界时仅匹配最后 T 条，前置未匹配条目绝不复用 turns[0]
-          const startToolbarIdx = M - T;
+          // A new reply may already have a toolbar while the backend is still on the previous turn.
+          // If backend explicitly marks earlier turns truncated via turnIndex > 1, align from tail (bounded).
+          const firstTurnIdx = Number.isInteger(turns[0]?.turnIndex) ? turns[0].turnIndex : 1;
+          const startToolbarIdx = source === 'fallback'
+            ? M - T
+            : (firstTurnIdx > 1 ? Math.min(M - T, firstTurnIdx - 1) : 0);
           for (let i = 0; i < M; i++) {
             if (i < startToolbarIdx) {
               applyFooterToToolbar(mainToolbars[i], null);
@@ -5394,6 +5682,7 @@
       }
 
       if (sideToolbars.length > 0) {
+        const rawCalls = Array.isArray(state.sessionCalls) ? state.sessionCalls : [];
         const latestCall = rawCalls[rawCalls.length - 1] || null;
         for (let s = 0; s < sideToolbars.length; s++) {
           if (s === sideToolbars.length - 1 && latestCall) {
@@ -6379,9 +6668,7 @@
     if (normTab === 'session') {
       if (typeof renderSessionBentoSections === 'function') renderSessionBentoSections();
       if (typeof renderRouteAdvisorCard === 'function') renderRouteAdvisorCard();
-      if (state.route && !state.sessionTimeline && !state.timelineLoading && typeof fetchSessionTimeline === 'function') {
-        void fetchSessionTimeline(state.route, { force: false });
-      }
+      scheduleLatestCallRefresh({ allowTimelineRefresh: true });
     } else if (normTab === 'settings') {
       if (typeof syncThemeModeButtons === 'function') syncThemeModeButtons();
       if (typeof refreshRehydrateStatus === 'function') void refreshRehydrateStatus();
@@ -7332,13 +7619,14 @@
 
   function getFirstUseDateStr() {
     const map = ANTIGRAVITY_TOKEN_DATA.dailyMap || {};
-    const keys = Object.keys(map).filter(k => /^\d{4}-\d{2}-\d{2}$/.test(k) && (map[k]?.total > 0)).sort();
+    const todayStr = formatLocalYmd(new Date());
+    const keys = Object.keys(map).filter(k => /^\d{4}-\d{2}-\d{2}$/.test(k) && k <= todayStr && (map[k]?.total > 0)).sort();
     const isScopedView = activeTokenAccountFilter !== 'all' || activeTokenSource !== 'all';
     if (isScopedView) {
       return keys.length ? keys[0] : null;
     }
     const declared = ANTIGRAVITY_TOKEN_DATA.firstUseDate;
-    if (declared && /^\d{4}-\d{2}-\d{2}$/.test(declared)) {
+    if (declared && /^\d{4}-\d{2}-\d{2}$/.test(declared) && declared <= todayStr) {
       if (keys.length && keys[0] < declared) return keys[0];
       return declared;
     }
@@ -7488,13 +7776,25 @@
       typeof payload.dailyMapBySource === 'object' &&
       Object.values(payload.dailyMapBySource).some(m => m && typeof m === 'object' && Object.keys(m).length > 0)
     );
+    const hasIncomingCostData = Boolean(
+      (payload.dailyCostMap && typeof payload.dailyCostMap === 'object' && Object.keys(payload.dailyCostMap).length > 0)
+      || (payload.dailyCostBySource && typeof payload.dailyCostBySource === 'object'
+        && Object.values(payload.dailyCostBySource).some(m => m && typeof m === 'object' && Object.keys(m).length > 0))
+    );
+    const hasIncomingModelData = Boolean(
+      (payload.dailyModelMap && typeof payload.dailyModelMap === 'object' && Object.keys(payload.dailyModelMap).length > 0)
+      || (payload.dailyModelMapBySource && typeof payload.dailyModelMapBySource === 'object'
+        && Object.values(payload.dailyModelMapBySource).some(m => m && typeof m === 'object' && Object.keys(m).length > 0))
+    );
     const hasIncomingRefCost = Boolean(payload.referenceCost?.currentMonth?.totalCostUSD || payload.referenceCost?.all?.totalCostUSD);
-    const hasIncomingPayloadContent = incomingKeys.length > 0 || hasIncomingBySourceData || incomingTotal > 0 || hasIncomingRefCost;
+    const hasIncomingPayloadContent = incomingKeys.length > 0 || hasIncomingBySourceData || incomingTotal > 0 || hasIncomingRefCost || hasIncomingCostData || hasIncomingModelData;
     if (hasExistingData && !hasIncomingPayloadContent && !payload.isAccountSwitched && !payload.forceReset) {
       return false;
     }
 
     ANTIGRAVITY_TOKEN_DATA.rawPayload = payload;
+    // A new payload can correct the cost of an existing day without adding a day.
+    el('h-grid-cols')?.removeAttribute?.('data-sig');
     // 本机全量账本始终自动合并所有账号的历史与实时用量
     activeTokenAccountFilter = 'all';
     const isScopedAccountFilter = false;
@@ -7522,7 +7822,7 @@
         ANTIGRAVITY_TOKEN_DATA.costEstimateCurrentMonth = viewPayload.costEstimateCurrentMonth;
         ANTIGRAVITY_TOKEN_DATA.costEstimateBySource = viewPayload.costEstimateBySource;
       } else {
-        if (normalized.firstUseDate) ANTIGRAVITY_TOKEN_DATA.firstUseDate = normalized.firstUseDate;
+        ANTIGRAVITY_TOKEN_DATA.firstUseDate = normalized.firstUseDate || null;
       }
       if (normalized.updatedAt) ANTIGRAVITY_TOKEN_DATA.updatedAt = normalized.updatedAt;
     } else {
@@ -7556,12 +7856,18 @@
         ANTIGRAVITY_TOKEN_DATA.dailyCostMap = null;
       }
       if (payload.modelMetaByKey) ANTIGRAVITY_TOKEN_DATA.modelMetaByKey = payload.modelMetaByKey;
-      if (payload.firstUseDate) ANTIGRAVITY_TOKEN_DATA.firstUseDate = payload.firstUseDate;
       if (payload.updatedAt) ANTIGRAVITY_TOKEN_DATA.updatedAt = payload.updatedAt;
       if (payload.currentPeriod) ANTIGRAVITY_TOKEN_DATA.currentPeriod = payload.currentPeriod;
       if (payload.referenceCost) ANTIGRAVITY_TOKEN_DATA.referenceCost = payload.referenceCost;
 
-      const keys = Object.keys(newMap).filter(k => /^\d{4}-\d{2}-\d{2}$/.test(k) && newMap[k]?.total > 0).sort();
+      const hasFutureDailyEntries = Object.keys(newMap).some(k => /^\d{4}-\d{2}-\d{2}$/.test(k) && k > todayStr);
+      const keys = Object.keys(newMap).filter(k => /^\d{4}-\d{2}-\d{2}$/.test(k) && k <= todayStr && newMap[k]?.total > 0).sort();
+      const rawFirstUse = payload.firstUseDate || payload.summary?.firstUseDate || null;
+      const safeFirstUse = (rawFirstUse && /^\d{4}-\d{2}-\d{2}$/.test(rawFirstUse) && rawFirstUse <= todayStr) ? rawFirstUse : null;
+      const effectiveFirstUse = (safeFirstUse && keys.length)
+        ? (keys[0] < safeFirstUse ? keys[0] : safeFirstUse)
+        : (safeFirstUse || keys[0] || null);
+      ANTIGRAVITY_TOKEN_DATA.firstUseDate = effectiveFirstUse;
       const monthPrefix = todayStr.slice(0, 7);
       const yearPrefix = todayStr.slice(0, 4);
       let totalTokens = 0, todayTokens = 0, monthTokens = 0, yearTokens = 0, monthDays = 0;
@@ -7586,20 +7892,20 @@
       }
       const rawSum = payload.summary || {};
       ANTIGRAVITY_TOKEN_DATA.summary = {
-        grandTotalTokens: Math.max(totalTokens, Number(rawSum.grandTotalTokens) || 0),
-        totalTokens: Math.max(totalTokens, Number(rawSum.grandTotalTokens) || 0),
-        todayTokens: todayTokens > 0 ? todayTokens : (Number(rawSum.todayTokens) || 0),
-        monthTokens: Math.max(monthTokens, Number(rawSum.monthTokens) || 0),
-        yearTokens: Math.max(yearTokens, Number(rawSum.yearTokens) || 0),
-        totalInputTokens: Math.max(totalInput, Number(rawSum.totalInputTokens) || 0),
-        totalOutputTokens: Math.max(totalOutput, Number(rawSum.totalOutputTokens) || 0),
-        totalCacheTokens: Math.max(totalCache, Number(rawSum.totalCacheTokens) || 0),
-        currentMonthInput: Math.max(curMonthInput, Number(rawSum.currentMonthInput) || 0),
-        currentMonthOutput: Math.max(curMonthOutput, Number(rawSum.currentMonthOutput) || 0),
-        currentMonthCache: Math.max(curMonthCache, Number(rawSum.currentMonthCache) || 0),
+        grandTotalTokens: hasFutureDailyEntries ? totalTokens : Math.max(totalTokens, Number(rawSum.grandTotalTokens) || 0),
+        totalTokens: hasFutureDailyEntries ? totalTokens : Math.max(totalTokens, Number(rawSum.grandTotalTokens) || 0),
+        todayTokens: hasFutureDailyEntries ? todayTokens : (todayTokens > 0 ? todayTokens : (Number(rawSum.todayTokens) || 0)),
+        monthTokens: hasFutureDailyEntries ? monthTokens : Math.max(monthTokens, Number(rawSum.monthTokens) || 0),
+        yearTokens: hasFutureDailyEntries ? yearTokens : Math.max(yearTokens, Number(rawSum.yearTokens) || 0),
+        totalInputTokens: hasFutureDailyEntries ? totalInput : Math.max(totalInput, Number(rawSum.totalInputTokens) || 0),
+        totalOutputTokens: hasFutureDailyEntries ? totalOutput : Math.max(totalOutput, Number(rawSum.totalOutputTokens) || 0),
+        totalCacheTokens: hasFutureDailyEntries ? totalCache : Math.max(totalCache, Number(rawSum.totalCacheTokens) || 0),
+        currentMonthInput: hasFutureDailyEntries ? curMonthInput : Math.max(curMonthInput, Number(rawSum.currentMonthInput) || 0),
+        currentMonthOutput: hasFutureDailyEntries ? curMonthOutput : Math.max(curMonthOutput, Number(rawSum.currentMonthOutput) || 0),
+        currentMonthCache: hasFutureDailyEntries ? curMonthCache : Math.max(curMonthCache, Number(rawSum.currentMonthCache) || 0),
         totalDays: keys.length,
-        totalConversations: Number(rawSum.totalConversations) || keys.length,
-        firstUseDate: payload.firstUseDate || rawSum.firstUseDate || null
+        totalConversations: hasFutureDailyEntries ? keys.length : (Number(rawSum.totalConversations) || keys.length),
+        firstUseDate: effectiveFirstUse
       };
     }
 
@@ -7655,7 +7961,7 @@
     const monthTokens = sum.monthTokens;
     const yearTokens = sum.yearTokens;
     const convCount = sum.totalConversations;
-    const dailyEntries = Object.entries(ANTIGRAVITY_TOKEN_DATA.dailyMap || {}).filter(([k, r]) => /^\d{4}-\d{2}-\d{2}$/.test(k) && Number(r?.total) > 0);
+    const dailyEntries = Object.entries(ANTIGRAVITY_TOKEN_DATA.dailyMap || {}).filter(([k, r]) => /^\d{4}-\d{2}-\d{2}$/.test(k) && k <= todayStr && Number(r?.total) > 0);
     const totalDays = sum.totalDays || dailyEntries.length;
     const curMonthPrefix = todayStr.slice(0, 7);
     const curYearPrefix = todayStr.slice(0, 4);
@@ -7746,12 +8052,11 @@
     }
 
     // 聚合全周期各区间预估费用（优先使用后端权威按日成本账本 dailyCostMap，彻底对齐顶栏 / 4 卡 / 热力图 / 汇总条 / 周期分析）
-    const hasAuthDailyCost = Boolean(
-      ANTIGRAVITY_TOKEN_DATA.dailyCostMap &&
-      typeof ANTIGRAVITY_TOKEN_DATA.dailyCostMap === 'object' &&
-      Object.keys(ANTIGRAVITY_TOKEN_DATA.dailyCostMap).length > 0
-    );
-    const allDateKeys = Object.keys(ANTIGRAVITY_TOKEN_DATA.dailyMap || {});
+    const allDateKeys = Array.from(new Set([
+      ...Object.keys(ANTIGRAVITY_TOKEN_DATA.dailyMap || {}),
+      ...Object.keys(ANTIGRAVITY_TOKEN_DATA.dailyCostMap || {}),
+      ...Object.keys(ANTIGRAVITY_TOKEN_DATA.dailyModelMap || {})
+    ])).filter(k => /^\d{4}-\d{2}-\d{2}$/.test(k)).sort();
     const nowYmd = todayStr;
     const thisMonthPrefix = nowYmd.slice(0, 7);
     const thisYearPrefix = nowYmd.slice(0, 4);
@@ -7759,29 +8064,12 @@
     const todayCostInfo = calculateDailyHybridCost(ANTIGRAVITY_TOKEN_DATA.dailyMap[nowYmd], nowYmd, activeCostModel, { mode: activeCostMode });
 
     const totalCostAgg = calculateIntervalHybridCost(ANTIGRAVITY_TOKEN_DATA.dailyMap, allDateKeys, activeCostModel, { mode: activeCostMode, todayStr: nowYmd });
-    const refHybridAllUsd = Number(ANTIGRAVITY_TOKEN_DATA.referenceCost?.hybrid?.hybrid?.combinedTotalUSD || 0);
-    if (!hasAuthDailyCost && refHybridAllUsd > 0 && activeCostMode === 'hybrid') {
-      totalCostAgg.totalCostUSD = refHybridAllUsd;
-      totalCostAgg.dailyAverageUSD = Number((refHybridAllUsd / Math.max(1, totalCostAgg.pastDays)).toFixed(4));
-      totalCostAgg.activeDailyAverageUSD = totalCostAgg.activeDays > 0 ? Number((refHybridAllUsd / totalCostAgg.activeDays).toFixed(4)) : 0;
-    }
 
     const monthKeys = allDateKeys.filter(k => k.startsWith(thisMonthPrefix) && k <= nowYmd);
     const monthCostAgg = calculateIntervalHybridCost(ANTIGRAVITY_TOKEN_DATA.dailyMap, monthKeys, activeCostModel, { mode: activeCostMode, todayStr: nowYmd });
-    const refHybridMonthUsd = Number(ANTIGRAVITY_TOKEN_DATA.referenceCost?.currentMonthHybrid?.hybrid?.combinedTotalUSD || 0);
-    if (!hasAuthDailyCost && refHybridMonthUsd > 0 && activeCostMode === 'hybrid') {
-      monthCostAgg.totalCostUSD = refHybridMonthUsd;
-      monthCostAgg.dailyAverageUSD = Number((refHybridMonthUsd / Math.max(1, monthCostAgg.pastDays)).toFixed(4));
-      monthCostAgg.activeDailyAverageUSD = monthCostAgg.activeDays > 0 ? Number((refHybridMonthUsd / monthCostAgg.activeDays).toFixed(4)) : 0;
-    }
 
     const yearKeys = allDateKeys.filter(k => k.startsWith(thisYearPrefix) && k <= nowYmd);
     const yearCostAgg = calculateIntervalHybridCost(ANTIGRAVITY_TOKEN_DATA.dailyMap, yearKeys, activeCostModel, { mode: activeCostMode, todayStr: nowYmd });
-    if (!hasAuthDailyCost && refHybridAllUsd > 0 && activeCostMode === 'hybrid' && allDateKeys.every(k => k.startsWith(thisYearPrefix))) {
-      yearCostAgg.totalCostUSD = refHybridAllUsd;
-      yearCostAgg.dailyAverageUSD = Number((refHybridAllUsd / Math.max(1, yearCostAgg.pastDays)).toFixed(4));
-      yearCostAgg.activeDailyAverageUSD = yearCostAgg.activeDays > 0 ? Number((refHybridAllUsd / yearCostAgg.activeDays).toFixed(4)) : 0;
-    }
 
     const tTotalCost = el('t-total-cost');
     const tTodayCost = el('t-today-cost');
@@ -7790,57 +8078,44 @@
 
     const isScopedEmptyAccount = isScopedAccountFilter && totalTokens === 0;
     const noAcctCostStr = t('tokens.noAccountCost');
-    if (tTotalCost) {
-      tTotalCost.textContent = isScopedEmptyAccount
-        ? noAcctCostStr
-        : `${formatUsdMetricDisplay(totalCostAgg.totalCostUSD)}${t('tokens.dailyAvg', { val: totalCostAgg.dailyAverageUSD.toFixed(2) })}`;
-      if (!isScopedEmptyAccount && currentPanelLanguage === 'zh-CN') {
-        const fx = getEffectiveUsdToCnyRate();
-        tTotalCost.setAttribute('data-cny-display', `${formatCnyFromUsd(totalCostAgg.totalCostUSD)} · 日均 ¥${(totalCostAgg.dailyAverageUSD * fx).toFixed(2)}`);
-      } else {
-        tTotalCost.removeAttribute('data-cny-display');
+    const unknownCostLabel = currentPanelLanguage === 'en'
+      ? 'Priced spend unavailable'
+      : (currentPanelLanguage === 'zh-TW' ? '已計價金額暫不可用' : '已计价金额暂不可用');
+    const applySummaryCostCard = (node, usd, isUnknown, noteObj, isToday = false, avgUsd = null) => {
+      if (!node) return;
+      if (isScopedEmptyAccount) {
+        node.textContent = noAcctCostStr;
+        node.removeAttribute('data-cny-display');
+        node.title = '';
+        return;
       }
-      tTotalCost.title = isScopedEmptyAccount ? '' : formatUsdMetricTooltip(totalCostAgg.totalCostUSD);
-    }
-    if (tTodayCost) {
-      tTodayCost.textContent = isScopedEmptyAccount
-        ? noAcctCostStr
-        : formatUsdMetricDisplay(todayCostInfo.costUSD);
-      if (!isScopedEmptyAccount && currentPanelLanguage === 'zh-CN') {
-        const fx = getEffectiveUsdToCnyRate();
-        tTodayCost.setAttribute('data-cny-display', `${formatCnyFromUsd(todayCostInfo.costUSD)} · 昨日汇率 ${fx.toFixed(2)}`);
-      } else {
-        tTodayCost.removeAttribute('data-cny-display');
+      if (isUnknown) {
+        node.textContent = '—';
+        if (currentPanelLanguage === 'zh-CN') node.setAttribute('data-cny-display', '—');
+        else node.removeAttribute('data-cny-display');
+        node.title = unknownCostLabel + unpricedCostNote(noteObj);
+        return;
       }
-      tTodayCost.title = isScopedEmptyAccount ? '' : formatUsdMetricTooltip(todayCostInfo.costUSD);
-    }
+      node.textContent = isToday
+        ? formatUsdMetricDisplay(usd)
+        : `${formatUsdMetricDisplay(usd)}${t('tokens.dailyAvg', { val: Number(avgUsd || 0).toFixed(2) })}`;
+      if (currentPanelLanguage === 'zh-CN') {
+        const fx = getEffectiveUsdToCnyRate();
+        node.setAttribute('data-cny-display', isToday
+          ? `${formatCnyFromUsd(usd)} · 昨日汇率 ${fx.toFixed(2)}`
+          : `${formatCnyFromUsd(usd)} · 日均 ¥${(Number(avgUsd || 0) * fx).toFixed(2)}`);
+      } else {
+        node.removeAttribute('data-cny-display');
+      }
+      node.title = formatUsdMetricTooltip(usd) + unpricedCostNote(noteObj);
+    };
+    applySummaryCostCard(tTotalCost, totalCostAgg.totalCostUSD, Boolean(totalCostAgg.allPricedUnknown), totalCostAgg, false, totalCostAgg.dailyAverageUSD);
+    applySummaryCostCard(tTodayCost, todayCostInfo.costUSD, Boolean(todayCostInfo.pricedCostUnknown && todayCostInfo.costUSD === null), todayCostInfo, true);
     if (tTodaySub) {
       tTodaySub.removeAttribute('data-cny-display');
     }
-    if (tMonthCost) {
-      tMonthCost.textContent = isScopedEmptyAccount
-        ? noAcctCostStr
-        : `${formatUsdMetricDisplay(monthCostAgg.totalCostUSD)}${t('tokens.dailyAvg', { val: monthCostAgg.dailyAverageUSD.toFixed(2) })}`;
-      if (!isScopedEmptyAccount && currentPanelLanguage === 'zh-CN') {
-        const fx = getEffectiveUsdToCnyRate();
-        tMonthCost.setAttribute('data-cny-display', `${formatCnyFromUsd(monthCostAgg.totalCostUSD)} · 日均 ¥${(monthCostAgg.dailyAverageUSD * fx).toFixed(2)}`);
-      } else {
-        tMonthCost.removeAttribute('data-cny-display');
-      }
-      tMonthCost.title = isScopedEmptyAccount ? '' : formatUsdMetricTooltip(monthCostAgg.totalCostUSD);
-    }
-    if (tYearCost) {
-      tYearCost.textContent = isScopedEmptyAccount
-        ? noAcctCostStr
-        : `${formatUsdMetricDisplay(yearCostAgg.totalCostUSD)}${t('tokens.dailyAvg', { val: yearCostAgg.dailyAverageUSD.toFixed(2) })}`;
-      if (!isScopedEmptyAccount && currentPanelLanguage === 'zh-CN') {
-        const fx = getEffectiveUsdToCnyRate();
-        tYearCost.setAttribute('data-cny-display', `${formatCnyFromUsd(yearCostAgg.totalCostUSD)} · 日均 ¥${(yearCostAgg.dailyAverageUSD * fx).toFixed(2)}`);
-      } else {
-        tYearCost.removeAttribute('data-cny-display');
-      }
-      tYearCost.title = isScopedEmptyAccount ? '' : formatUsdMetricTooltip(yearCostAgg.totalCostUSD);
-    }
+    applySummaryCostCard(tMonthCost, monthCostAgg.totalCostUSD, Boolean(monthCostAgg.allPricedUnknown), monthCostAgg, false, monthCostAgg.dailyAverageUSD);
+    applySummaryCostCard(tYearCost, yearCostAgg.totalCostUSD, Boolean(yearCostAgg.allPricedUnknown), yearCostAgg, false, yearCostAgg.dailyAverageUSD);
 
     // 规范化已完整保留输入/缓存/输出分类，执行费用视图渲染
 
@@ -9976,6 +10251,7 @@
       call.callId || '',
       call.outcomeStatus || call.status || '',
       call.inputTokens ?? '',
+      call.cacheWriteTokens ?? call.cacheCreationInputTokens ?? '',
       call.cacheReadTokens ?? '',
       call.outputTokens ?? '',
       call.totalTokens ?? '',
@@ -10033,6 +10309,10 @@
         error: norm.error || prev.error || null,
         errorClassification: norm.errorClassification || prev.errorClassification || null,
         hasInputCacheFields: Boolean(norm.hasInputCacheFields || prev.hasInputCacheFields),
+        cacheWriteTokens: (norm.hasInputCacheFields ? norm : prev).cacheWriteTokens,
+        cacheCreationInputTokens: (norm.hasInputCacheFields ? norm : prev).cacheCreationInputTokens,
+        cacheWrite1hTokens: (norm.hasInputCacheFields ? norm : prev).cacheWrite1hTokens,
+        cacheWrite5mTokens: (norm.hasInputCacheFields ? norm : prev).cacheWrite5mTokens,
         inputTokens: norm.hasInputCacheFields ? norm.inputTokens : (prev.hasInputCacheFields ? prev.inputTokens : norm.inputTokens),
         cacheReadTokens: norm.hasInputCacheFields ? norm.cacheReadTokens : (prev.hasInputCacheFields ? prev.cacheReadTokens : norm.cacheReadTokens),
         totalInputTokens: norm.hasInputCacheFields ? norm.totalInputTokens : (prev.hasInputCacheFields ? prev.totalInputTokens : norm.totalInputTokens),
@@ -10284,7 +10564,7 @@
     }
     stripEl.replaceChildren();
     const cacheHitPct = (freshIn + cacheWrite + cacheRead) > 0 ? Math.round((cacheRead / (freshIn + cacheWrite + cacheRead)) * 1000) / 10 : null;
-    const costVal = tl?.sessionCostSummary?.totalCostUSD ?? activeCall?.costUSD ?? null;
+    const costVal = activeCall ? summarizeCallsRealModelCostUsd([activeCall]) : summarizeCallsRealModelCostUsd((tl?.turns || []).flatMap(t => t.calls || []).concat(tl?.unlinkedSubagentCalls || []));
     const stripParts = [];
     if (cacheHitPct != null) stripParts.push(`${t('session.ov.cacheHitLabel')} ${cacheHitPct}%`);
     if (costVal != null && Number.isFinite(Number(costVal)) && Number(costVal) > 0) {
@@ -10311,8 +10591,13 @@
     }
     const ovTotalEl = el('ctx-ov-total');
     if (ovTotalEl) {
-      const cumTot = tl?.sessionTokenTotals?.totalTokens ?? (Array.isArray(state.sessionCalls) && state.sessionCalls.length
-        ? state.sessionCalls.reduce((s, c) => s + Number(c?.totalTokens || 0), 0) : null);
+      const view = buildAuthoritativeMainTurns();
+      const main = view.turns.flatMap(t => t.calls);
+      const tokenCount = c => Number(c.totalTokens ?? ((c.inputTokens || 0) + (c.cacheReadTokens || c.cacheTokens || 0)
+        + (c.cacheWriteTokens || 0) + (c.outputTokens || 0)));
+      const cumTot = view.source === 'pending' || tl?.sessionTokenTotals?.totalTokens == null
+        ? (main.length ? [...main, ...collectDeduplicatedSessionSubagentCalls(main)].reduce((sum,c) => sum + tokenCount(c), 0) : null)
+        : tl.sessionTokenTotals.totalTokens;
       ovTotalEl.textContent = cumTot != null && cumTot > 0 ? short(cumTot) : (cumTot === 0 && tl?.totalCalls > 0 ? '0' : '—');
     }
     renderTokenBreakdownWidget(tl, activeCall);
@@ -10325,7 +10610,8 @@
     const gen = state.generation;
     state.timelineLoading = true;
     state.timelineError = '';
-
+    state.lastTimelineAttemptAt = Date.now();
+    const requestedSig = timelineCallSignature();
 
     try {
       if (timelineFetchController) {
@@ -10348,7 +10634,7 @@
         if (res?.ok && res.data) {
           timelineData = res.data;
         } else if (res && !res.ok) {
-          state.timelineError = res.error || '';
+          throw new Error(res.error || 'Timeline unavailable');
         }
       } else if (typeof groupSessionCallsByTurns === 'function') {
         timelineData = groupSessionCallsByTurns([], liveCalls, { cascadeId: id, cascadeModelConfigs: configs });
@@ -10356,12 +10642,13 @@
 
       if (gen !== state.generation || seq !== timelineFetchSeq || state.disposed || !sameRouteId(id, state.route)) return null;
       if (timelineData) {
-        if (timelineData.cascadeId && UUID_STRICT_RE.test(String(timelineData.cascadeId)) && !sameRouteId(timelineData.cascadeId, state.route)) return null;
+        if (timelineData.cascadeId && !sameRouteId(timelineData.cascadeId, state.route)) throw new Error('Timeline route mismatch');
         state.sessionTimeline = timelineData;
+        state.lastTimelineCallSig = buildAuthoritativeMainTurns().source === 'pending' ? '' : requestedSig;
         state.lastTimelineFetchAt = Date.now();
-      }
+      } else state.timelineError = 'Timeline unavailable';
     } catch (e) {
-      if (e?.name !== 'AbortError' && gen === state.generation && !state.disposed && sameRouteId(id, state.route)) {
+      if (seq === timelineFetchSeq && gen === state.generation && !state.disposed && sameRouteId(id, state.route)) {
         state.timelineError = e?.message || String(e || '');
       }
     } finally {
@@ -10379,15 +10666,22 @@
     return state.sessionTimeline;
   }
 
-  function scheduleLatestCallRefresh({ allowTimelineRefresh = false } = {}) {
-    if (state.disposed) return;
-    if (allowTimelineRefresh && state.route) {
-      const latest = resolveLatestSessionCallRecord();
-      const sig = buildCallDisplaySignature(latest);
-      if (sig && sig !== state.lastTimelineCallSig && Date.now() - state.lastTimelineFetchAt > 1200) {
-        state.lastTimelineCallSig = sig;
-        void fetchSessionTimeline(state.route);
-      }
+  function timelineCallSignature() {
+    const calls = state.sessionCalls || [];
+    return calls.map(c => [buildCallDisplaySignature(c), c.status, c.sourceRevision, c.cacheWrite1hTokens].join('|')).join('\n');
+  }
+
+  function scheduleLatestCallRefresh({ allowTimelineRefresh = false, visibleTurns = 0 } = {}) {
+    if (!allowTimelineRefresh || state.disposed || !state.route || state.timelineLoading || document.hidden) return;
+    if (typeof window.contextMeterAPI?.getSessionTimeline !== 'function' && !hasLiveRouteCapability('/session-timeline')) return;
+    const elapsed = Date.now() - (state.lastTimelineAttemptAt || 0);
+    if (state.lastTimelineAttemptAt && elapsed < (state.timelineError ? 15000 : 3000)) return;
+    const tl = state.sessionTimeline;
+    const childActivity = tl?.subagentLinks?.length || tl?.subagentCallsCount || tl?.agentFleetSummary?.subagents?.length;
+    const changed = !tl || !state.lastTimelineFetchAt || timelineCallSignature() !== state.lastTimelineCallSig;
+    const age = Date.now() - state.lastTimelineFetchAt;
+    if (changed || state.timelineError || age >= (childActivity || visibleTurns > (tl?.turns?.length || 0) ? 5000 : 30000)) {
+      void fetchSessionTimeline(state.route);
     }
   }
 
@@ -10921,8 +11215,10 @@
     if (!prevWm?.date) return true;
     const usageCmp = compareWatermarkUsage(nextWm, prevWm);
     const revCmp = compareSourceRevision(nextWm.sourceRevision, prevWm.sourceRevision);
+    const hasExplicitRevPair = nextWm.sourceRevision !== null && nextWm.sourceRevision !== undefined
+      && prevWm.sourceRevision !== null && prevWm.sourceRevision !== undefined;
     if (nextDateRank >= 2) {
-      if (revCmp > 0 && usageCmp >= 0) return true;
+      if (revCmp > 0 && (hasExplicitRevPair || usageCmp >= 0)) return true;
       if (usageCmp > 0 && revCmp >= 0) return true;
       return nextWm.date === prevWm.date && (nextWm.createdAt || '') === (prevWm.createdAt || '') && revCmp >= 0 && usageCmp >= 0;
     }
@@ -10934,6 +11230,8 @@
     const cw1h = Math.max(0, Number(call?.cacheWrite1hTokens ?? call?.cacheCreation1hInputTokens ?? 0) || 0);
     return {
       inp: call?.inputTokens || 0,
+      failed: isRendererFailedCall(call),
+      explicitSuccess: call?.explicitSuccess ?? (call?.outcomeStatus === 'success'),
       cw,
       cw1h,
       cap: call?.cacheTokens || 0,
@@ -10947,14 +11245,23 @@
       createdAt: call?.created_at ? String(call.created_at) : '',
       dateSource: call?.dateSource ? String(call.dateSource) : '',
       dateRank: getDateRank(call),
-      sourceRevision: extractSourceRevision(call)
+      sourceRevision: extractSourceRevision(call),
+      ...(call?.mergedFallbackKey ? { mergedFallbackKey: String(call.mergedFallbackKey) } : {})
     };
   };
 
   function hasWatermarkProgressed(nextWm, prevWm) {
     if (!prevWm) return true;
+    if (prevWm.failed !== nextWm.failed) {
+      const revision = compareSourceRevision(nextWm.sourceRevision, prevWm.sourceRevision);
+      return revision > 0 || (revision === 0 && (prevWm.failed ? Boolean(nextWm.explicitSuccess) : !prevWm.explicitSuccess));
+    }
+    const revCmp = compareSourceRevision(nextWm.sourceRevision, prevWm.sourceRevision);
+    const hasExplicitRevPair = nextWm.sourceRevision !== null && nextWm.sourceRevision !== undefined
+      && prevWm.sourceRevision !== null && prevWm.sourceRevision !== undefined;
+    if (hasExplicitRevPair && revCmp > 0) return true;
     const usageCmp = compareWatermarkUsage(nextWm, prevWm);
-    if (usageCmp > 0) return true;
+    if (!(hasExplicitRevPair && revCmp < 0) && usageCmp > 0) return true;
     if (getModelRank(nextWm.model, nextWm.modelKey) > getModelRank(prevWm.model, prevWm.modelKey)) return true;
     if (!prevWm.modelKey && Boolean(nextWm.modelKey)) return true;
     if (!prevWm.isPriced && Boolean(nextWm.isPriced)) return true;
@@ -10962,7 +11269,6 @@
     const prevDateRank = prevWm.dateRank || 0;
     if (nextDateRank > prevDateRank) return true;
     const usageRegressed = usageCmp < 0;
-    const revCmp = compareSourceRevision(nextWm.sourceRevision, prevWm.sourceRevision);
     if (!usageRegressed && revCmp > 0) return true;
     if (!usageRegressed && revCmp >= 0 && ((nextWm.cw || 0) !== (prevWm.cw || 0) || (nextWm.cw1h || 0) !== (prevWm.cw1h || 0))) {
       return true;
@@ -10982,6 +11288,7 @@
     }
     const hasUnacceptedDate = Boolean(prevWm.date) && Boolean(nextWm.date) && nextWm.date !== prevWm.date && !takeNextDate;
     if (!usageRegressed && revCmp >= 0 && !hasUnacceptedDate && nextWm.isPriced && !(prevWm.costUSD > 0) && nextWm.costUSD > 0) return true;
+    if (!usageRegressed && revCmp >= 0 && !hasUnacceptedDate && !prevWm.mergedFallbackKey && Boolean(nextWm.mergedFallbackKey)) return true;
     return false;
   }
 
@@ -10992,18 +11299,31 @@
     const nextDateRank = nextWm.dateRank || 0;
     const prevDateRank = prevWm.dateRank || 0;
     const usageCmp = compareWatermarkUsage(nextWm, prevWm);
-    const usageRegressed = usageCmp < 0;
     const revCmp = compareSourceRevision(nextWm.sourceRevision, prevWm.sourceRevision);
-    const takeNextUsage = usageCmp > 0 || (usageCmp === 0 && revCmp >= 0);
-    const takeNextDate = canAdoptNextDate(nextWm, prevWm);
+    const hasExplicitRevPair = nextWm.sourceRevision !== null && nextWm.sourceRevision !== undefined
+      && prevWm.sourceRevision !== null && prevWm.sourceRevision !== undefined;
+    const isStaleExplicitRev = hasExplicitRevPair && revCmp < 0;
+    const takeNextUsage = !isStaleExplicitRev && (
+      (hasExplicitRevPair && revCmp > 0)
+      || (prevWm.failed && !nextWm.failed && revCmp >= 0)
+      || usageCmp > 0
+      || (usageCmp === 0 && revCmp >= 0)
+    );
+    const takeNextDate = !isStaleExplicitRev && canAdoptNextDate(nextWm, prevWm);
     const mergedSourceRevision = revCmp >= 0
       ? (nextWm.sourceRevision ?? prevWm.sourceRevision ?? null)
       : (prevWm.sourceRevision ?? null);
-    let mergedCost = Math.max(prevWm.isPriced ? (prevWm.costUSD || 0) : 0, nextWm.isPriced ? (nextWm.costUSD || 0) : 0);
-    if (!usageRegressed && revCmp >= 0 && nextWm.isPriced && (takeNextDate || nextWm.date === prevWm.date || !prevWm.date)) {
+    let mergedCost = takeNextUsage
+      ? (nextWm.isPriced ? (nextWm.costUSD || 0) : 0)
+      : (prevWm.isPriced ? (prevWm.costUSD || 0) : 0);
+    if (!isStaleExplicitRev && nextWm.isPriced && !prevWm.isPriced) {
       mergedCost = nextWm.costUSD || 0;
     }
+    const mergedFailed = isStaleExplicitRev ? prevWm.failed : nextWm.failed;
+    const mergedExplicitSuccess = isStaleExplicitRev ? prevWm.explicitSuccess : nextWm.explicitSuccess;
     return {
+      failed: mergedFailed,
+      explicitSuccess: mergedExplicitSuccess,
       inp: takeNextUsage ? (nextWm.inp ?? 0) : (prevWm.inp ?? 0),
       cw: takeNextUsage ? (nextWm.cw ?? 0) : (prevWm.cw ?? 0),
       cw1h: takeNextUsage ? (nextWm.cw1h ?? 0) : (prevWm.cw1h ?? 0),
@@ -11013,12 +11333,13 @@
       model: nextRank >= prevRank && nextWm.model ? nextWm.model : prevWm.model,
       modelKey: nextWm.modelKey || prevWm.modelKey || '',
       isPriced: Boolean(prevWm.isPriced || nextWm.isPriced),
-      costUSD: mergedCost,
+      costUSD: mergedFailed ? 0 : mergedCost,
       date: takeNextDate ? nextWm.date : (prevWm.date || nextWm.date || ''),
       createdAt: takeNextDate ? (nextWm.createdAt || '') : (prevWm.createdAt || ''),
       dateSource: takeNextDate ? (nextWm.dateSource || '') : (prevWm.dateSource || ''),
       dateRank: Math.max(prevDateRank, nextDateRank),
-      sourceRevision: mergedSourceRevision
+      sourceRevision: mergedSourceRevision,
+      ...((prevWm.mergedFallbackKey || nextWm.mergedFallbackKey) ? { mergedFallbackKey: prevWm.mergedFallbackKey || nextWm.mergedFallbackKey } : {})
     };
   }
 
@@ -11027,9 +11348,16 @@
     const prevWm = getFinalCallWatermark(prevCall);
     const nextWm = getFinalCallWatermark(nextCall);
     const merged = { ...nextCall };
+    if (!merged.mergedFallbackKey && prevCall.mergedFallbackKey) merged.mergedFallbackKey = prevCall.mergedFallbackKey;
     const usageCmp = compareWatermarkUsage(nextWm, prevWm);
     const revCmp = compareSourceRevision(nextWm.sourceRevision, prevWm.sourceRevision);
-    const takePrevUsage = usageCmp < 0 || (usageCmp === 0 && revCmp < 0);
+    const hasExplicitRevPair = nextWm.sourceRevision !== null && nextWm.sourceRevision !== undefined
+      && prevWm.sourceRevision !== null && prevWm.sourceRevision !== undefined;
+    if (prevWm.failed !== nextWm.failed && !hasWatermarkProgressed(nextWm, prevWm)) return prevCall;
+    if (hasExplicitRevPair && revCmp < 0) return prevCall;
+    const takePrevUsage = hasExplicitRevPair
+      ? (revCmp === 0 && !prevWm.failed && usageCmp < 0)
+      : (!prevWm.failed && (usageCmp < 0 || (usageCmp === 0 && revCmp < 0)));
     if (takePrevUsage) {
       merged.inputTokens = prevCall.inputTokens;
       if (prevWm.cw > 0) {
@@ -11089,7 +11417,7 @@
       if (recalc.isPriced) {
         merged.modelKey = recalc.modelKey;
         merged.isPriced = true;
-        merged.costUSD = recalc.costUSD ?? 0;
+        merged.costUSD = isRendererFailedCall(merged) ? 0 : (recalc.costUSD ?? 0);
       }
     } else if (!nextWm.isPriced && prevWm.isPriced) {
       merged.isPriced = prevCall.isPriced;
@@ -11097,6 +11425,7 @@
     } else if (nextWm.isPriced && prevWm.isPriced && (takePrevUsage || takePrevDate) && (prevWm.costUSD || 0) > (nextWm.costUSD || 0)) {
       merged.costUSD = prevCall.costUSD;
     }
+    if (isRendererFailedCall(merged)) merged.costUSD = 0;
     return merged;
   }
 
@@ -11369,16 +11698,231 @@
       const wasHydrated = Boolean(state.callsHydrated);
       let hasNewOrProgressedPending = false;
       const modelConfigsList = state.cascadeModelConfigs || state.scan?.cascadeModelConfigs || [];
+      const slotNumForKey = (k, baseId) => {
+        if (!k) return 0;
+        if (k === baseId) return 1;
+        const prefix = baseId + '@';
+        if (k.startsWith(prefix)) {
+          const suf = k.slice(prefix.length);
+          if (/^\d+$/.test(suf)) return Number(suf);
+        }
+        return 0;
+      };
+      const findStepSlots = (baseId) => {
+        const slots = [];
+        for (const [k, v] of state.sessionCallsMap.entries()) {
+          const n = slotNumForKey(k, baseId);
+          if (n > 0) slots.push({ key: k, n, prior: v });
+        }
+        slots.sort((a, b) => a.n - b.n);
+        return slots;
+      };
+      const claimedLegacySlotKeys = new Set();
+      const getClaimedSlotMax = (baseId) => {
+        let maxN = 0;
+        const bump = (k) => {
+          const n = slotNumForKey(k, baseId);
+          if (n > maxN) maxN = n;
+        };
+        for (const [k, v] of state.sessionCallsMap.entries()) {
+          bump(k);
+          if (v?.mergedFallbackKey) bump(v.mergedFallbackKey);
+        }
+        for (const [k, v] of state.pendingFinalCalls.entries()) {
+          bump(k);
+          if (v?.mergedFallbackKey) bump(v.mergedFallbackKey);
+        }
+        for (const [k, v] of state.syncedFinalMap.entries()) {
+          bump(k);
+          if (v?.mergedFallbackKey) bump(v.mergedFallbackKey);
+        }
+        for (const k of state.quarantinedOversizeMap.keys()) {
+          bump(k);
+        }
+        for (const k of claimedLegacySlotKeys) {
+          bump(k);
+        }
+        return maxN;
+      };
+      const getExactDatedTs = (rec) => {
+        if (!rec || rec.dateIsProvisional || rec.dateSource === 'provisional') return null;
+        if (Number.isFinite(Number(rec.timestamp)) && Number(rec.timestamp) > 0) return Number(rec.timestamp);
+        if (rec.created_at) {
+          const parsed = Date.parse(rec.created_at);
+          if (Number.isFinite(parsed) && parsed > 0) return parsed;
+        }
+        return null;
+      };
+      const hasExactFullUsage = (a, b) => (
+        (a.inputTokens || 0) === (b.inputTokens || 0)
+        && (a.cacheReadTokens ?? a.cacheTokens ?? 0) === (b.cacheReadTokens ?? b.cacheTokens ?? 0)
+        && (a.cacheWriteTokens ?? a.cacheCreationInputTokens ?? 0) === (b.cacheWriteTokens ?? b.cacheCreationInputTokens ?? 0)
+        && (a.cacheWrite1hTokens ?? a.cacheCreation1hInputTokens ?? 0) === (b.cacheWrite1hTokens ?? b.cacheCreation1hInputTokens ?? 0)
+        && (a.outputTokens || 0) === (b.outputTokens || 0)
+      );
+      const arePollModelsCompatible = (a, b) => {
+        if (!a || !b) return false;
+        const resolveBucket = typeof __AGContextMeterCore !== 'undefined' && typeof __AGContextMeterCore?.resolveModelUsageBucket === 'function'
+          ? __AGContextMeterCore.resolveModelUsageBucket
+          : null;
+        if (resolveBucket) {
+          const ba = resolveBucket(a, modelConfigsList);
+          const bb = resolveBucket(b, modelConfigsList);
+          if (!ba?.isAttributed || !bb?.isAttributed) return true;
+          if (ba.modelKey === bb.modelKey) return true;
+          const aOrch = ba.modelKey === 'orchestrator' || String(a.modelExactId || a.model || '').toLowerCase().includes('orchestrator');
+          const bOrch = bb.modelKey === 'orchestrator' || String(b.modelExactId || b.model || '').toLowerCase().includes('orchestrator');
+          return aOrch && bOrch;
+        }
+        const ma = normalizeModelId ? normalizeModelId(a.model || a.modelKey || '') : String(a.model || a.modelKey || '').toLowerCase();
+        const mb = normalizeModelId ? normalizeModelId(b.model || b.modelKey || '') : String(b.model || b.modelKey || '').toLowerCase();
+        if (!ma || !mb) return true;
+        return ma === mb;
+      };
+      const parsedRows = [];
       for (let i = 0; i < rows.length; i++) {
         const call = parseGeneratorCall ? parseGeneratorCall(rows[i], id, 'desktop', { cascadeModelConfigs: modelConfigsList }) : null;
+        if (!call || !call.callId) continue;
+        const rowIndex = offset + i;
+        const isIdLess = call.stepIndex != null && call.callId === id + '#' + call.stepIndex;
+        if (call.stepIndex != null) call.generatorRowIndex = rowIndex;
+        parsedRows.push({ rowIndex, call, isIdLess, resolved: false, matchedByRowIdx: false, skip: false });
+      }
+      const retireSlotForExplicit = (entry, slot) => {
+        const prior = slot.prior;
+        if (prior.status !== 'streaming' && entry.call.status === 'streaming') {
+          entry.skip = true;
+          return false;
+        }
+        let nextCall = entry.call;
+        if (prior.status !== 'streaming' && nextCall.status !== 'streaming') {
+          const mergedPrior = mergePendingCallData(prior, nextCall);
+          nextCall = {
+            ...mergedPrior,
+            callId: nextCall.callId,
+            ...(nextCall.generatorRowIndex != null ? { generatorRowIndex: nextCall.generatorRowIndex } : {})
+          };
+        }
+        if (!nextCall.mergedFallbackKey && /#\d+(?:@\d+)?$/.test(slot.key)) {
+          nextCall = { ...nextCall, mergedFallbackKey: slot.key };
+        }
+        entry.call = nextCall;
+        state.sessionCallsMap.delete(slot.key);
+        state.pendingFinalCalls.delete(slot.key);
+        return true;
+      };
+      // Pass A: Match already-indexed slots by generatorRowIndex first.
+      for (const entry of parsedRows) {
+        if (entry.call.stepIndex == null) continue;
+        const baseId = id + '#' + entry.call.stepIndex;
+        const slots = findStepSlots(baseId);
+        if (entry.isIdLess) {
+          const sameRowSlot = slots.find(s => s.prior?.generatorRowIndex === entry.rowIndex);
+          if (sameRowSlot) {
+            entry.call.callId = sameRowSlot.key;
+            claimedLegacySlotKeys.add(sameRowSlot.key);
+            entry.resolved = true;
+          }
+        } else {
+          for (const slot of slots) {
+            if (!slot.prior || slot.prior.generatorRowIndex !== entry.rowIndex) continue;
+            entry.matchedByRowIdx = true;
+            claimedLegacySlotKeys.add(slot.key);
+            if (!retireSlotForExplicit(entry, slot)) break;
+          }
+        }
+      }
+      // Pass B: Claim or allocate slots for unindexed ID-less rows before explicit cold-hydration retirement.
+      for (const entry of parsedRows) {
+        if (!entry.isIdLess || entry.resolved) continue;
+        const call = entry.call;
+        const baseId = id + '#' + call.stepIndex;
+        const slots = findStepSlots(baseId);
+        const callTs = getExactDatedTs(call);
+        const legacySlot = slots.find(s => {
+          const prior = s.prior;
+          if (!prior || prior.generatorRowIndex != null || claimedLegacySlotKeys.has(s.key)) return false;
+          if (callTs) {
+            return getExactDatedTs(prior) === callTs && hasExactFullUsage(prior, call) && arePollModelsCompatible(prior, call);
+          }
+          return getExactDatedTs(prior) === null && hasExactFullUsage(prior, call) && arePollModelsCompatible(prior, call);
+        }) || null;
+        if (legacySlot) {
+          call.callId = legacySlot.key;
+          claimedLegacySlotKeys.add(legacySlot.key);
+        } else {
+          const maxClaimed = getClaimedSlotMax(baseId);
+          if (maxClaimed > 0) call.callId = baseId + '@' + (maxClaimed + 1);
+          claimedLegacySlotKeys.add(call.callId);
+        }
+        entry.resolved = true;
+      }
+      // Pass C: Retire remaining unindexed legacy slots for explicit-ID rows (cold hydration).
+      for (const entry of parsedRows) {
+        if (entry.isIdLess || entry.skip || entry.matchedByRowIdx || entry.call.stepIndex == null) continue;
+        const call = entry.call;
+        const baseId = id + '#' + call.stepIndex;
+        const slots = findStepSlots(baseId);
+        const callTs = getExactDatedTs(call);
+        const curExplicit = state.sessionCallsMap.get(call.callId);
+        const unindexedSlots = slots.filter(s => s.prior && s.prior.generatorRowIndex == null && !claimedLegacySlotKeys.has(s.key));
+        let hydratedMatches = [];
+        if (callTs) {
+          const sameTsCompat = unindexedSlots.filter(s => getExactDatedTs(s.prior) === callTs && arePollModelsCompatible(s.prior, call));
+          const exactMatches = sameTsCompat.filter(s => hasExactFullUsage(s.prior, call));
+          if (exactMatches.length === 1) {
+            hydratedMatches = exactMatches;
+          } else if (exactMatches.length === 0) {
+            if (call.status !== 'streaming') {
+              const streamUpgradeMatches = sameTsCompat.filter(s => s.prior.status === 'streaming');
+              if (streamUpgradeMatches.length === 1) hydratedMatches = streamUpgradeMatches;
+            }
+            if (hydratedMatches.length === 0) {
+              const cRev = extractSourceRevision(call);
+              if (cRev !== null) {
+                const revMatches = sameTsCompat.filter(s => {
+                  const pRev = extractSourceRevision(s.prior);
+                  return pRev !== null && cRev !== pRev;
+                });
+                if (revMatches.length === 1) hydratedMatches = revMatches;
+              }
+            }
+          }
+        } else {
+          const provExactMatches = unindexedSlots.filter(s => getExactDatedTs(s.prior) === null && hasExactFullUsage(s.prior, call) && arePollModelsCompatible(s.prior, call));
+          if (provExactMatches.length === 1) hydratedMatches = provExactMatches;
+        }
+        if (hydratedMatches.length === 1) {
+          const targetSlot = hydratedMatches[0];
+          if ((!curExplicit?.mergedFallbackKey || curExplicit.mergedFallbackKey === targetSlot.key)
+              && (!call.mergedFallbackKey || call.mergedFallbackKey === targetSlot.key)) {
+            if (retireSlotForExplicit(entry, targetSlot)) claimedLegacySlotKeys.add(targetSlot.key);
+          }
+        }
+      }
+      // Pass D: Commit resolved rows in original order.
+      for (const entry of parsedRows) {
+        if (entry.skip) continue;
+        let call = entry.call;
         if (call && call.callId) {
           const prevSessionCall = state.sessionCallsMap.get(call.callId);
+          if (prevSessionCall && prevSessionCall.status !== 'streaming') {
+            if (call.status === 'streaming') continue;
+            const previous = getFinalCallWatermark(prevSessionCall), incoming = getFinalCallWatermark(call);
+            if (previous.failed !== incoming.failed && !hasWatermarkProgressed(incoming, previous)) continue;
+          }
           const prevSynced = state.syncedFinalMap.get(call.callId);
           const prevPending = state.pendingFinalCalls.get(call.callId);
           const prevQuarantined = state.quarantinedOversizeMap.get(call.callId);
-          let effectiveCall = (prevSessionCall && call.status === 'final' && prevSessionCall.status === 'final')
+          let effectiveCall = (prevSessionCall && call.status !== 'streaming' && prevSessionCall.status !== 'streaming')
             ? mergePendingCallData(prevSessionCall, call)
             : call;
+          if (!effectiveCall.mergedFallbackKey && (prevSessionCall?.mergedFallbackKey || prevSynced?.mergedFallbackKey || prevPending?.mergedFallbackKey)) {
+            effectiveCall = {
+              ...effectiveCall,
+              mergedFallbackKey: prevSessionCall?.mergedFallbackKey || prevSynced?.mergedFallbackKey || prevPending?.mergedFallbackKey
+            };
+          }
           const isNewLiveObservation = Boolean(
             (wasHydrated && !prevSessionCall) ||
             prevSessionCall?.liveRealtimeConfirmed === true ||
@@ -11397,7 +11941,7 @@
               liveObservedAtMs: prevSessionCall?.liveObservedAtMs || Date.now()
             };
           }
-          if (prevPending && effectiveCall.status === 'final' && prevPending.status === 'final') {
+          if (prevPending && effectiveCall.status !== 'streaming' && prevPending.status !== 'streaming') {
             effectiveCall = mergePendingCallData(prevPending, effectiveCall);
           }
           if (effectiveCall.status === 'final') {
@@ -11405,7 +11949,11 @@
               const effWm0 = getFinalCallWatermark(effectiveCall);
               const uCmp0 = compareWatermarkUsage(effWm0, prevSynced);
               const rCmp0 = compareSourceRevision(effWm0.sourceRevision, prevSynced.sourceRevision);
-              const restoreSyncedUsage = (uCmp0 < 0 || (uCmp0 === 0 && rCmp0 < 0)) && prevSynced.inp !== undefined;
+              const hasExplicitSyncedRev = prevSynced.sourceRevision !== null && prevSynced.sourceRevision !== undefined
+                && effWm0.sourceRevision !== null && effWm0.sourceRevision !== undefined;
+              const restoreSyncedUsage = hasExplicitSyncedRev
+                ? (rCmp0 < 0 && prevSynced.inp !== undefined)
+                : ((uCmp0 < 0 || (uCmp0 === 0 && rCmp0 < 0)) && !prevSynced.failed && prevSynced.inp !== undefined);
               const restoreSyncedDate = (prevSynced.dateRank || 0) >= 2 && Boolean(prevSynced.date) && !canAdoptNextDate(effWm0, prevSynced);
               const restoreSyncedRev = rCmp0 < 0 && prevSynced.sourceRevision !== null && prevSynced.sourceRevision !== undefined;
               if (restoreSyncedUsage || restoreSyncedDate || restoreSyncedRev) {
@@ -11413,6 +11961,10 @@
                   ...effectiveCall,
                   ...(restoreSyncedUsage ? {
                     inputTokens: prevSynced.inp,
+                    cacheWriteTokens: prevSynced.cw || 0,
+                    cacheCreationInputTokens: prevSynced.cw || 0,
+                    cacheWrite1hTokens: prevSynced.cw1h || 0,
+                    cacheWrite5mTokens: Math.max(0, (prevSynced.cw || 0) - (prevSynced.cw1h || 0)),
                     cacheTokens: prevSynced.cap,
                     cacheReadTokens: prevSynced.cap,
                     outputTokens: prevSynced.out,
@@ -11432,7 +11984,7 @@
                   if (recalc.isPriced) {
                     effectiveCall.modelKey = recalc.modelKey;
                     effectiveCall.isPriced = true;
-                    effectiveCall.costUSD = recalc.costUSD ?? 0;
+                    effectiveCall.costUSD = isRendererFailedCall(effectiveCall) ? 0 : (recalc.costUSD ?? 0);
                   }
                 }
               }
@@ -11453,14 +12005,17 @@
                   if (recalc.isPriced) {
                     effectiveCall.modelKey = recalc.modelKey;
                     effectiveCall.isPriced = true;
-                    effectiveCall.costUSD = recalc.costUSD ?? 0;
+                    effectiveCall.costUSD = isRendererFailedCall(effectiveCall) ? 0 : (recalc.costUSD ?? 0);
                   }
                 }
               }
             }
           }
+          if (call.generatorRowIndex != null && effectiveCall.generatorRowIndex == null) {
+            effectiveCall = { ...effectiveCall, generatorRowIndex: call.generatorRowIndex };
+          }
           state.sessionCallsMap.set(call.callId, effectiveCall);
-          if (effectiveCall.status === 'final') {
+          if (['final', 'failed', 'canceled'].includes(effectiveCall.status)) {
             const wm = getFinalCallWatermark(effectiveCall);
             if (hasWatermarkProgressed(wm, prevSynced)) {
               if (prevQuarantined && !hasWatermarkProgressed(wm, prevQuarantined) && getSingleCallBodyBytes(effectiveCall) > MAX_FLUSH_BATCH_BYTES) {
@@ -11474,14 +12029,20 @@
                   state.nextOversizeRetryAt = 0;
                 }
               }
+              const hasExplicitPendingRev = prevPendingWm && prevPendingWm.sourceRevision !== null && prevPendingWm.sourceRevision !== undefined
+                && wm.sourceRevision !== null && wm.sourceRevision !== undefined;
               const notRegressedVsPending = !prevPendingWm || (
-                compareWatermarkUsage(wm, prevPendingWm) >= 0 &&
-                compareSourceRevision(wm.sourceRevision, prevPendingWm.sourceRevision) >= 0 &&
-                canAdoptNextDate(wm, prevPendingWm) &&
-                getModelRank(wm.model, wm.modelKey) >= getModelRank(prevPendingWm.model, prevPendingWm.modelKey) &&
-                (wm.dateRank || 0) >= (prevPendingWm.dateRank || 0) &&
-                (!prevPendingWm.modelKey || Boolean(wm.modelKey)) &&
-                (!prevPendingWm.isPriced || Boolean(wm.isPriced))
+                hasExplicitPendingRev
+                  ? compareSourceRevision(wm.sourceRevision, prevPendingWm.sourceRevision) >= 0
+                  : (
+                    compareWatermarkUsage(wm, prevPendingWm) >= 0 &&
+                    compareSourceRevision(wm.sourceRevision, prevPendingWm.sourceRevision) >= 0 &&
+                    canAdoptNextDate(wm, prevPendingWm) &&
+                    getModelRank(wm.model, wm.modelKey) >= getModelRank(prevPendingWm.model, prevPendingWm.modelKey) &&
+                    (wm.dateRank || 0) >= (prevPendingWm.dateRank || 0) &&
+                    (!prevPendingWm.modelKey || Boolean(wm.modelKey)) &&
+                    (!prevPendingWm.isPriced || Boolean(wm.isPriced))
+                  )
               );
               if (progressedVsPending || notRegressedVsPending) {
                 const nextPendingCall = prevPending ? mergePendingCallData(prevPending, effectiveCall) : effectiveCall;
@@ -11493,7 +12054,9 @@
       }
       state.callsHydrated = true;
       state.sessionCalls = Array.from(state.sessionCallsMap.values());
-      state.sessionCostTotal = state.sessionCalls.reduce((sum, c) => sum + (c.isPriced ? (c.costUSD || 0) : 0), 0);
+      const currentMain = buildAuthoritativeMainTurns().turns.flatMap(t => t.calls);
+      state.sessionCostTotal = summarizeCallsRealModelCostUsd(currentMain)
+        + summarizeCallsRealModelCostUsd(collectDeduplicatedSessionSubagentCalls(currentMain));
 
       // 清除等待首字计时器与排队->调度状态流转（禁止用轮询时间戳伪造分块间隔）
       const newestPollCall = state.sessionCalls.length ? state.sessionCalls[state.sessionCalls.length - 1] : null;
@@ -14409,6 +14972,7 @@
       ensureHostDocked();
     }
     if (id !== prevRoute) {
+      turnFooterScopeState.clear();
       if (prevRoute) saveSessionSnapshotToCache(prevRoute);
       const sameScreenSwitch = isSameScreenSessionSwitch(prevLayout, nextLayout, prevRoute, id);
       scrollMemoryCtrl?.onRouteChange?.(prevRoute, id, { sameScreenSwitch });
@@ -14426,7 +14990,7 @@
         callsHydrated: false, requestAt: 0, requestError: '', requestBusy: false, requestNext: 0,
         scanBusy: false, scanNext: 0, scanError: '', scan: null,
         sessionTimeline: null, timelineLoading: false, timelineError: '',
-        lastTimelineFetchAt: 0, lastTimelineCallSig: '',
+        lastTimelineFetchAt: 0, lastTimelineAttemptAt: 0, lastTimelineCallSig: '',
         speedBreakdownOpen: false, streamSampleTracker: null, liveSpeed: null, turnState: null, lastSpeedEval: null, speedOverrideForTest: null,
         pendingCompactForceScan: false, lastCompactForceScanAt: 0, hostContextWindowUsage: null,
         lastDomCompactingActive: false, lastDomCompactedBannerCount: -1, restoredFromCache: false
@@ -14441,6 +15005,10 @@
     if (id && !document.hidden) checkHostDomCompactionSignals();
     if (id && !state.requestBusy && Date.now() >= state.requestNext) void requestPoll(state.generation, id);
     if (id && !state.scanBusy && Date.now() >= state.scanNext) void scan(state.generation, id);
+    if (id && !document.hidden && (((state.sessionCalls?.length || state.sessionTimeline) && el('panel')?.hidden === false)
+      || (showTurnFooterStats && document.querySelector?.('[data-testid="cascade-system-message-toolbar"]')))) {
+      scheduleLatestCallRefresh({ allowTimelineRefresh: true });
+    }
     if (!state.disposed && state.pendingFinalCalls?.size && !state.flushFinalsBusy && Date.now() >= (state.nextFlushRetryAt || 0)) {
       void flushPendingFinalCalls(false);
     }

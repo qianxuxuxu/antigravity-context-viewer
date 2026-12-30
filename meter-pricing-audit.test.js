@@ -859,6 +859,23 @@ test('H3 & H7 & H10 & L4 & 方案 A (渲染器实跑): 权威按日成本对齐 
     assert.match(elements.get('t-total-cost')?.textContent || '', /0\.60/, `累计卡片应与今日对齐显示 $0.60，实际: ${elements.get('t-total-cost')?.textContent}`);
     assert.match(elements.get('h-pa-title')?.textContent || '', /所选周期消耗实测分析/);
     assert.match(elements.get('h-pa-reason')?.textContent || '', /剥离\s*1\s*次失败/);
+
+    // 未知模型只展示单列参考，四张卡、热力图汇总与周期分析不得混入旧混合金额。
+    const unknown = { total: 110000, input: 100000, output: 10000, cache: 0, steps: 1 };
+    const day = { pricedCostUSD: 0, residualCostUSD: 0.1125, hybridCostUSD: 0.1125,
+      unpricedEffectiveCallsCount: 1, unpricedTokens: 110000, effectiveCallsCount: 1,
+      byCategoryCostUSD: { inputUSD: 0, hybridInputUSD: 0.075, outputUSD: 0, hybridOutputUSD: 0.0375 } };
+    api.applyTokenHistoryPayload({
+      schemaVersion: '0.9.3', firstUseDate: ymd, dailyMap: { [ymd]: unknown },
+      dailyMapBySource: { all: { [ymd]: unknown }, desktop: { [ymd]: unknown }, cli: {} },
+      dailyCostBySource: { all: { [ymd]: day }, desktop: { [ymd]: day }, cli: {} },
+      summary: { grandTotalTokens: 110000, todayTokens: 110000, monthTokens: 110000, yearTokens: 110000, totalConversations: 1 }
+    });
+    for (const id of ['t-today-cost', 't-month-cost', 't-year-cost', 't-total-cost', 'h-sum-cost']) {
+      assert.doesNotMatch(elements.get(id).textContent, /0\.11/, id);
+      assert.match(elements.get(id).title, /未计价.*110,000.*Flash.*0\.1125/, id);
+    }
+    assert.match(elements.get('h-pa-reason').textContent, /未计价.*Flash.*0\.1125/);
   } finally {
     try { api?.dispose?.(); } catch { }
     for (const id of activeTimeouts) clearTimeout(id);

@@ -5596,7 +5596,9 @@
     const rawStepIdx = row.stepIndices?.[0] ?? row.stepIndex ?? row.step_index;
     const parsedStepIdx = rawStepIdx !== undefined && rawStepIdx !== null && rawStepIdx !== '' ? Number(rawStepIdx) : NaN;
     const stepIndex = Number.isInteger(parsedStepIdx) && parsedStepIdx >= 0 ? parsedStepIdx : null;
-
+    const stepIndices = Array.isArray(row.stepIndices)
+      ? [...new Set(row.stepIndices.filter(v => v != null && v !== '').map(Number).filter(v => Number.isInteger(v) && v >= 0))]
+      : [];
     const callId = extractCallId(row, cascadeId, stepIndex ?? 0);
     if (!callId) return null;
 
@@ -5611,10 +5613,12 @@
       row.done === true ||
       (cm.streamingDuration != null && cm.timeToFirstToken != null)
     );
+    const isExplicitStreamingStatus = /^(?:streaming|running|generating|pending|in_progress)$/.test(rawRowStatus)
+      || /(?:_running|_streaming|_generating|_pending|_in_progress)$/.test(rawRowStatus);
     const hasUsage = totalTokens > 0;
     const status = isExplicitCanceled
       ? 'canceled'
-      : (hasExplicitFinish || (hasUsage && !row.isStreaming && row.status !== 'streaming') ? 'final' : 'streaming');
+      : (hasExplicitFinish || (hasUsage && !row.isStreaming && !isExplicitStreamingStatus) ? 'final' : 'streaming');
     const isEstimated = !hasUsage || output === 0;
 
     // 日期与时间戳：优先按真实创建时间转为本地日历日；RPC 缺失时间时显式标记 provisional 以便后续被权威时间校准覆盖
@@ -5710,7 +5714,7 @@
     let outcomeStatus = isExplicitCanceled
       ? 'canceled'
       : (isExplicitFailedStatus ? 'failed' : (status === 'streaming' ? 'streaming' : 'success'));
-    if (rawError) {
+    if (rawError && !isExplicitCanceled) {
       outcomeStatus = (errorClassification && errorClassification.kind && errorClassification.kind !== 'none')
         ? errorClassification.kind
         : 'failed';
@@ -5728,6 +5732,7 @@
       source,
       cascadeId,
       stepIndex,
+      ...(stepIndices.length > 1 ? { stepIndices } : {}),
       ...(reqModelMeta.text ? { requestedModel: reqModelMeta.text } : {}),
       ...(reqModelMeta.rawId && reqModelMeta.rawId !== reqModelMeta.text ? { requestedModelRaw: reqModelMeta.rawId } : {}),
       model,
@@ -7125,8 +7130,10 @@
 
     const targetMap = dailyMapBySource[source] || dailyMapBySource.all || payload.dailyMap || {};
     const normalizedMap = {};
+    let hasFutureDailyEntries = false;
     for (const [k, rec] of Object.entries(targetMap)) {
       if (!/^\d{4}-\d{2}-\d{2}$/.test(k) || !rec) continue;
+      if (k > todayStr) hasFutureDailyEntries = true;
       normalizedMap[k] = {
         total: Number(rec.total) || 0,
         input: Number(rec.input) || 0,
@@ -7155,6 +7162,7 @@
     let activeDaysCount = 0;
 
     for (const [k, rec] of Object.entries(normalizedMap)) {
+      if (k > todayStr) continue;
       if (rec.total > 0) activeDaysCount++;
       grandTotalTokens += rec.total;
       totalInputTokens += rec.input;
@@ -7177,7 +7185,7 @@
 
     const rawSum = payload.summary || {};
     const isScopedAccountView = Boolean(options.scopedAccountView || payload.scopedAccountView);
-    if (source === 'all' && !isScopedAccountView) {
+    if (source === 'all' && !isScopedAccountView && !hasFutureDailyEntries) {
       if (Number(rawSum.totalInputTokens) > totalInputTokens) totalInputTokens = Number(rawSum.totalInputTokens);
       if (Number(rawSum.totalOutputTokens) > totalOutputTokens) totalOutputTokens = Number(rawSum.totalOutputTokens);
       if (Number(rawSum.totalCacheTokens) > totalCacheTokens) totalCacheTokens = Number(rawSum.totalCacheTokens);
@@ -7190,7 +7198,7 @@
 
     const refMonth = payload.referenceCost?.currentMonth;
     const refAll = payload.referenceCost?.all;
-    if (refMonth && !isScopedAccountView) {
+    if (refMonth && !isScopedAccountView && !hasFutureDailyEntries) {
       if (refMonth.inputTokens && !currentMonthInput) currentMonthInput = Number(refMonth.inputTokens);
       if (refMonth.cacheTokens && !currentMonthCache) currentMonthCache = Number(refMonth.cacheTokens);
       if (refMonth.outputTokens && !currentMonthOutput) currentMonthOutput = Number(refMonth.outputTokens);
@@ -7199,7 +7207,7 @@
         monthTokens = currentMonthInput + currentMonthOutput + currentMonthCache;
       }
     }
-    if (refAll && !isScopedAccountView) {
+    if (refAll && !isScopedAccountView && !hasFutureDailyEntries) {
       if (refAll.inputTokens && !totalInputTokens) totalInputTokens = Number(refAll.inputTokens);
       if (refAll.cacheTokens && !totalCacheTokens) totalCacheTokens = Number(refAll.cacheTokens);
       if (refAll.outputTokens && !totalOutputTokens) totalOutputTokens = Number(refAll.outputTokens);
@@ -7209,26 +7217,29 @@
       }
     }
 
-    const allCacheStats = summarizeDailyMapCacheStats(normalizedMap);
-    const monthCacheStats = summarizeDailyMapCacheStats(normalizedMap, currentMonthPrefix);
-    const cacheReadStatsBySource = (payload.cacheReadStatsBySource && typeof payload.cacheReadStatsBySource === 'object')
+    const allCacheStats = summarizeDailyMapCacheStats(normalizedMap, '', todayStr);
+    const monthCacheStats = summarizeDailyMapCacheStats(normalizedMap, currentMonthPrefix, todayStr);
+    const cacheReadStatsBySource = (!hasFutureDailyEntries && payload.cacheReadStatsBySource && typeof payload.cacheReadStatsBySource === 'object')
       ? payload.cacheReadStatsBySource
       : {
-        all: summarizeDailyMapCacheStats(dailyMapBySource.all || normalizedMap),
-        desktop: summarizeDailyMapCacheStats(dailyMapBySource.desktop || {}),
-        cli: summarizeDailyMapCacheStats(dailyMapBySource.cli || {})
+        all: summarizeDailyMapCacheStats(dailyMapBySource.all || normalizedMap, '', todayStr),
+        desktop: summarizeDailyMapCacheStats(dailyMapBySource.desktop || {}, '', todayStr),
+        cli: summarizeDailyMapCacheStats(dailyMapBySource.cli || {}, '', todayStr)
       };
 
     const rawConvs = Object.prototype.hasOwnProperty.call(rawSum, 'totalConversations')
       ? Number(rawSum.totalConversations)
       : null;
     const activeKeysSorted = Object.keys(normalizedMap)
-      .filter(k => normalizedMap[k] && normalizedMap[k].total > 0)
+      .filter(k => k <= todayStr && normalizedMap[k] && normalizedMap[k].total > 0)
       .sort();
     const computedFirstUseDate = activeKeysSorted.length > 0 ? activeKeysSorted[0] : null;
-    const declaredFirstUseDate = Object.prototype.hasOwnProperty.call(payload, 'firstUseDate')
+    const rawDeclaredFirstUseDate = Object.prototype.hasOwnProperty.call(payload, 'firstUseDate')
       ? (payload.firstUseDate || null)
       : (rawSum.firstUseDate || null);
+    const declaredFirstUseDate = (rawDeclaredFirstUseDate && /^\d{4}-\d{2}-\d{2}$/.test(rawDeclaredFirstUseDate) && rawDeclaredFirstUseDate <= todayStr)
+      ? rawDeclaredFirstUseDate
+      : null;
     // 切换账号或切换数据来源时，首次记录日期必须严格收敛到当前筛选范围的真实有效日期
     const effectiveFirstUseDate = (isScopedAccountView || source !== 'all')
       ? computedFirstUseDate
@@ -7259,7 +7270,7 @@
     let referenceCost = (source !== 'all' && payload.referenceCostBySource?.[source])
       ? payload.referenceCostBySource[source]
       : (source === 'all' ? payload.referenceCost : null);
-    if (!referenceCost || !referenceCost.all || !referenceCost.currentMonth) {
+    if (hasFutureDailyEntries || !referenceCost || !referenceCost.all || !referenceCost.currentMonth) {
       const scopedCostAll = payload.costEstimateBySource?.[source] || (source === 'all' ? payload.costEstimate : null);
       const scopedCostMonth = payload.costEstimateCurrentMonthBySource?.[source] || (source === 'all' ? payload.costEstimateCurrentMonth : null);
       const pureAllIn = totalCacheWriteTokens > 0 ? Math.max(0, totalInputTokens - totalCacheWriteTokens) : totalInputTokens;
@@ -7321,8 +7332,8 @@
       referenceCost = {
         all: calcRefAll,
         currentMonth: calcRefMonth,
-        hybrid: referenceCost?.hybrid || calcRefHybrid,
-        currentMonthHybrid: referenceCost?.currentMonthHybrid || calcRefMonthHybrid
+        hybrid: (!hasFutureDailyEntries && referenceCost?.hybrid) || calcRefHybrid,
+        currentMonthHybrid: (!hasFutureDailyEntries && referenceCost?.currentMonthHybrid) || calcRefMonthHybrid
       };
     }
 
@@ -10828,13 +10839,14 @@
    * @param {Object} dailyMap
    * @param {string} [datePrefix=''] - 日期前缀过滤（如 '2026-11'）
    */
-  function summarizeDailyMapCacheStats(dailyMap = {}, datePrefix = '') {
+  function summarizeDailyMapCacheStats(dailyMap = {}, datePrefix = '', maxDateStr = '') {
     if (!dailyMap || typeof dailyMap !== 'object') {
       return summarizeCacheReadStats([]);
     }
     const items = [];
     for (const [k, rec] of Object.entries(dailyMap)) {
       if (datePrefix && !String(k).startsWith(datePrefix)) continue;
+      if (maxDateStr && String(k) > maxDateStr) continue;
       if (!rec || typeof rec !== 'object') continue;
       const inp = Number(rec.input || 0);
       const cap = Number(rec.cache || 0);
@@ -11038,16 +11050,21 @@
 
     return {
       callId,
+      ...(raw.responseId ? { responseId: String(raw.responseId).trim() } : {}),
+      ...(raw.mergedFallbackKey ? { mergedFallbackKey: raw.mergedFallbackKey } : {}),
+      ...(raw.generatorRowIndex != null && Number.isInteger(Number(raw.generatorRowIndex)) && Number(raw.generatorRowIndex) >= 0 ? { generatorRowIndex: Number(raw.generatorRowIndex) } : {}),
       cascadeId: raw.cascadeId || options.cascadeId || null,
       parentCascadeId: raw.parentCascadeId || null,
       rootCascadeId: raw.rootCascadeId || null,
       parentStepIndex: raw.parentStepIndex !== undefined && raw.parentStepIndex !== null ? Number(raw.parentStepIndex) : null,
       agentRole,
+      ...(raw.turnAttribution ? { turnAttribution: raw.turnAttribution } : {}),
       subagentType: raw.subagentType || null,
       subagentRole: raw.subagentRole || null,
       attributionConfidence,
       source: raw.source || 'desktop',
       stepIndex,
+      ...(Array.isArray(raw.stepIndices) && raw.stepIndices.length > 1 ? { stepIndices: raw.stepIndices } : {}),
       ...(reqModelMeta.text ? { requestedModel: reqModelMeta.text } : {}),
       ...((reqModelMeta.rawId || raw.requestedModelRaw) ? { requestedModelRaw: reqModelMeta.rawId || raw.requestedModelRaw } : {}),
       model: raw.model || modelLabel || phInfo.rawPlaceholderId || modelExactId || '',
@@ -11090,6 +11107,8 @@
       eGrade: raw.eGrade !== undefined ? raw.eGrade : expScore.grade,
       status: normStatus,
       outcomeStatus,
+      explicitSuccess: raw.explicitSuccess ?? (raw.outcomeStatus === 'success'),
+      sourceRevision: raw.sourceRevision ?? raw.revision ?? raw.metadataRevision ?? null,
       ...(rawError ? { error: rawError, errorClassification } : {}),
       isEstimated: Boolean(raw.isEstimated),
       date: raw.date || (ts ? formatLocalDateKeyCompat(new Date(ts)) : null),
@@ -11127,9 +11146,8 @@
 
     const isFallbackOrTranscriptId = (id) => {
       const s = String(id || '').trim();
-      return !s || s.startsWith('bot-') || /#\d+(?:@\d+)?$/.test(s);
+      return !s || s.startsWith('bot-') || /#\d+(?:@\d+)?(?:#dup\d+)?$/.test(s);
     };
-    const isMultiOccId = (id) => /#\d+@\d+$/.test(String(id || '').trim());
     const getModelSpecRank = (c) => {
       if (!c) return 0;
       const m = String(c.model || '').trim();
@@ -11147,7 +11165,7 @@
     const hasSameTokenTriplet = (a, b) => {
       const aHas = (a.totalTokens ?? 0) > 0 || (a.inputTokens ?? 0) > 0 || (a.cacheReadTokens ?? 0) > 0 || (a.outputTokens ?? 0) > 0;
       const bHas = (b.totalTokens ?? 0) > 0 || (b.inputTokens ?? 0) > 0 || (b.cacheReadTokens ?? 0) > 0 || (b.outputTokens ?? 0) > 0;
-      if (!aHas || !bHas) return false;
+      if (!aHas || !bHas || (a.cacheWriteTokens || 0) !== (b.cacheWriteTokens || 0) || (a.cacheWrite1hTokens || 0) !== (b.cacheWrite1hTokens || 0)) return false;
       if (a.hasInputCacheFields && b.hasInputCacheFields) {
         return (a.inputTokens || 0) === (b.inputTokens || 0)
           && (a.cacheReadTokens || 0) === (b.cacheReadTokens || 0)
@@ -11164,13 +11182,50 @@
       const bOrch = bb.modelKey === 'orchestrator' || String(b.modelExactId || b.model || '').toLowerCase().includes('orchestrator');
       return aOrch && bOrch;
     };
+    const legacyFinalObjects = new WeakSet();
+    const parseRevNum = (val) => {
+      if (val === undefined || val === null || val === '') return null;
+      const n = Number(val);
+      return Number.isFinite(n) ? n : null;
+    };
     const mergeSessionCallsLossless = (prev, next, forceCanonicalCallId = null) => {
       const prevTot = prev.totalTokens ?? -1;
       const nextTot = next.totalTokens ?? -1;
-      const useNextUsage = (prev.status === 'streaming' && next.status === 'final')
-        || nextTot > prevTot
-        || (nextTot === prevTot && !prev.hasInputCacheFields && Boolean(next.hasInputCacheFields));
-      const usageSrc = useNextUsage ? next : prev;
+      const prevRev = parseRevNum(prev.sourceRevision);
+      const nextRev = parseRevNum(next.sourceRevision);
+      const hasExplicitRevPair = prevRev !== null && nextRev !== null;
+      const useNextUsage = hasExplicitRevPair
+        ? (nextRev > prevRev || (nextRev === prevRev && (
+          (prev.status === 'streaming' && next.status === 'final')
+          || nextTot > prevTot
+          || (nextTot === prevTot && !prev.hasInputCacheFields && Boolean(next.hasInputCacheFields))
+        )))
+        : ((prev.status === 'streaming' && next.status === 'final')
+          || nextTot > prevTot
+          || (nextTot === prevTot && !prev.hasInputCacheFields && Boolean(next.hasInputCacheFields)));
+      const terminal = [next, prev].filter(c => c.status !== 'streaming');
+      const success = terminal.find(c => !isFailedOrCanceledCall(c));
+      const failure = terminal.find(isFailedOrCanceledCall);
+      let decision = null;
+      if (terminal.length === 1) decision = terminal[0];
+      else if (success && failure) {
+        const fRev = parseRevNum(failure.sourceRevision);
+        const sRev = parseRevNum(success.sourceRevision);
+        if (fRev !== null && sRev !== null) {
+          decision = fRev > sRev ? failure : (fRev < sRev ? success : (success.explicitSuccess ? success : failure));
+        } else if (fRev !== null && sRev === null) {
+          decision = failure;
+        } else if (fRev === null && sRev !== null) {
+          decision = success;
+        } else if (success.explicitSuccess) {
+          decision = success;
+        } else if (legacyFinalObjects.has(success)) {
+          decision = failure;
+        } else {
+          decision = failure === next ? failure : success;
+        }
+      }
+      const usageSrc = decision || (useNextUsage ? next : prev);
       const prevModelRank = getModelSpecRank(prev);
       const nextModelRank = getModelSpecRank(next);
       const modelSrc = nextModelRank > prevModelRank ? next : prev;
@@ -11207,7 +11262,7 @@
           ? prev.attributionConfidence
           : (next.attributionConfidence !== 'unidentified' ? next.attributionConfidence : prev.attributionConfidence);
 
-      return {
+      const merged = {
         ...prev,
         ...usageSrc,
         callId: chosenCallId,
@@ -11241,38 +11296,139 @@
         subagentType: next.subagentType || prev.subagentType || null,
         subagentRole: next.subagentRole || prev.subagentRole || null,
         attributionConfidence: mergedConf || 'main',
-        status: (prev.status === 'final' || next.status === 'final') ? 'final' : (next.status || prev.status || 'final')
+        status: usageSrc.status || 'final'
       };
+      if (!isFailedOrCanceledCall(usageSrc) && usageSrc.status === 'final') {
+        delete merged.error;
+        delete merged.errorClassification;
+        delete merged.failedCostUSD;
+      }
+      // Normalized usage owns all cache fields, including absence after a final update.
+      for (const key of ['cacheWriteTokens', 'cacheCreationInputTokens', 'cacheWrite1hTokens', 'cacheWrite5mTokens']) {
+        if (usageSrc[key] == null) delete merged[key];
+      }
+      const alias = prev.mergedFallbackKey || next.mergedFallbackKey;
+      if (alias) merged.mergedFallbackKey = alias;
+      const respId = prev.responseId || next.responseId;
+      if (respId) merged.responseId = respId;
+      if (legacyFinalObjects.has(usageSrc)) legacyFinalObjects.add(merged);
+      return merged;
     };
 
     // 1. 归一化全部调用并用两级无损去重器消除跨源重复（同时绝不吞并同 step 的不同真实重试调用）
     const dedupMap = new Map();
-    const dupSeqMap = new Map();
-    for (const raw of (Array.isArray(calls) ? calls : [])) {
+    const retries = new Map();
+    const numbered = new Map();
+    const rawRowsByKey = new Map();
+    for (const c of (Array.isArray(calls) ? calls : [])) {
+      if (!c || !c.callId) continue;
+      if (/#\d+(?:@\d+)?$/.test(c.callId)) {
+        const baseKey = c.callId.replace(/@\d+$/, '');
+        const normRow = normalizeSessionCallRecord(c, { cascadeId });
+        if (normRow) {
+          if (cascadeId && String(normRow.cascadeId).toLowerCase() === String(cascadeId).toLowerCase()) normRow.agentRole = 'main';
+          const rowScope = `${String(normRow.cascadeId || cascadeId || '').toLowerCase()}|${normRow.agentRole || 'main'}|${normRow.source || 'desktop'}|`;
+          const rowKey = rowScope + c.callId;
+          if (!rawRowsByKey.has(rowKey)) rawRowsByKey.set(rowKey, normRow);
+          if (/#\d+@\d+$/.test(c.callId)) {
+            const numKey = rowScope + baseKey;
+            if (!numbered.has(numKey)) numbered.set(numKey, []);
+            numbered.get(numKey).push(normRow);
+          }
+        }
+      }
+    }
+    const rawCallList = Array.isArray(calls) ? calls : [];
+    const normalizedInput = [];
+    for (const raw of rawCallList) {
       const norm = normalizeSessionCallRecord(raw, { cascadeId, cascadeModelConfigs: cascadeConfigs, userStatus: options.userStatus, availableModels });
       if (!norm) continue;
-      const scopeBaseKey = `${String(norm.cascadeId || cascadeId || '').toLowerCase()}|${norm.agentRole || 'main'}|${norm.callId}`;
-      const prev = dedupMap.get(scopeBaseKey);
-      if (!prev) {
-        dedupMap.set(scopeBaseKey, norm);
-      } else {
-        const sameTriplet = hasSameTokenTriplet(prev, norm);
-        const canMergeSameId = sameTriplet
-          || prev.status === 'streaming'
-          || norm.status === 'streaming'
-          || (prev.totalTokens ?? 0) === 0
-          || (norm.totalTokens ?? 0) === 0
-          || prev.stepIndex === norm.stepIndex
-          || prev.stepIndex == null
-          || norm.stepIndex == null;
-        if (canMergeSameId) {
-          dedupMap.set(scopeBaseKey, mergeSessionCallsLossless(prev, norm, norm.callId));
-        } else {
-          const seq = (dupSeqMap.get(scopeBaseKey) || 1) + 1;
-          dupSeqMap.set(scopeBaseKey, seq);
-          const uniqueCallId = `${norm.callId}#dup${seq}`;
-          dedupMap.set(`${scopeBaseKey}#dup${seq}`, { ...norm, callId: uniqueCallId });
+      // A child opened as the active conversation owns its calls in this view.
+      if (cascadeId && String(norm.cascadeId).toLowerCase() === String(cascadeId).toLowerCase()) norm.agentRole = 'main';
+      if (!raw.outcomeStatus && norm.status === 'final' && !norm.error && norm.sourceRevision == null) {
+        legacyFinalObjects.add(norm);
+      }
+      normalizedInput.push(norm);
+    }
+    // Re-align drifted mergedFallbackKey when numbered occurrences arrive later (D1.3).
+    const claimedFallbackKeys = new Set();
+    const rawRowScopeFor = (norm) => `${String(norm.cascadeId || cascadeId || '').toLowerCase()}|${norm.agentRole || 'main'}|${norm.source || 'desktop'}|`;
+    const matchesRawRow = (norm, c) => {
+      if (!c) return false;
+      if (norm.generatorRowIndex != null && c.generatorRowIndex != null && norm.generatorRowIndex !== c.generatorRowIndex) return false;
+      if ((c.source || 'desktop') !== (norm.source || 'desktop')) return false;
+      if (norm.timestamp && !norm.dateIsProvisional) {
+        return !c.dateIsProvisional
+          && (Number(c.timestamp) || Date.parse(c.created_at)) === norm.timestamp
+          && hasSameTokenTriplet(norm, c) && areSessionModelsRoughlyCompat(norm, c);
+      }
+      return hasSameTokenTriplet(norm, c) && areSessionModelsRoughlyCompat(norm, c);
+    };
+    for (const norm of normalizedInput) {
+      if (!isFallbackOrTranscriptId(norm.callId) && norm.mergedFallbackKey) {
+        const sp = rawRowScopeFor(norm);
+        const curRow = rawRowsByKey.get(sp + norm.mergedFallbackKey);
+        if (!curRow || matchesRawRow(norm, curRow)) {
+          claimedFallbackKeys.add(sp + norm.mergedFallbackKey);
         }
+      }
+    }
+    const hasDistinctGeneratorRow = (a, b) => a?.generatorRowIndex != null && b?.generatorRowIndex != null && a.generatorRowIndex !== b.generatorRowIndex;
+    for (const norm of normalizedInput) {
+      if (isFallbackOrTranscriptId(norm.callId) || !norm.mergedFallbackKey || !norm.timestamp || norm.dateIsProvisional) continue;
+      const baseKey = norm.mergedFallbackKey.replace(/@\d+$/, '');
+      const scopePrefix = `${String(norm.cascadeId || cascadeId || '').toLowerCase()}|${norm.agentRole || 'main'}|${norm.source || 'desktop'}|`;
+      const numKey = scopePrefix + baseKey;
+      if (!numbered.has(numKey)) continue;
+      const curRow = rawRowsByKey.get(scopePrefix + norm.mergedFallbackKey);
+      const matchesRow = c => !hasDistinctGeneratorRow(norm, c) && !c.dateIsProvisional && (c.source || 'desktop') === (norm.source || 'desktop')
+        && (Number(c.timestamp) || Date.parse(c.created_at)) === norm.timestamp
+        && hasSameTokenTriplet(norm, c) && areSessionModelsRoughlyCompat(norm, c);
+      if (curRow && matchesRow(curRow)) continue;
+      const cands = [rawRowsByKey.get(scopePrefix + baseKey), ...(numbered.get(numKey) || [])]
+        .filter((c, idx, arr) => c && arr.indexOf(c) === idx && matchesRow(c) && !claimedFallbackKeys.has(scopePrefix + c.callId));
+      if (cands.length === 1) {
+        claimedFallbackKeys.delete(scopePrefix + norm.mergedFallbackKey);
+        norm.mergedFallbackKey = cands[0].callId;
+        claimedFallbackKeys.add(scopePrefix + norm.mergedFallbackKey);
+      }
+    }
+    for (const norm of normalizedInput) {
+      // A live snapshot without an occurrence suffix can mirror a numbered log entry.
+      const normNumKey = `${String(norm.cascadeId || cascadeId || '').toLowerCase()}|${norm.agentRole || 'main'}|${norm.source || 'desktop'}|${norm.callId}`;
+      if (norm.timestamp && !norm.dateIsProvisional && numbered.has(normNumKey)) {
+        const matches = numbered.get(normNumKey).filter(c => !hasDistinctGeneratorRow(norm, c) && !c.dateIsProvisional &&
+          (c.source || 'desktop') === (norm.source || 'desktop') &&
+          (Number(c.timestamp) || Date.parse(c.created_at)) === norm.timestamp && hasSameTokenTriplet(norm, c));
+        if (matches.length === 1) norm.callId = matches[0].callId;
+      }
+      const scopeBaseKey = `${String(norm.cascadeId || cascadeId || '').toLowerCase()}|${norm.agentRole || 'main'}|${norm.source || 'desktop'}|${norm.callId}`;
+      const keys = retries.get(scopeBaseKey) || [];
+      const key = keys.find(k => {
+        const prev = dedupMap.get(k);
+        if (!isFallbackOrTranscriptId(norm.callId)) return true;
+        if (hasDistinctGeneratorRow(prev, norm)) return false;
+        if (prev.status !== 'final' || norm.status !== 'final'
+            || !prev.totalTokens || !norm.totalTokens) return true;
+        const pRev = parseRevNum(prev.sourceRevision);
+        const nRev = parseRevNum(norm.sourceRevision);
+        if (pRev !== null && nRev !== null && pRev !== nRev) return true;
+        const sameInput = ['inputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'cacheWrite1hTokens']
+          .every(field => (prev[field] || 0) === (norm[field] || 0));
+        const sameOutput = (prev.outputTokens || 0) === (norm.outputTokens || 0);
+        return sameInput && sameOutput && (!prev.timestamp || !norm.timestamp || prev.dateIsProvisional || norm.dateIsProvisional
+          || Math.floor(prev.timestamp / 1000) === Math.floor(norm.timestamp / 1000));
+      });
+      if (key) {
+        const prev = dedupMap.get(key);
+        dedupMap.set(key, mergeSessionCallsLossless(prev, norm, prev.callId));
+      } else {
+        const suffix = keys.length ? '#dup' + (keys.length + 1) : '';
+        keys.push(scopeBaseKey + suffix);
+        retries.set(scopeBaseKey, keys);
+        const entry = { ...norm, callId: norm.callId + suffix };
+        if (legacyFinalObjects.has(norm)) legacyFinalObjects.add(entry);
+        dedupMap.set(scopeBaseKey + suffix, entry);
       }
     }
 
@@ -11280,22 +11436,129 @@
     const level1Calls = Array.from(dedupMap.values());
     const byStepBucket = new Map();
     const noStepCalls = [];
-    for (const c of level1Calls) {
-      if (c.stepIndex === null || c.stepIndex === undefined) {
-        noStepCalls.push(c);
-        continue;
-      }
-      const bKey = `${String(c.cascadeId || cascadeId || '').toLowerCase()}|${c.agentRole || 'main'}|${c.stepIndex}`;
-      let list = byStepBucket.get(bKey);
-      if (!list) { list = []; byStepBucket.set(bKey, list); }
-      list.push(c);
-    }
-
     const isCrossIdTimestampCompatible = (a, b) => {
       if (a.dateIsProvisional || b.dateIsProvisional || !a.timestamp || !b.timestamp) return true;
       const maxDurMs = Math.max(180000, ((Math.max(a.durationSec || 0, b.durationSec || 0)) + 60) * 1000);
       return Math.abs(a.timestamp - b.timestamp) <= maxDurMs;
     };
+    // Only an explicit response spanning these exact steps or sharing responseId can link a different-step fallback.
+    const scope = c => String(c.cascadeId || cascadeId || '').toLowerCase() + '|' + (c.agentRole || 'main') + '|' + (c.source || 'desktop') + '|';
+    const isNonFailedEmptyOrStream = x => x.status === 'streaming' || (!x.totalTokens && !isFailedOrCanceledCall(x));
+    const multiStep = new Map();
+    const realByResponseId = new Map();
+    const fallbackAnchorsByResponseId = new Map();
+    for (const c of level1Calls) {
+      if (isFallbackOrTranscriptId(c.callId)) {
+        if (c.stepIndex != null && c.responseId && !isFallbackOrTranscriptId(c.responseId)) {
+          const fKey = scope(c) + c.responseId;
+          let fList = fallbackAnchorsByResponseId.get(fKey);
+          if (!fList) { fList = []; fallbackAnchorsByResponseId.set(fKey, fList); }
+          fList.push(c);
+        }
+        continue;
+      }
+      const idKeys = new Set([c.callId]);
+      if (c.responseId && !isFallbackOrTranscriptId(c.responseId)) idKeys.add(c.responseId);
+      for (const idK of idKeys) {
+        const rKey = scope(c) + idK;
+        let rList = realByResponseId.get(rKey);
+        if (!rList) { rList = []; realByResponseId.set(rKey, rList); }
+        rList.push(c);
+      }
+      if (!c.stepIndices) continue;
+      for (const step of c.stepIndices) {
+        const key = scope(c) + step;
+        let list = multiStep.get(key);
+        if (!list) { list = []; multiStep.set(key, list); }
+        list.push(c);
+      }
+    }
+    const findLinkedRealByResponseId = (c) => {
+      if (!c.responseId || isFallbackOrTranscriptId(c.responseId)) return null;
+      const respCands = (realByResponseId.get(scope(c) + c.responseId) || []).filter(r => {
+        const cRev = parseRevNum(c.sourceRevision);
+        const rRev = parseRevNum(r.sourceRevision);
+        const hasDistinctRev = cRev !== null && rRev !== null && cRev !== rRev;
+        return r.stepIndex != null
+          && areSessionModelsRoughlyCompat(c, r)
+          && isCrossIdTimestampCompatible(c, r)
+          && (hasDistinctRev || hasSameTokenTriplet(c, r) || isNonFailedEmptyOrStream(c) || isNonFailedEmptyOrStream(r));
+      });
+      if (respCands.length === 1) return respCands[0];
+      if (respCands.length > 1) {
+        const exact = respCands.filter(r => hasSameTokenTriplet(c, r));
+        if (exact.length === 1) return exact[0];
+      }
+      return null;
+    };
+    const fallbackHostStep = new Map();
+    for (const [fKey, fList] of fallbackAnchorsByResponseId.entries()) {
+      const unlinked = realByResponseId.has(fKey)
+        ? fList.filter(c => !findLinkedRealByResponseId(c))
+        : fList;
+      if (unlinked.length < 2) continue;
+      unlinked.sort((a, b) => (a.stepIndex ?? Number.MAX_SAFE_INTEGER) - (b.stepIndex ?? Number.MAX_SAFE_INTEGER) || String(a.callId).localeCompare(String(b.callId)));
+      for (let idx = 1; idx < unlinked.length; idx++) {
+        const c = unlinked[idx];
+        const cRev = parseRevNum(c.sourceRevision);
+        for (let prevIdx = 0; prevIdx < idx; prevIdx++) {
+          const anchor = unlinked[prevIdx];
+          if (anchor.stepIndex == null) continue;
+          const aRev = parseRevNum(anchor.sourceRevision);
+          const hasDistinctRev = cRev !== null && aRev !== null && cRev !== aRev;
+          if (areSessionModelsRoughlyCompat(c, anchor)
+              && isCrossIdTimestampCompatible(c, anchor)
+              && (hasDistinctRev || hasSameTokenTriplet(c, anchor) || isNonFailedEmptyOrStream(c) || isNonFailedEmptyOrStream(anchor))) {
+            fallbackHostStep.set(c, fallbackHostStep.get(anchor) ?? anchor.stepIndex);
+            break;
+          }
+        }
+      }
+    }
+    for (const c of level1Calls) {
+      if (c.stepIndex === null || c.stepIndex === undefined) {
+        noStepCalls.push(c);
+        continue;
+      }
+      let groupStep = c.stepIndex;
+      if (isFallbackOrTranscriptId(c.callId)) {
+        let linkedReal = null;
+        if (c.responseId && !isFallbackOrTranscriptId(c.responseId)) {
+          linkedReal = findLinkedRealByResponseId(c);
+          if (!linkedReal && fallbackHostStep.has(c)) {
+            groupStep = fallbackHostStep.get(c);
+          }
+        }
+        if (!linkedReal) {
+          const stepCands = (multiStep.get(scope(c) + c.stepIndex) || []).filter(r =>
+            (!r.mergedFallbackKey || r.mergedFallbackKey === c.callId)
+            && hasSameTokenTriplet(c, r)
+            && areSessionModelsRoughlyCompat(c, r)
+            && isCrossIdTimestampCompatible(c, r)
+          );
+          const pinned = stepCands.filter(r => r.mergedFallbackKey === c.callId);
+          if (pinned.length === 1) {
+            linkedReal = pinned[0];
+          } else if (stepCands.length === 1) {
+            linkedReal = stepCands[0];
+          } else if (stepCands.length > 1) {
+            const dated = (!c.dateIsProvisional && c.timestamp)
+              ? stepCands.filter(r => !r.dateIsProvisional && r.timestamp === c.timestamp)
+              : [];
+            if (dated.length === 1) {
+              linkedReal = dated[0];
+            } else if (new Set(stepCands.map(r => r.stepIndex)).size === 1) {
+              linkedReal = stepCands[0];
+            }
+          }
+        }
+        if (linkedReal && linkedReal.stepIndex != null) groupStep = linkedReal.stepIndex;
+      }
+      const bKey = scope(c) + groupStep;
+      let list = byStepBucket.get(bKey);
+      if (!list) { list = []; byStepBucket.set(bKey, list); }
+      list.push(c);
+    }
 
     const allCalls = [...noStepCalls];
     for (const bucketCalls of byStepBucket.values()) {
@@ -11308,51 +11571,103 @@
         const fa = isFallbackOrTranscriptId(a.callId) ? 1 : 0;
         const fb = isFallbackOrTranscriptId(b.callId) ? 1 : 0;
         if (fa !== fb) return fa - fb;
-        return (a.dateIsProvisional ? 1 : 0) - (b.dateIsProvisional ? 1 : 0);
+        const pa = a.dateIsProvisional ? 1 : 0;
+        const pb = b.dateIsProvisional ? 1 : 0;
+        if (pa !== pb) return pa - pb;
+        const sa = a.stepIndex ?? Number.MAX_SAFE_INTEGER;
+        const sb = b.stepIndex ?? Number.MAX_SAFE_INTEGER;
+        if (sa !== sb) return sa - sb;
+        return String(a.callId).localeCompare(String(b.callId));
       });
       const active = [...bucketCalls];
       const removed = new Array(active.length).fill(false);
 
-      // Pass 2A: 同 (cascadeId, role, stepIndex) + 非零 Token 三元组精确相等 + 时间不冲突 -> 同次调用 1-to-1 无损合并
+      // Pair each response with at most one step occurrence and one legacy bot mirror.
+      const paired = new Set();
       for (let i = 0; i < active.length; i++) {
         if (removed[i]) continue;
+        // Apply exact responseId matches sequentially so a streaming host upgraded by one final cannot absorb a later mismatched final.
+        let hasExactNonBot = false;
+        let hasExactBot = false;
         for (let j = i + 1; j < active.length; j++) {
-          if (removed[j]) continue;
-          const a = active[i];
+          const cur = active[i];
           const b = active[j];
-          if (!hasSameTokenTriplet(a, b)) continue;
-          if (!isCrossIdTimestampCompatible(a, b)) continue;
-          const hasFallbackOrProvisional = isFallbackOrTranscriptId(a.callId)
-            || isFallbackOrTranscriptId(b.callId)
-            || a.dateIsProvisional
-            || b.dateIsProvisional
-            || (a.timestamp && b.timestamp && Math.abs(a.timestamp - b.timestamp) <= 5000);
-          if (!hasFallbackOrProvisional) continue;
-          active[i] = mergeSessionCallsLossless(a, b);
+          if (removed[j] || !isFallbackOrTranscriptId(b.callId)
+              || !isCrossIdTimestampCompatible(cur, b) || !areSessionModelsRoughlyCompat(cur, b)) continue;
+          const exactRespMatch = Boolean(b.responseId && !isFallbackOrTranscriptId(b.responseId) && (
+            (!isFallbackOrTranscriptId(cur.callId) && (cur.callId === b.responseId || cur.responseId === b.responseId))
+            || (isFallbackOrTranscriptId(cur.callId) && cur.responseId === b.responseId)
+          ));
+          if (!exactRespMatch) continue;
+          const aRev = parseRevNum(cur.sourceRevision);
+          const bRev = parseRevNum(b.sourceRevision);
+          const hasDistinctRev = aRev !== null && bRev !== null && aRev !== bRev;
+          const isStreamOrEmpty = isNonFailedEmptyOrStream(cur) || isNonFailedEmptyOrStream(b);
+          if (!hasSameTokenTriplet(cur, b) && !(hasDistinctRev || isStreamOrEmpty)) continue;
+          const bot = b.callId.startsWith('bot-');
+          const bothNonBotResp = exactRespMatch && !bot && !cur.callId.startsWith('bot-');
+          if (!bothNonBotResp && isFallbackOrTranscriptId(cur.callId) && cur.callId.startsWith('bot-') === bot) continue;
+          const sameStepMatch = cur.stepIndex == null || b.stepIndex == null || cur.stepIndex === b.stepIndex;
+          if (bot) hasExactBot = true;
+          else if (sameStepMatch) hasExactNonBot = true;
+          active[i] = mergeSessionCallsLossless(cur, b);
+          if (!isFallbackOrTranscriptId(active[i].callId) && !bot && sameStepMatch && !active[i].mergedFallbackKey) {
+            active[i].mergedFallbackKey = b.callId;
+          }
           removed[j] = true;
+          paired.add(i);
+        }
+        const candidates = new Map();
+        const a = active[i];
+        for (let j = i + 1; j < active.length; j++) {
+          const b = active[j];
+          if (removed[j] || !isFallbackOrTranscriptId(b.callId) || hasDistinctGeneratorRow(a, b)
+              || !isCrossIdTimestampCompatible(a, b) || !areSessionModelsRoughlyCompat(a, b)) continue;
+          if (!hasSameTokenTriplet(a, b)) continue;
+          const bot = b.callId.startsWith('bot-');
+          if ((bot && hasExactBot) || (!bot && hasExactNonBot)) continue;
+          if (isFallbackOrTranscriptId(a.callId) && a.callId.startsWith('bot-') === bot) continue;
+          if (!bot && a.mergedFallbackKey && a.mergedFallbackKey !== b.callId) continue;
+          const gap = a.timestamp && b.timestamp ? Math.abs(a.timestamp - b.timestamp) : Infinity;
+          const best = candidates.get(bot);
+          if (!best || gap < best.gap || (gap === best.gap && b.callId < active[best.j].callId)) {
+            candidates.set(bot, { j, gap });
+          }
+        }
+        for (const cand of candidates.values()) {
+          const j = cand.j;
+          if (removed[j]) continue;
+          active[i] = mergeSessionCallsLossless(active[i], active[j]);
+          if (!isFallbackOrTranscriptId(active[i].callId) && !active[j].callId.startsWith('bot-') && !active[i].mergedFallbackKey) {
+            active[i].mergedFallbackKey = active[j].callId;
+          }
+          removed[j] = true;
+          paired.add(i);
         }
       }
 
-      // Pass 2B: 单条 transcript fallback 快照 -> 单条真实 RPC 更新（如 Step 7.2 中同 step 仅有一对流式->完成升级）
-      const remIndices = [];
-      for (let i = 0; i < active.length; i++) {
-        if (!removed[i]) remIndices.push(i);
-      }
-      if (remIndices.length === 2) {
-        const idxA = remIndices[0];
-        const idxB = remIndices[1];
-        const reals = remIndices.filter(idx => !isFallbackOrTranscriptId(active[idx].callId));
-        const fallbacks = remIndices.filter(idx => isFallbackOrTranscriptId(active[idx].callId) && !isMultiOccId(active[idx].callId));
-        if (reals.length === 1 && fallbacks.length === 1) {
-          const rObj = active[reals[0]];
-          const fObj = active[fallbacks[0]];
-          const tsClose = !rObj.timestamp || !fObj.timestamp || Math.abs(rObj.timestamp - fObj.timestamp) <= 15000;
-          const notLargerFallback = (fObj.totalTokens || 0) <= (rObj.totalTokens || 0);
-          if (tsClose && notLargerFallback && areSessionModelsRoughlyCompat(fObj, rObj)) {
-            active[reals[0]] = mergeSessionCallsLossless(fObj, rObj, rObj.callId);
-            removed[fallbacks[0]] = true;
-          }
-        }
+      // Match a growing stream only when both sides have a unique compatible partner.
+      const remaining = active.filter((_, i) => !removed[i]);
+      const real = remaining.filter(c => !isFallbackOrTranscriptId(c.callId));
+      const snapshots = remaining.filter(c => isFallbackOrTranscriptId(c.callId) && isNonFailedEmptyOrStream(c));
+      const compatible = (r, f) => {
+        if (hasDistinctGeneratorRow(r, f)) return false;
+        if (r.mergedFallbackKey && r.mergedFallbackKey !== f.callId) return false;
+        if (r.status !== 'final' || isFailedOrCanceledCall(r) || !areSessionModelsRoughlyCompat(f, r) || (f.totalTokens || 0) > (r.totalTokens || 0)) return false;
+        if (r.timestamp && f.timestamp && Math.abs(r.timestamp - f.timestamp) > 15000) return false;
+        if (remaining.length === 2) return true;
+        return r.timestamp && f.timestamp && !r.dateIsProvisional && !f.dateIsProvisional && f.status === 'streaming'
+          && ['inputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'cacheWrite1hTokens']
+            .every(k => (r[k] || 0) === (f[k] || 0));
+      };
+      for (const f of snapshots) {
+        const matches = real.filter(r => compatible(r, f));
+        if (matches.length !== 1 || snapshots.filter(s => compatible(matches[0], s)).length !== 1) continue;
+        const r = matches[0], i = active.indexOf(r);
+        if (paired.has(i)) continue;
+        active[i] = mergeSessionCallsLossless(f, r, r.callId);
+        active[i].mergedFallbackKey = f.callId;
+        removed[active.indexOf(f)] = true;
       }
 
       for (let i = 0; i < active.length; i++) {
@@ -11375,12 +11690,13 @@
     let totalCallsAll = 0;
     let totalMainAll = 0;
     let totalSubAll = 0;
+    let totalWriteAll = 0;
     let totalInpAll = 0;
     let totalCapAll = 0;
     let totalOutAll = 0;
     let totalTokAll = 0;
-    const mainOnlyTotals = { callCount: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, totalTokens: 0 };
-    const subOnlyTotals = { callCount: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, totalTokens: 0 };
+    const mainOnlyTotals = { callCount: 0, inputTokens: 0, cacheWriteTokens: 0, cacheReadTokens: 0, outputTokens: 0, totalTokens: 0 };
+    const subOnlyTotals = { callCount: 0, inputTokens: 0, cacheWriteTokens: 0, cacheReadTokens: 0, outputTokens: 0, totalTokens: 0 };
 
     for (const c of allCalls) {
       const mBucket = resolveModelUsageBucket(c, cascadeConfigs, availableModels);
@@ -11433,13 +11749,15 @@
       }
 
       const inp = Number(c.inputTokens || 0);
+      const cw = Number(c.cacheWriteTokens || 0);
       const cap = Number(c.cacheReadTokens || 0);
       const outp = Number(c.outputTokens || 0);
-      const tot = Number(c.totalTokens ?? (inp + cap + outp));
+      const tot = Number(c.totalTokens ?? (inp + cw + cap + outp));
       const isSub = c.agentRole === 'subagent';
 
       totalCallsAll++;
       totalInpAll += inp;
+      totalWriteAll += cw;
       totalCapAll += cap;
       totalOutAll += outp;
       totalTokAll += tot;
@@ -11447,6 +11765,7 @@
         totalSubAll++;
         subOnlyTotals.callCount++;
         subOnlyTotals.inputTokens += inp;
+        subOnlyTotals.cacheWriteTokens += cw;
         subOnlyTotals.cacheReadTokens += cap;
         subOnlyTotals.outputTokens += outp;
         subOnlyTotals.totalTokens += tot;
@@ -11454,6 +11773,7 @@
         totalMainAll++;
         mainOnlyTotals.callCount++;
         mainOnlyTotals.inputTokens += inp;
+        mainOnlyTotals.cacheWriteTokens += cw;
         mainOnlyTotals.cacheReadTokens += cap;
         mainOnlyTotals.outputTokens += outp;
         mainOnlyTotals.totalTokens += tot;
@@ -11471,6 +11791,7 @@
           mainCallCount: 0,
           subagentCallCount: 0,
           inputTokens: 0,
+          cacheWriteTokens: 0,
           cacheReadTokens: 0,
           outputTokens: 0,
           totalTokens: 0,
@@ -11482,6 +11803,7 @@
       if (isSub) acc.subagentCallCount++;
       else acc.mainCallCount++;
       acc.inputTokens += inp;
+      acc.cacheWriteTokens += cw;
       acc.cacheReadTokens += cap;
       acc.outputTokens += outp;
       acc.totalTokens += tot;
@@ -11493,6 +11815,7 @@
           variantLabel: attrVarLabel,
           callCount: 0,
           inputTokens: 0,
+          cacheWriteTokens: 0,
           cacheReadTokens: 0,
           outputTokens: 0,
           totalTokens: 0
@@ -11501,6 +11824,7 @@
       }
       vAcc.callCount++;
       vAcc.inputTokens += inp;
+      vAcc.cacheWriteTokens += cw;
       vAcc.cacheReadTokens += cap;
       vAcc.outputTokens += outp;
       vAcc.totalTokens += tot;
@@ -11517,6 +11841,7 @@
         mainCallCount: m.mainCallCount,
         subagentCallCount: m.subagentCallCount,
         inputTokens: m.inputTokens,
+        cacheWriteTokens: m.cacheWriteTokens,
         cacheReadTokens: m.cacheReadTokens,
         outputTokens: m.outputTokens,
         totalTokens: m.totalTokens,
@@ -11538,11 +11863,11 @@
     let maxJumpDeltaTokens = null;
     for (const c of allCalls) {
       if (c.agentRole === 'subagent') {
-        c.contextWindowTokens = c.hasInputCacheFields ? ((c.inputTokens || 0) + (c.cacheReadTokens || 0)) : null;
+        c.contextWindowTokens = c.hasInputCacheFields ? ((c.inputTokens || 0) + (c.cacheWriteTokens || 0) + (c.cacheReadTokens || 0)) : null;
         c.deltaFromPrevStep = null;
         continue;
       }
-      const ctxTok = c.hasInputCacheFields ? ((c.inputTokens || 0) + (c.cacheReadTokens || 0)) : null;
+      const ctxTok = c.hasInputCacheFields ? ((c.inputTokens || 0) + (c.cacheWriteTokens || 0) + (c.cacheReadTokens || 0)) : null;
       c.contextWindowTokens = ctxTok;
       if (ctxTok !== null) {
         if (initialContextTokens === null) initialContextTokens = ctxTok;
@@ -11842,6 +12167,7 @@
       callCount: 0,
       stepIndices: new Set(),
       inputTokens: 0,
+      cacheWriteTokens: 0,
       cacheReadTokens: 0,
       outputTokens: 0,
       totalTokens: 0,
@@ -11856,7 +12182,7 @@
       modelStatsMap: new Map()
     });
     const finalizeAgentStats = (acc) => {
-      const inp = Number(acc.inputTokens || 0);
+      const inp = Number(acc.inputTokens || 0) + acc.cacheWriteTokens;
       const cap = Number(acc.cacheReadTokens || 0);
       const outp = Number(acc.outputTokens || 0);
       const tok = Math.max(1, inp + cap + outp);
@@ -11898,17 +12224,16 @@
         acc.callCount++;
         if (c.stepIndex != null) acc.stepIndices.add(Number(c.stepIndex));
         acc.inputTokens += Number(c.inputTokens || 0);
+        acc.cacheWriteTokens += Number(c.cacheWriteTokens || 0);
         acc.cacheReadTokens += Number(c.cacheReadTokens || 0);
         acc.outputTokens += Number(c.outputTokens || 0);
         acc.totalTokens += Number(c.totalTokens || 0);
         acc.streamingSec += Number(c.streamingSec || 0);
         const dur = Number(c.durationSec ?? ((Number(c.ttftSec) || 0) + (Number(c.streamingSec) || 0)));
         if (Number.isFinite(dur) && dur > 0) acc.totalDurationSec += dur;
-        if (Number.isFinite(Number(c.costUSD))) {
-          acc.costUSD += Number(c.costUSD);
-        } else {
-          const calcCost = calculateRequestApiCost(c);
-          if (calcCost?.isPriced && Number.isFinite(Number(calcCost.costUSD))) acc.costUSD += Number(calcCost.costUSD);
+        if (!isFailedOrCanceledCall(c)) {
+          const priced = calculateRequestApiCost(c);
+          if (priced?.isPriced) acc.costUSD += Number(priced.costUSD || 0);
         }
         const tsNum = Number(c.timestamp || 0);
         const ctxTok = Number(c.contextWindowTokens ?? ((Number(c.inputTokens) || 0) + (Number(c.cacheReadTokens) || 0)));
@@ -11924,11 +12249,12 @@
           acc.modelsSet.add(mName);
           let ms = acc.modelStatsMap.get(mName);
           if (!ms) {
-            ms = { modelLabel: mName, callCount: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, totalTokens: 0, streamingSec: 0 };
+            ms = { modelLabel: mName, callCount: 0, inputTokens: 0, cacheWriteTokens: 0, cacheReadTokens: 0, outputTokens: 0, totalTokens: 0, streamingSec: 0 };
             acc.modelStatsMap.set(mName, ms);
           }
           ms.callCount++;
           ms.inputTokens += Number(c.inputTokens || 0);
+          ms.cacheWriteTokens += Number(c.cacheWriteTokens || 0);
           ms.cacheReadTokens += Number(c.cacheReadTokens || 0);
           ms.outputTokens += Number(c.outputTokens || 0);
           ms.totalTokens += Number(c.totalTokens || 0);
@@ -12086,12 +12412,14 @@
 
     let modelBreakdownSumTokens = 0;
     let modelBreakdownSumCalls = 0;
+    let modelBreakdownSumWrite = 0;
     let modelBreakdownSumInput = 0;
     let modelBreakdownSumCache = 0;
     let modelBreakdownSumOutput = 0;
     for (const m of modelBreakdown) {
       modelBreakdownSumTokens += m.totalTokens;
       modelBreakdownSumCalls += m.callCount;
+      modelBreakdownSumWrite += m.cacheWriteTokens;
       modelBreakdownSumInput += m.inputTokens;
       modelBreakdownSumCache += m.cacheReadTokens;
       modelBreakdownSumOutput += m.outputTokens;
@@ -12102,13 +12430,14 @@
     ];
     let placedCallsSumTokens = 0;
     for (const c of placedCalls) {
-      placedCallsSumTokens += Number(c.totalTokens ?? ((c.inputTokens || 0) + (c.cacheReadTokens || 0) + (c.outputTokens || 0)));
+      placedCallsSumTokens += Number(c.totalTokens ?? ((c.inputTokens || 0) + (c.cacheWriteTokens || 0) + (c.cacheReadTokens || 0) + (c.outputTokens || 0)));
     }
     const sessionTokenTotals = {
       callCount: totalCallsAll,
       mainCallCount: totalMainAll,
       subagentCallCount: totalSubAll,
       inputTokens: totalInpAll,
+      cacheWriteTokens: totalWriteAll,
       cacheReadTokens: totalCapAll,
       outputTokens: totalOutAll,
       totalTokens: totalTokAll,
@@ -12122,6 +12451,8 @@
         modelBreakdownSumTokens === totalTokAll &&
         modelBreakdownSumCalls === totalCallsAll &&
         modelBreakdownSumInput === totalInpAll &&
+        modelBreakdownSumWrite === totalWriteAll &&
+        totalInpAll + totalWriteAll + totalCapAll + totalOutAll === totalTokAll &&
         modelBreakdownSumCache === totalCapAll &&
         modelBreakdownSumOutput === totalOutAll &&
         placedCalls.length === totalCallsAll &&

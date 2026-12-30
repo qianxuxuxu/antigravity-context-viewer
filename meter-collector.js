@@ -1661,9 +1661,46 @@ function normalizeLedgerKey(filePath) {
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
+const SOURCE_SCOPED_LEDGER_KEY_RE = /^src:(desktop|cli)::(.+)$/;
+
+function unwrapSourceScopedLedgerKey(key) {
+  const s = String(key || '');
+  const m = SOURCE_SCOPED_LEDGER_KEY_RE.exec(s);
+  return m ? { source: m[1], rawCallId: m[2] } : { source: null, rawCallId: s };
+}
+
+function makeSourceScopedLedgerKey(source, rawCallId) {
+  const src = source === 'cli' ? 'cli' : 'desktop';
+  return `src:${src}::${unwrapSourceScopedLedgerKey(rawCallId).rawCallId}`;
+}
+
+function findLedgerKeyForSource(callsMap, rawId, source) {
+  if (!callsMap || !rawId) return null;
+  const src = source === 'cli' ? 'cli' : 'desktop';
+  const raw = unwrapSourceScopedLedgerKey(rawId).rawCallId;
+  if (Object.prototype.hasOwnProperty.call(callsMap, raw) && callsMap[raw] && (callsMap[raw].source || 'desktop') === src) {
+    return raw;
+  }
+  const scoped = makeSourceScopedLedgerKey(src, raw);
+  if (Object.prototype.hasOwnProperty.call(callsMap, scoped) && callsMap[scoped]) {
+    return scoped;
+  }
+  return null;
+}
+
+function resolveLedgerStorageKey(callsMap, rawId, source) {
+  const existing = findLedgerKeyForSource(callsMap, rawId, source);
+  if (existing) return existing;
+  const raw = unwrapSourceScopedLedgerKey(rawId).rawCallId;
+  if (!callsMap || !Object.prototype.hasOwnProperty.call(callsMap, raw) || !callsMap[raw]) {
+    return raw;
+  }
+  return makeSourceScopedLedgerKey(source, raw);
+}
+
 function isSyntheticCall(callId, call = {}) {
   if (!callId) return false;
-  const sId = String(callId).toLowerCase();
+  const sId = unwrapSourceScopedLedgerKey(callId).rawCallId.toLowerCase();
   const cId = String(call?.cascadeId || '').toLowerCase();
   return sId.startsWith('test_') ||
     sId.startsWith('fixture_') ||
@@ -1966,11 +2003,13 @@ function pruneExcessSpeedSamples(draftCalls, limit = MAX_SPEED_SAMPLES_PER_MODEL
 }
 
 function parseStepFallbackKey(callId, cascadeId) {
-  if (typeof callId !== 'string' || !callId.includes('#')) return null;
-  const hashIdx = callId.lastIndexOf('#');
+  if (typeof callId !== 'string') return null;
+  const unwrapped = unwrapSourceScopedLedgerKey(callId).rawCallId;
+  if (!unwrapped.includes('#')) return null;
+  const hashIdx = unwrapped.lastIndexOf('#');
   if (hashIdx <= 0) return null;
-  const idPart = callId.slice(0, hashIdx);
-  const stepPart = callId.slice(hashIdx + 1);
+  const idPart = unwrapped.slice(0, hashIdx);
+  const stepPart = unwrapped.slice(hashIdx + 1);
   const m = stepPart.match(/^(\d+)(?:@(.+))?$/);
   if (!m) return null;
   if (cascadeId && idPart.toLowerCase() !== String(cascadeId).toLowerCase()) return null;
@@ -2033,6 +2072,9 @@ function normalizeTranscriptEventStatus(rawStatus) {
   }
   if (s === 'FAILED' || s === 'ERROR' || s.endsWith('_FAILED') || s.endsWith('_ERROR')) {
     return { status: 'failed', outcomeStatus: 'failed' };
+  }
+  if (['DONE', 'COMPLETED', 'SUCCESS', 'SUCCEEDED'].includes(s) || s.endsWith('_DONE')) {
+    return { status: 'final', outcomeStatus: 'success' };
   }
   return { status: 'final', outcomeStatus: null };
 }
@@ -2195,7 +2237,7 @@ function shouldAdoptSameRankAuthDate(baseEntry, incomingEntry, baseDateInfo, inc
   if (!baseDateInfo.date) return true;
   if (forceIncomingDate) return true;
   if (baseEntry.status !== 'final' && incomingEntry.status === 'final' && usageCmp >= 0 && revCmp >= 0) return true;
-  if (revCmp > 0 && usageCmp >= 0) return true;
+  if (revCmp > 0 && (usageCmp >= 0 || (extractSourceRevision(baseEntry) !== null && extractSourceRevision(incomingEntry) !== null))) return true;
   if (usageCmp > 0 && revCmp >= 0) return true;
   return false;
 }
@@ -2223,15 +2265,102 @@ function isTerminalCallStatus(s) {
   return s === 'final' || s === 'canceled' || s === 'failed';
 }
 
+function ledgerUsageKey(u) {
+  return [u.inp, u.cw, u.cw5m, u.cw1h, u.cap, u.out].join(':');
+}
+
+// A successful terminal response survives delayed streaming/error snapshots.
+// Only a newer explicit revision can correct a confirmed terminal outcome.
+function staleCallState(base, next) {
+  if (!isTerminalCallStatus(base.status)) return false;
+  if (next.status === 'streaming') return true;
+  const baseRev = extractSourceRevision(base);
+  const nextRev = extractSourceRevision(next);
+  const rev = compareSourceRevision(nextRev, baseRev);
+  if (rev < 0 && isTerminalCallStatus(next.status) && (nextRev != null || isFailedOrCanceledCall(base) !== isFailedOrCanceledCall(next))) return true;
+  if (rev <= 0 && isFailedOrCanceledCall(base) && next.status === 'final' && !isFailedOrCanceledCall(next) && !next.outcomeStatus) return true;
+  return rev <= 0 && base.status === 'final' && !isFailedOrCanceledCall(base)
+    && isFailedOrCanceledCall(next) && base.outcomeStatus === 'success';
+}
+
+const relationFields = ['parentCascadeId', 'rootCascadeId', 'subagentType', 'subagentRole', 'agentRole', 'mergedFallbackKey'];
+const dbRefreshableRelFields = new Set(['parentCascadeId', 'rootCascadeId', 'subagentType', 'subagentRole']);
+function parseDbMetaSigParts(sigStr) {
+  if (!sigStr || typeof sigStr !== 'string') return null;
+  const idx = sigStr.indexOf(':');
+  if (idx !== 8) return null;
+  const pathHash = sigStr.slice(0, 8);
+  const rawSig = sigStr.slice(9);
+  if (!/^[0-9a-f]{8}$/i.test(pathHash) || !rawSig) return null;
+  return { pathHash: pathHash.toLowerCase(), rawSig };
+}
+
+function mergeDbMetaSigsMap(baseObj, incomingObj, incomingSigStr, preferIncoming = false) {
+  const out = {};
+  const addObj = (obj, overwrite) => {
+    if (!obj || typeof obj !== 'object') return;
+    for (const [k, v] of Object.entries(obj)) {
+      if (!/^[0-9a-f]{8}$/i.test(k) || !v) continue;
+      const kl = k.toLowerCase();
+      if (overwrite || !out[kl]) out[kl] = String(v);
+    }
+  };
+  addObj(baseObj, true);
+  addObj(incomingObj, preferIncoming);
+  const parts = parseDbMetaSigParts(incomingSigStr);
+  if (parts && (preferIncoming || !out[parts.pathHash])) {
+    out[parts.pathHash] = parts.rawSig;
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+function formatDbMetaSigsKey(sigsObj) {
+  if (!sigsObj || typeof sigsObj !== 'object') return '';
+  return Object.keys(sigsObj).sort().map(k => `${k}:${sigsObj[k]}`).join(',');
+}
+
+function addsRelation(base, incoming) {
+  if (incoming._fallbackKeyAligned && incoming.mergedFallbackKey && incoming.mergedFallbackKey !== base.mergedFallbackKey) return true;
+  if (incoming._dbRefreshed) {
+    for (const k of dbRefreshableRelFields) {
+      if (incoming[k] && incoming[k] !== base[k]) return true;
+    }
+    if (Array.isArray(incoming._dbClearFields) && incoming._dbClearFields.some(k => base[k] != null && base[k] !== '')) return true;
+    if (incoming.dbMetaSig && incoming.dbMetaSig !== base.dbMetaSig) return true;
+    if (incoming.model && incoming.model !== base.model && !/^model_/i.test(incoming.model)) return true;
+    if (incoming.modelExactId && incoming.modelExactId !== base.modelExactId) return true;
+    if (incoming.modelLabel && incoming.modelLabel !== base.modelLabel) return true;
+    if (incoming.responseId && incoming.responseId !== base.responseId) return true;
+    if (incoming.ttftSec != null && incoming.ttftSec !== base.ttftSec) return true;
+    if (incoming.streamingSec != null && incoming.streamingSec !== base.streamingSec) return true;
+    if (incoming.durationSec != null && incoming.durationSec !== base.durationSec) return true;
+    if (incoming.tps != null && incoming.tps !== base.tps) return true;
+    if (incoming.streamingTps != null && incoming.streamingTps !== base.streamingTps) return true;
+  }
+  if (incoming.dbMetaSigs && formatDbMetaSigsKey(mergeDbMetaSigsMap(base.dbMetaSigs, incoming.dbMetaSigs, base.dbMetaSig, false)) !== formatDbMetaSigsKey(mergeDbMetaSigsMap(base.dbMetaSigs, null, base.dbMetaSig, false))) {
+    return true;
+  }
+  return (incoming.stepIndices?.length > 1 && !base.stepIndices?.length) || relationFields.some(k => !base[k] && incoming[k]) ||
+    (incoming.agentRole === 'subagent' && base.agentRole !== 'subagent' && incoming.parentCascadeId);
+}
+
 function mergeSameCallRecords(baseEntry, incomingEntry, canonicalKey, explicitStep = null, preferIncomingModel = false, preferIncomingDate = false) {
   const uBase = getCallTokenBreakdown(baseEntry);
   const uInc = getCallTokenBreakdown(incomingEntry);
   const baseRev = extractSourceRevision(baseEntry);
   const incRev = extractSourceRevision(incomingEntry);
+  const hasExplicitRevPair = baseRev !== null && incRev !== null;
   const usageCmp = compareCallUsage(uInc, uBase);
   const revCmp = compareSourceRevision(incRev, baseRev);
-  const incomingIsStaleStatus = isTerminalCallStatus(baseEntry.status) && Boolean(incomingEntry.status) && !isTerminalCallStatus(incomingEntry.status);
-  const takeIncUsage = !incomingIsStaleStatus && (usageCmp > 0 || (usageCmp === 0 && revCmp > 0));
+  const incomingIsStaleStatus = staleCallState(baseEntry, incomingEntry);
+  const recovered = incomingEntry.status === 'final' && !isFailedOrCanceledCall(incomingEntry)
+    && (baseEntry.status === 'streaming' || isFailedOrCanceledCall(baseEntry))
+    && !(hasExplicitRevPair && revCmp < 0);
+  const dbRefreshed = Boolean(incomingEntry._dbRefreshed);
+  const takeIncUsage = !incomingIsStaleStatus && (
+    (hasExplicitRevPair && revCmp > 0)
+    || (hasExplicitRevPair && revCmp < 0 ? false : (recovered || usageCmp > 0 || (usageCmp === 0 && revCmp > 0)))
+  );
 
   const inp = takeIncUsage ? uInc.inp : uBase.inp;
   const cw = takeIncUsage ? uInc.cw : uBase.cw;
@@ -2239,15 +2368,19 @@ function mergeSameCallRecords(baseEntry, incomingEntry, canonicalKey, explicitSt
   const cw1h = takeIncUsage ? uInc.cw1h : uBase.cw1h;
   const cap = takeIncUsage ? uInc.cap : uBase.cap;
   const out = takeIncUsage ? uInc.out : uBase.out;
-  const rawMergedThink = takeIncUsage ? (uInc.out < uBase.out ? Math.min(uInc.out, uInc.think) : Math.max(uBase.think, uInc.think)) : uBase.think;
+  const rawMergedThink = takeIncUsage
+    ? ((hasExplicitRevPair && revCmp > 0) || uInc.out < uBase.out ? Math.min(uInc.out, uInc.think) : Math.max(uBase.think, uInc.think))
+    : uBase.think;
   const think = out > 0 ? Math.min(out, rawMergedThink) : rawMergedThink;
   const responseTokens = Math.max(0, out - think);
   const computedTot = inp + cw + cap + out;
   const tot = computedTot > 0 ? computedTot : (takeIncUsage ? uInc.tot : uBase.tot);
 
-  const mergedModel = preferIncomingModel && !incomingIsStaleStatus
-    ? pickRicherModel(incomingEntry.model, baseEntry.model)
-    : pickRicherModel(baseEntry.model, incomingEntry.model);
+  const mergedModel = (dbRefreshed && incomingEntry.model && !/^model_/i.test(incomingEntry.model))
+    ? incomingEntry.model
+    : (preferIncomingModel && !incomingIsStaleStatus
+      ? pickRicherModel(incomingEntry.model, baseEntry.model)
+      : pickRicherModel(baseEntry.model, incomingEntry.model));
 
   const resolvedStep = explicitStep
     ?? baseEntry.stepIndex
@@ -2286,19 +2419,24 @@ function mergeSameCallRecords(baseEntry, incomingEntry, canonicalKey, explicitSt
   const mergedRev = !incomingIsStaleStatus && revCmp >= 0 ? (incRev ?? baseRev) : baseRev;
 
   // 保护已有测速指标与精确模型元数据不被无测速的后续校准覆盖
-  const preservedExactId = incomingEntry.modelExactId || baseEntry.modelExactId;
-  const preservedLabel = incomingEntry.modelLabel || baseEntry.modelLabel;
+  const dbClearSet = (dbRefreshed && Array.isArray(incomingEntry._dbClearFields))
+    ? new Set(incomingEntry._dbClearFields)
+    : null;
+  const clearModelMeta = Boolean(dbClearSet && mergedModel !== baseEntry.model);
+  const preservedExactId = incomingEntry.modelExactId || ((clearModelMeta && dbClearSet.has('modelExactId')) ? undefined : baseEntry.modelExactId);
+  const preservedLabel = incomingEntry.modelLabel || ((dbClearSet?.has('modelLabel') && (mergedModel !== baseEntry.model || (baseEntry.modelLabel && normalizeModelId(baseEntry.modelLabel) !== normalizeModelId(mergedModel)))) ? undefined : baseEntry.modelLabel);
   const preservedEffort = incomingEntry.effort || baseEntry.effort;
   const preservedRequestedModel = preferIncomingModel && !incomingIsStaleStatus
     ? pickRicherModel(incomingEntry.requestedModel, baseEntry.requestedModel)
     : pickRicherModel(baseEntry.requestedModel, incomingEntry.requestedModel);
   const preservedRequestedRaw = baseEntry.requestedModelRaw || incomingEntry.requestedModelRaw;
-  const keepSpeed = (!hasSpeedMetrics(baseEntry) && hasSpeedMetrics(incomingEntry) && isValidSpeedSample(incomingEntry))
+  const keepSpeed = ((dbRefreshed || !hasSpeedMetrics(baseEntry)) && hasSpeedMetrics(incomingEntry) && isValidSpeedSample(incomingEntry))
     ? {
       ...(incomingEntry.ttftSec != null ? { ttftSec: incomingEntry.ttftSec } : {}),
       ...(incomingEntry.streamingSec != null ? { streamingSec: incomingEntry.streamingSec } : {}),
       ...(incomingEntry.durationSec != null ? { durationSec: incomingEntry.durationSec } : {}),
       ...(incomingEntry.tps != null ? { tps: incomingEntry.tps } : {}),
+      ...(incomingEntry.streamingTps != null ? { streamingTps: incomingEntry.streamingTps } : {}),
       ...(incomingEntry.origin ? { origin: incomingEntry.origin } : {})
     }
     : (hasSpeedMetrics(baseEntry)
@@ -2307,6 +2445,7 @@ function mergeSameCallRecords(baseEntry, incomingEntry, canonicalKey, explicitSt
         ...(baseEntry.streamingSec != null ? { streamingSec: baseEntry.streamingSec } : {}),
         ...(baseEntry.durationSec != null ? { durationSec: baseEntry.durationSec } : {}),
         ...(baseEntry.tps != null ? { tps: baseEntry.tps } : {}),
+        ...(baseEntry.streamingTps != null ? { streamingTps: baseEntry.streamingTps } : {}),
         ...(baseEntry.origin ? { origin: baseEntry.origin } : {})
       }
       : {});
@@ -2318,10 +2457,11 @@ function mergeSameCallRecords(baseEntry, incomingEntry, canonicalKey, explicitSt
     ...baseEntry,
     ...(!incomingIsStaleStatus && takeIncUsage ? incomingEntry : {}),
     ...(chosenDateInfo === incDateInfo && incomingEntry.timestamp !== undefined ? { timestamp: incomingEntry.timestamp } : {}),
-    callId: canonicalKey,
+    callId: unwrapSourceScopedLedgerKey(canonicalKey).rawCallId,
     source: baseEntry.source || incomingEntry.source || 'desktop',
     ...(resolvedCascadeId ? { cascadeId: resolvedCascadeId } : {}),
     stepIndex: resolvedStep,
+    ...(baseEntry.stepIndices || incomingEntry.stepIndices ? { stepIndices: baseEntry.stepIndices || incomingEntry.stepIndices } : {}),
     ...(preservedRequestedModel ? { requestedModel: preservedRequestedModel } : {}),
     ...(preservedRequestedRaw ? { requestedModelRaw: preservedRequestedRaw } : {}),
     model: mergedModel,
@@ -2347,6 +2487,82 @@ function mergeSameCallRecords(baseEntry, incomingEntry, canonicalKey, explicitSt
     ...attributionMerged,
     updatedAt: Date.now()
   };
+  for (const key of relationFields) {
+    if (key === 'mergedFallbackKey' && incomingEntry._fallbackKeyAligned && incomingEntry.mergedFallbackKey) {
+      merged[key] = incomingEntry.mergedFallbackKey;
+      continue;
+    }
+    if (dbClearSet && dbRefreshableRelFields.has(key) && dbClearSet.has(key) && !incomingEntry[key]) {
+      delete merged[key];
+      continue;
+    }
+    const value = (dbRefreshed && dbRefreshableRelFields.has(key) && incomingEntry[key])
+      ? incomingEntry[key]
+      : (baseEntry[key] || incomingEntry[key]);
+    if (value) merged[key] = value;
+  }
+  const nextDbMetaSig = (dbRefreshed && incomingEntry.dbMetaSig)
+    ? incomingEntry.dbMetaSig
+    : (baseEntry.dbMetaSig || incomingEntry.dbMetaSig);
+  if (nextDbMetaSig) merged.dbMetaSig = nextDbMetaSig;
+  const baseDbSigs = mergeDbMetaSigsMap(baseEntry.dbMetaSigs, null, baseEntry.dbMetaSig, true);
+  const nextDbMetaSigs = mergeDbMetaSigsMap(baseDbSigs, incomingEntry.dbMetaSigs, incomingEntry.dbMetaSig, dbRefreshed);
+  if (nextDbMetaSigs) merged.dbMetaSigs = nextDbMetaSigs;
+  if (dbRefreshed && mergedModel !== baseEntry.model) {
+    merged.modelKey = normalizeModelId(mergedModel) || null;
+  }
+  if (dbClearSet?.has('responseId') && !incomingEntry.responseId) {
+    delete merged.responseId;
+  } else if (dbRefreshed && incomingEntry.responseId) {
+    merged.responseId = incomingEntry.responseId;
+  } else if (!merged.responseId && incomingEntry.responseId) {
+    merged.responseId = incomingEntry.responseId;
+  }
+  if (dbClearSet?.has('parentCascadeId') && !merged.parentCascadeId && !incomingEntry.parentCascadeId && merged.agentRole === 'subagent') {
+    delete merged.agentRole;
+  }
+  if (dbClearSet) {
+    if (!preservedExactId && dbClearSet.has('modelExactId')) delete merged.modelExactId;
+    if (!preservedLabel && dbClearSet.has('modelLabel')) delete merged.modelLabel;
+    for (const sf of ['ttftSec', 'streamingSec', 'durationSec', 'tps', 'streamingTps']) {
+      if (dbClearSet.has(sf) && incomingEntry[sf] == null) delete merged[sf];
+    }
+    if (dbClearSet.has('streamingSec') && incomingEntry.streamingSec == null) {
+      delete merged.streamingTps;
+    }
+    if (merged.ttftSec == null && merged.streamingSec == null && (dbClearSet.has('ttftSec') || dbClearSet.has('streamingSec'))) {
+      delete merged.durationSec;
+      delete merged.tps;
+      delete merged.streamingTps;
+      delete merged.origin;
+    } else if ((dbClearSet.has('ttftSec') || dbClearSet.has('streamingSec')) && incomingEntry.durationSec == null) {
+      const dSum = (merged.ttftSec != null && merged.streamingSec != null)
+        ? Number((Number(merged.ttftSec) + Number(merged.streamingSec)).toFixed(4))
+        : Number((merged.streamingSec ?? merged.ttftSec));
+      if (Number.isFinite(dSum) && dSum > 0) {
+        merged.durationSec = dSum;
+        if (merged.outputTokens > 0) merged.tps = Number((merged.outputTokens / dSum).toFixed(1));
+        else delete merged.tps;
+      } else {
+        delete merged.durationSec;
+        delete merged.tps;
+      }
+    }
+  }
+  delete merged._dbRefreshed;
+  delete merged._dbClearFields;
+  delete merged._fallbackKeyAligned;
+  if (merged.parentCascadeId && incomingEntry.agentRole === 'subagent') merged.agentRole = 'subagent';
+  if (!isStepFallbackCallId(canonicalKey, merged.cascadeId)) {
+    const fallback = [baseEntry, incomingEntry].find(r => {
+      if (!isStepFallbackCallId(r.callId, merged.cascadeId)) return false;
+      const parsedFb = parseStepFallbackKey(r.callId, merged.cascadeId);
+      return merged.stepIndex == null || !parsedFb || parsedFb.stepIndex === merged.stepIndex;
+    });
+    if (fallback && !merged.mergedFallbackKey) merged.mergedFallbackKey = fallback.callId;
+  }
+  delete merged.ephemeral_1h_input_tokens;
+  delete merged.ephemeral_5m_input_tokens;
   if (cw <= 0) {
     delete merged.cacheWriteTokens;
     delete merged.cacheCreationInputTokens;
@@ -2392,10 +2608,13 @@ function mergeSameCallRecords(baseEntry, incomingEntry, canonicalKey, explicitSt
   // 1) 重试后最终成功（incomingEntry 为无错 final）必须清除流式阶段的旧 error/errorClassification，避免成功调用被误归零；
   // 2) 转为 canceled/failed 终态时同步透传 outcomeStatus 与有效 error。
   if (!incomingIsStaleStatus) {
-    if (mergedStatus === 'final' && incomingEntry.status === 'final' && !isFailedOrCanceledCall(incomingEntry)) {
+    if (isFailedOrCanceledCall(incomingEntry) && incomingEntry.status === 'final') {
+      merged.outcomeStatus = incomingEntry.outcomeStatus || 'failed';
+      if (incomingEntry.error) merged.error = formatErrorValueToText(incomingEntry.error);
+    } else if (mergedStatus === 'final' && incomingEntry.status === 'final' && !isFailedOrCanceledCall(incomingEntry)) {
       delete merged.error;
       delete merged.errorClassification;
-      merged.outcomeStatus = incomingEntry.outcomeStatus || 'success';
+      if (incomingEntry.outcomeStatus || recovered) merged.outcomeStatus = 'success';
     } else if (mergedStatus === 'canceled' || mergedStatus === 'failed') {
       merged.outcomeStatus = incomingEntry.outcomeStatus || (mergedStatus === 'canceled' ? 'canceled' : 'failed');
       const incErrTxt = formatErrorValueToText(incomingEntry.error);
@@ -2424,19 +2643,204 @@ function mergeSameCallRecords(baseEntry, incomingEntry, canonicalKey, explicitSt
   return merged;
 }
 
+function matchesStreamingMirror(real, snapshot) {
+  if (snapshot.status !== 'streaming' || real.status !== 'final' || isFailedOrCanceledCall(real)
+      || !areCallRecordsModelCompatible(real, snapshot)) return false;
+  const a = getCallTokenBreakdown(real), b = getCallTokenBreakdown(snapshot);
+  const ta = getCallSortTimestamp(real), tb = getCallSortTimestamp(snapshot);
+  return ta && tb && !real.dateIsProvisional && !snapshot.dateIsProvisional && Math.abs(ta - tb) <= 15000
+    && a.inp === b.inp && a.cw === b.cw && a.cw1h === b.cw1h && a.cap === b.cap && a.out >= b.out;
+}
+
+function sameDatedOccurrence(a, b) {
+  return a && b && !a.dateIsProvisional && !b.dateIsProvisional && getCallSortTimestamp(a) &&
+    getCallSortTimestamp(a) === getCallSortTimestamp(b) && (a.source || 'desktop') === (b.source || 'desktop') &&
+    areCallRecordsModelCompatible(a, b) && ledgerUsageKey(getCallTokenBreakdown(a)) === ledgerUsageKey(getCallTokenBreakdown(b));
+}
+
+// A tail-only poll can label occurrence 2/3 as #step/#step@2. Re-key only on unique dated evidence.
+function alignTranscriptOccurrences(calls, rows) {
+  const moved = new Set();
+  if (!calls || !Array.isArray(rows) || !rows.length) return moved;
+  const hasNumbered = new Set();
+  const groupRowsMap = new Map();
+  const rowByGroupAndKey = new Map();
+  for (const row of rows) {
+    if (!row || !/#\d+(?:@\d+)?$/.test(row.callId)) continue;
+    const base = row.callId.replace(/@\d+$/, '');
+    const gKey = `${row.source || 'desktop'}\0${base}`;
+    if (/#\d+@\d+$/.test(row.callId)) hasNumbered.add(gKey);
+    let gList = groupRowsMap.get(gKey);
+    if (!gList) { gList = []; groupRowsMap.set(gKey, gList); }
+    let byKey = rowByGroupAndKey.get(gKey);
+    if (!byKey) { byKey = new Map(); rowByGroupAndKey.set(gKey, byKey); }
+    if (!byKey.has(row.callId)) {
+      byKey.set(row.callId, row);
+      gList.push(row);
+    }
+  }
+  if (!hasNumbered.size) return moved;
+
+  const existingByGroup = new Map();
+  const realByGroup = new Map();
+  for (const [key, entry] of Object.entries(calls)) {
+    if (!entry || typeof entry !== 'object') continue;
+    const rawKey = unwrapSourceScopedLedgerKey(key).rawCallId;
+    const src = entry.source || 'desktop';
+    if (/#\d+(?:@\d+)?$/.test(rawKey)) {
+      const gKey = `${src}\0${rawKey.replace(/@\d+$/, '')}`;
+      if (hasNumbered.has(gKey)) {
+        let list = existingByGroup.get(gKey);
+        if (!list) { list = []; existingByGroup.set(gKey, list); }
+        list.push(key);
+      }
+    } else if (entry.mergedFallbackKey && /#\d+(?:@\d+)?$/.test(entry.mergedFallbackKey)) {
+      const gKey = `${src}\0${entry.mergedFallbackKey.replace(/@\d+$/, '')}`;
+      if (hasNumbered.has(gKey)) {
+        let list = realByGroup.get(gKey);
+        if (!list) { list = []; realByGroup.set(gKey, list); }
+        list.push(key);
+      }
+    }
+  }
+
+  for (const gKey of hasNumbered) {
+    const src = gKey.split('\0')[0];
+    const groupRows = groupRowsMap.get(gKey) || [];
+    const rowByKey = rowByGroupAndKey.get(gKey);
+    const existingKeys = existingByGroup.get(gKey) || [];
+    if (existingKeys.length) {
+      const planned = new Map();
+      const stationary = new Set();
+      for (const oldKey of existingKeys) {
+        const oldRawKey = unwrapSourceScopedLedgerKey(oldKey).rawCallId;
+        const old = calls[oldKey];
+        if (!old || old.dateIsProvisional || !getCallSortTimestamp(old)) {
+          stationary.add(oldRawKey);
+          continue;
+        }
+        const curRow = rowByKey.get(oldRawKey);
+        if (curRow && sameDatedOccurrence(old, curRow)) {
+          stationary.add(oldRawKey);
+          continue;
+        }
+        const hits = groupRows.filter(r => sameDatedOccurrence(old, r));
+        if (hits.length === 1 && hits[0].callId !== oldRawKey) {
+          planned.set(oldKey, hits[0].callId);
+        } else {
+          stationary.add(oldRawKey);
+        }
+      }
+      // Validate all simultaneous moves conflict-free.
+      let changed = true;
+      while (changed && planned.size) {
+        changed = false;
+        const targetCounts = new Map();
+        for (const t of planned.values()) targetCounts.set(t, (targetCounts.get(t) || 0) + 1);
+        for (const [oldKey, targetRaw] of Array.from(planned.entries())) {
+          const oldRawKey = unwrapSourceScopedLedgerKey(oldKey).rawCallId;
+          const dupTarget = (targetCounts.get(targetRaw) || 0) > 1;
+          const occupantKey = findLedgerKeyForSource(calls, targetRaw, src);
+          const occupant = occupantKey ? calls[occupantKey] : null;
+          const blockedByStationary = stationary.has(targetRaw) && occupant && !sameDatedOccurrence(calls[oldKey], occupant);
+          const blockedByOther = occupant && !planned.has(occupantKey) && !stationary.has(targetRaw) && !sameDatedOccurrence(calls[oldKey], occupant);
+          if (dupTarget || blockedByStationary || blockedByOther) {
+            planned.delete(oldKey);
+            stationary.add(oldRawKey);
+            changed = true;
+          }
+        }
+      }
+      if (planned.size) {
+        const snaps = new Map();
+        for (const oldKey of planned.keys()) {
+          snaps.set(oldKey, calls[oldKey]);
+          delete calls[oldKey];
+        }
+        for (const [oldKey, targetRaw] of planned.entries()) {
+          const oldObj = snaps.get(oldKey);
+          const destKey = resolveLedgerStorageKey(calls, targetRaw, src);
+          calls[destKey] = calls[destKey]
+            ? mergeSameCallRecords(calls[destKey], oldObj, targetRaw)
+            : { ...oldObj, callId: targetRaw };
+          moved.add(destKey);
+        }
+      }
+    }
+
+    const realKeys = realByGroup.get(gKey) || [];
+    if (realKeys.length) {
+      const claimed = new Set();
+      const realMoves = new Map();
+      for (const rk of realKeys) {
+        const rec = calls[rk];
+        if (!rec || rec.dateIsProvisional || !getCallSortTimestamp(rec)) {
+          if (rec?.mergedFallbackKey) {
+            const curRowProv = rowByKey.get(rec.mergedFallbackKey);
+            const couldMatchCurRow = !curRowProv
+              || (areCallRecordsModelCompatible(rec, curRowProv)
+                && ledgerUsageKey(getCallTokenBreakdown(rec)) === ledgerUsageKey(getCallTokenBreakdown(curRowProv)));
+            if (couldMatchCurRow) claimed.add(rec.mergedFallbackKey);
+          }
+          continue;
+        }
+        const curRow = rowByKey.get(rec.mergedFallbackKey);
+        if (curRow && sameDatedOccurrence(rec, curRow)) {
+          claimed.add(rec.mergedFallbackKey);
+          continue;
+        }
+        const hits = groupRows.filter(r => sameDatedOccurrence(rec, r));
+        if (hits.length === 1 && hits[0].callId !== rec.mergedFallbackKey) {
+          realMoves.set(rk, hits[0].callId);
+        } else if (rec?.mergedFallbackKey && (!curRow || sameDatedOccurrence(rec, curRow))) {
+          claimed.add(rec.mergedFallbackKey);
+        }
+      }
+      let changed = true;
+      while (changed && realMoves.size) {
+        changed = false;
+        const targetCounts = new Map();
+        for (const t of realMoves.values()) targetCounts.set(t, (targetCounts.get(t) || 0) + 1);
+        for (const [rk, target] of Array.from(realMoves.entries())) {
+          if ((targetCounts.get(target) || 0) > 1 || claimed.has(target)) {
+            realMoves.delete(rk);
+            const rec = calls[rk];
+            const curRow = rec?.mergedFallbackKey ? rowByKey.get(rec.mergedFallbackKey) : null;
+            if (rec?.mergedFallbackKey && (!curRow || sameDatedOccurrence(rec, curRow))) claimed.add(rec.mergedFallbackKey);
+            changed = true;
+          }
+        }
+      }
+      for (const [rk, target] of realMoves.entries()) {
+        calls[rk] = { ...calls[rk], mergedFallbackKey: target };
+        moved.add(rk);
+      }
+    }
+  }
+  return moved;
+}
+
 // 判定跨键单候选 (real, syn) 是否有充分证据确认为同一调用：已完成的非零真实记录严禁接受跨键异构 ID 的用量改写
+function isPinnedDbRefreshedMatch(real, syn) {
+  if (!real || !syn || !syn._dbRefreshed || !real.mergedFallbackKey) return false;
+  const synRawId = unwrapSourceScopedLedgerKey(String(syn.callId || '')).rawCallId;
+  if (real.mergedFallbackKey !== synRawId) return false;
+  if (!areLedgerCallTimestampsCompatible(real, syn)) return false;
+  return ledgerUsageKey(getCallTokenBreakdown(real)) === ledgerUsageKey(getCallTokenBreakdown(syn));
+}
+
 function isConfirmableSingleStepMatch(real, syn) {
   if (!real || !syn) return false;
   if (!areCallRecordsModelCompatible(real, syn)) return false;
   const uReal = getCallTokenBreakdown(real);
   const uSyn = getCallTokenBreakdown(syn);
-  if (uReal.inp === uSyn.inp && uReal.cap === uSyn.cap && uReal.out === uSyn.out) {
+  if (ledgerUsageKey(uReal) === ledgerUsageKey(uSyn)) {
     return true;
   }
-  if (real.status === 'streaming' || uReal.tot === 0) {
+  if (real.status === 'streaming' || (uReal.tot === 0 && !isFailedOrCanceledCall(real))) {
     return true;
   }
-  if ((syn.status === 'streaming' || uSyn.tot === 0) && compareCallUsage(uSyn, uReal) <= 0) {
+  if ((syn.status === 'streaming' || (uSyn.tot === 0 && !isFailedOrCanceledCall(syn))) && compareCallUsage(uSyn, uReal) <= 0) {
     return true;
   }
   return false;
@@ -2451,26 +2855,35 @@ function callSemanticSignature(c) {
     String(c.source || 'desktop'),
     String(c.cascadeId || ''),
     c.stepIndex ?? '',
+    Array.isArray(c.stepIndices) ? c.stepIndices.join(',') : '',
     String(c.requestedModel || ''),
     String(c.model || ''),
     String(c.modelKey || ''),
     String(c.modelExactId || ''),
+    String(c.modelLabel || ''),
+    String(c.responseId || ''),
     String(c.status || ''),
     Boolean(c.isEstimated),
     Boolean(c.isPriced),
     Number(c.costUSD || 0),
+    ledgerUsageKey(u), c.outcomeStatus || '', formatErrorValueToText(c.error), c.failedCostUSD || 0,
+    ...relationFields.map(k => c[k] || ''),
     u.inp,
     u.cap,
     u.out,
     u.think,
     u.tot,
+    c.ttftSec ?? '',
+    c.streamingSec ?? '',
     c.durationSec ?? '',
     c.tps ?? '',
+    c.streamingTps ?? '',
     String(c.date || ''),
     String(c.created_at || ''),
     String(c.dateSource || ''),
     Boolean(c.dateIsProvisional),
     rev ?? '',
+    formatDbMetaSigsKey(c.dbMetaSigs),
     String(c.accountScopeKey || ''),
     String(c.accountAttributionConfidence || ''),
     String(c.unattributedReason || '')
@@ -2499,6 +2912,7 @@ function reconcileConfirmableDuplicateStepCalls(callsObj) {
     if (parsedKey) {
       synItems.push({
         synKey: key,
+        synRawId: unwrapSourceScopedLedgerKey(key).rawCallId,
         syn: entry,
         synSrc: entry.source || 'desktop',
         synCid: parsedKey.cascadeId.toLowerCase(),
@@ -2510,131 +2924,265 @@ function reconcileConfirmableDuplicateStepCalls(callsObj) {
     }
   }
 
-  if (!synItems.length || !realItems.length) return false;
-
-  // 按 (source, cascadeId) 建立局部哈希索引，将 O(syn * real) 降至线性 O(syn + real)
-  const synCidSet = new Set();
-  const synCountByStep = new Map();
-  for (let i = 0; i < synItems.length; i++) {
-    synCidSet.add(`${synItems[i].synSrc}\0${synItems[i].synCid}`);
-    const stepKey = `${synItems[i].synSrc}\0${synItems[i].synCid}\0${synItems[i].synStep}`;
-    synCountByStep.set(stepKey, (synCountByStep.get(stepKey) || 0) + 1);
-  }
-  const ruleAIndex = new Map();
-  const ruleBIndex = new Map();
-  for (let i = 0; i < realItems.length; i++) {
-    const item = realItems[i];
-    const { realKey, real } = item;
-    const src = real.source || 'desktop';
-    const cid = String(real.cascadeId || '').toLowerCase();
-    const srcCid = `${src}\0${cid}`;
-    if (!synCidSet.has(srcCid)) continue;
-    const stepNums = extractCallStepNumbers(real, realKey);
-    if (stepNums.length > 0) {
-      for (let j = 0; j < stepNums.length; j++) {
-        const aKey = `${srcCid}\0${stepNums[j]}`;
-        let list = ruleAIndex.get(aKey);
-        if (!list) { list = []; ruleAIndex.set(aKey, list); }
-        list.push(item);
-      }
-    } else {
-      const uReal = getCallTokenBreakdown(real);
-      const bKey = `${srcCid}\0${uReal.inp}:${uReal.cap}:${uReal.out}`;
-      let list = ruleBIndex.get(bKey);
-      if (!list) { list = []; ruleBIndex.set(bKey, list); }
-      list.push(item);
-    }
-  }
+  if (!synItems.length) return false;
 
   let reconciled = false;
   const usedRealKeys = new Set();
   const unmatchedSyn = [];
 
-  // Rule A: 同 (source, cascadeId) 下显式包含相同 stepIndex 且模型兼容的真实 responseId 记录，或唯一精确 Token 三元组一致且时间兼容的记录
-  for (const sItem of synItems) {
-    const { synKey, syn, synSrc, synCid, synStep, synVariantSuffix } = sItem;
-    const stepKey = `${synSrc}\0${synCid}\0${synStep}`;
-    const hasMultiSynOnStep = (synCountByStep.get(stepKey) || 0) > 1 || Boolean(synVariantSuffix);
-    const indexedA = ruleAIndex.get(stepKey);
-    const availableReal = indexedA ? indexedA.filter(({ realKey }) => !usedRealKeys.has(realKey) && Boolean(callsObj[realKey])) : [];
-    const cands = availableReal.filter(({ real }) => areCallRecordsModelCompatible(real, syn));
-
-    let matchedRealKey = null;
-    if (!hasMultiSynOnStep && cands.length === 1) {
-      if (isConfirmableSingleStepMatch(cands[0].real, syn) && areLedgerCallTimestampsCompatible(cands[0].real, syn)) {
-        matchedRealKey = cands[0].realKey;
+  if (realItems.length) {
+    // 按 (source, cascadeId) 建立局部哈希索引，将 O(syn * real) 降至线性 O(syn + real)
+    const synCidSet = new Set();
+    const synCountByStep = new Map();
+    const streamsByStep = new Map();
+    for (let i = 0; i < synItems.length; i++) {
+      synCidSet.add(`${synItems[i].synSrc}\0${synItems[i].synCid}`);
+      const stepKey = `${synItems[i].synSrc}\0${synItems[i].synCid}\0${synItems[i].synStep}`;
+      synCountByStep.set(stepKey, (synCountByStep.get(stepKey) || 0) + 1);
+      if (synItems[i].syn.status === 'streaming') {
+        if (!streamsByStep.has(stepKey)) streamsByStep.set(stepKey, []);
+        streamsByStep.get(stepKey).push(synItems[i].syn);
       }
-    } else if (cands.length >= 1) {
-      const uSyn = getCallTokenBreakdown(syn);
-      if (uSyn.inp + uSyn.cap + uSyn.out > 0) {
-        const exactCands = cands.filter(({ real }) => {
-          const uReal = getCallTokenBreakdown(real);
-          return uReal.inp === uSyn.inp
-            && uReal.cap === uSyn.cap
-            && uReal.out === uSyn.out
-            && areLedgerCallTimestampsCompatible(real, syn);
-        });
-        if (exactCands.length === 1) {
-          matchedRealKey = exactCands[0].realKey;
+    }
+    const ruleAIndex = new Map();
+    const ruleBIndex = new Map();
+    const realByResponseId = new Map();
+    for (let i = 0; i < realItems.length; i++) {
+      const item = realItems[i];
+      const { realKey, real } = item;
+      const src = real.source || 'desktop';
+      const cid = String(real.cascadeId || '').toLowerCase();
+      const srcCid = `${src}\0${cid}`;
+      if (!synCidSet.has(srcCid)) continue;
+      for (const idVal of [unwrapSourceScopedLedgerKey(realKey).rawCallId, real.callId, real.responseId]) {
+        if (!idVal || isStepFallbackCallId(String(idVal), real.cascadeId)) continue;
+        const rKey = `${srcCid}\0${String(idVal)}`;
+        let rList = realByResponseId.get(rKey);
+        if (!rList) { rList = []; realByResponseId.set(rKey, rList); }
+        if (!rList.includes(item)) rList.push(item);
+      }
+      const stepNums = extractCallStepNumbers(real, realKey);
+      if (stepNums.length > 0) {
+        for (let j = 0; j < stepNums.length; j++) {
+          const aKey = `${srcCid}\0${stepNums[j]}`;
+          let list = ruleAIndex.get(aKey);
+          if (!list) { list = []; ruleAIndex.set(aKey, list); }
+          list.push(item);
+        }
+      } else {
+        const uReal = getCallTokenBreakdown(real);
+        const bKey = `${srcCid}\0${ledgerUsageKey(uReal)}`;
+        let list = ruleBIndex.get(bKey);
+        if (!list) { list = []; ruleBIndex.set(bKey, list); }
+        list.push(item);
+      }
+    }
+
+    // Prefer the exact dated mirror over another same-usage retry within the time window.
+    const rankMirror = item => {
+      const bucket = ruleAIndex.get(`${item.synSrc}\0${item.synCid}\0${item.synStep}`) || [];
+      if (bucket.some(r => r.real.mergedFallbackKey === item.synRawId)) return 0;
+      const at = getCallSortTimestamp(item.syn);
+      return at && bucket.some(r => !r.real.dateIsProvisional && getCallSortTimestamp(r.real) === at) ? 1 : 2;
+    };
+    for (const item of synItems) item.rank = rankMirror(item);
+    synItems.sort((a, b) => a.rank - b.rank || a.synKey.localeCompare(b.synKey));
+    // Rule A: 同 (source, cascadeId) 下显式包含相同 stepIndex 且模型兼容的真实 responseId 记录，或唯一精确 Token 三元组一致且时间兼容的记录
+    for (const sItem of synItems) {
+      const { synKey, synRawId, syn, synSrc, synCid, synStep, synVariantSuffix } = sItem;
+      const stepKey = `${synSrc}\0${synCid}\0${synStep}`;
+      const hasMultiSynOnStep = (synCountByStep.get(stepKey) || 0) > 1 || Boolean(synVariantSuffix);
+      const indexedA = ruleAIndex.get(stepKey);
+      const availableReal = indexedA
+        ? indexedA
+          .map(it => ({ realKey: it.realKey, real: callsObj[it.realKey] }))
+          .filter(({ realKey, real }) => Boolean(real) && (!real.mergedFallbackKey || real.mergedFallbackKey === synRawId) && !usedRealKeys.has(realKey))
+        : [];
+      const cands = availableReal.filter(({ real }) => areCallRecordsModelCompatible(real, syn));
+
+      let matchedRealKey = null;
+      let matchedByRule0 = false;
+      // Rule 0: explicit shared responseId across shifted stepIndex (D2.2).
+      if (syn.responseId && !isStepFallbackCallId(String(syn.responseId), syn.cascadeId)) {
+        const sRev = extractSourceRevision(syn);
+        const respPool = (realByResponseId.get(`${synSrc}\0${synCid}\0${String(syn.responseId)}`) || [])
+          .filter(({ realKey }) => {
+            const curReal = callsObj[realKey];
+            return Boolean(curReal)
+              && areCallRecordsModelCompatible(curReal, syn)
+              && areLedgerCallTimestampsCompatible(curReal, syn);
+          });
+        if (respPool.length === 1) {
+          const curReal = callsObj[respPool[0].realKey];
+          const rRev = extractSourceRevision(curReal);
+          const hasDistinctRev = rRev !== null && sRev !== null && rRev !== sRev;
+          if (hasDistinctRev || isConfirmableSingleStepMatch(curReal, syn)) {
+            matchedRealKey = respPool[0].realKey;
+            matchedByRule0 = true;
+          }
+        } else if (respPool.length > 1) {
+          const uSyn = getCallTokenBreakdown(syn);
+          const exactResp = respPool.filter(({ realKey }) => ledgerUsageKey(getCallTokenBreakdown(callsObj[realKey])) === ledgerUsageKey(uSyn));
+          if (exactResp.length === 1) {
+            matchedRealKey = exactResp[0].realKey;
+            matchedByRule0 = true;
+          }
+        }
+      }
+      if (!matchedRealKey) {
+        const pinnedCands = cands.filter(({ real }) => real.mergedFallbackKey === synRawId);
+        if (pinnedCands.length === 1) {
+          const pReal = pinnedCands[0].real;
+          const pRev = extractSourceRevision(pReal);
+          const sRev = extractSourceRevision(syn);
+          const hasDistinctRev = pRev !== null && sRev !== null && pRev !== sRev;
+          if ((hasDistinctRev || isConfirmableSingleStepMatch(pReal, syn)) && areLedgerCallTimestampsCompatible(pReal, syn)) {
+            matchedRealKey = pinnedCands[0].realKey;
+          }
+        } else if (pinnedCands.length === 0 && syn._dbRefreshed) {
+          const dbPinnedCands = availableReal.filter(({ real }) => isPinnedDbRefreshedMatch(real, syn));
+          if (dbPinnedCands.length === 1) matchedRealKey = dbPinnedCands[0].realKey;
+        }
+      }
+      if (!matchedRealKey && !hasMultiSynOnStep && cands.length === 1) {
+        if (isConfirmableSingleStepMatch(cands[0].real, syn) && areLedgerCallTimestampsCompatible(cands[0].real, syn)) {
+          matchedRealKey = cands[0].realKey;
+        }
+      } else if (!matchedRealKey && cands.length >= 1) {
+        const uSyn = getCallTokenBreakdown(syn);
+        if (uSyn.tot > 0) {
+          const exactCands = cands.filter(({ real }) => {
+            const uReal = getCallTokenBreakdown(real);
+            return ledgerUsageKey(uReal) === ledgerUsageKey(uSyn)
+              && areLedgerCallTimestampsCompatible(real, syn);
+          });
+          if (exactCands.length === 1) {
+            matchedRealKey = exactCands[0].realKey;
+          } else if (exactCands.length && !syn.dateIsProvisional) {
+            const at = getCallSortTimestamp(syn);
+            const dated = exactCands.filter(({ real }) => at && !real.dateIsProvisional && getCallSortTimestamp(real) === at);
+            if (dated.length === 1) matchedRealKey = dated[0].realKey;
+          }
+        }
+      }
+      if (!matchedRealKey && syn.status === 'streaming') {
+        const streams = cands.filter(({ real }) => matchesStreamingMirror(real, syn));
+        if (streams.length === 1 && streamsByStep.get(stepKey).filter(s => matchesStreamingMirror(streams[0].real, s)).length === 1) {
+          matchedRealKey = streams[0].realKey;
+        }
+      }
+
+      // 跨历史版本路由名称变更导致的精确三元组同 step 双记消解（如 Orchestrator Carbon M667 vs gemini-pro-orchestrator、或 vertex/cli 历史同 step 双键）
+      if (!matchedRealKey && availableReal.length > 0) {
+        const uSyn = getCallTokenBreakdown(syn);
+        if (uSyn.tot > 0) {
+          const exactTripletCands = availableReal.filter(({ real }) => {
+            if (!areCallRecordsModelCompatible(real, syn)
+                && ![real, syn].some(r => /orchestrator/i.test(String(r.model || '')))) return false;
+            const uReal = getCallTokenBreakdown(real);
+            return ledgerUsageKey(uReal) === ledgerUsageKey(uSyn)
+              && areLedgerCallTimestampsCompatible(real, syn);
+          });
+          if (exactTripletCands.length === 1) {
+            matchedRealKey = exactTripletCands[0].realKey;
+          }
+        }
+      }
+
+      if (matchedRealKey && callsObj[matchedRealKey]) {
+        const isCrossStepRule0 = matchedByRule0 && callsObj[matchedRealKey].stepIndex != null && synStep !== callsObj[matchedRealKey].stepIndex;
+        callsObj[matchedRealKey] = mergeSameCallRecords(callsObj[matchedRealKey], syn, matchedRealKey, null, false);
+        delete callsObj[synKey];
+        if (!isCrossStepRule0) usedRealKeys.add(matchedRealKey);
+        reconciled = true;
+      } else {
+        unmatchedSyn.push(sItem);
+      }
+    }
+
+    // Rule B: 遗留 stepIndex == null 的真实记录，按唯一非零 (source, cascadeId, inp, cap, out) + 兼容模型 1-to-1 消重
+    if (unmatchedSyn.length) {
+      const synByUsage = new Map();
+      for (const sItem of unmatchedSyn) {
+        const uSyn = getCallTokenBreakdown(sItem.syn);
+        if (uSyn.tot <= 0) continue;
+        const uKey = `${sItem.synSrc}:${sItem.synCid}:${ledgerUsageKey(uSyn)}`;
+        let list = synByUsage.get(uKey);
+        if (!list) { list = []; synByUsage.set(uKey, list); }
+        list.push(sItem);
+      }
+
+      for (const [, synGroup] of synByUsage.entries()) {
+        if (synGroup.length !== 1) continue;
+        const { synKey, synRawId, syn, synSrc, synCid, synStep } = synGroup[0];
+        const uSyn = getCallTokenBreakdown(syn);
+        const indexedB = ruleBIndex.get(`${synSrc}\0${synCid}\0${ledgerUsageKey(uSyn)}`);
+        const cands = indexedB ? indexedB.filter(({ realKey, real }) => {
+          if (usedRealKeys.has(realKey) || !callsObj[realKey]) return false;
+          return (!real.mergedFallbackKey || real.mergedFallbackKey === synRawId)
+            && areLedgerCallTimestampsCompatible(real, syn) && areModelsCompatible(real.model, syn.model);
+        }) : [];
+
+        if (cands.length === 1) {
+          const matchedRealKey = cands[0].realKey;
+          callsObj[matchedRealKey] = mergeSameCallRecords(callsObj[matchedRealKey], syn, matchedRealKey, synStep, false);
+          delete callsObj[synKey];
+          usedRealKeys.add(matchedRealKey);
+          reconciled = true;
         }
       }
     }
-
-    // 跨历史版本路由名称变更导致的精确三元组同 step 双记消解（如 Orchestrator Carbon M667 vs gemini-pro-orchestrator、或 vertex/cli 历史同 step 双键）
-    if (!matchedRealKey && availableReal.length > 0) {
-      const uSyn = getCallTokenBreakdown(syn);
-      if (uSyn.inp + uSyn.cap + uSyn.out > 0) {
-        const exactTripletCands = availableReal.filter(({ real }) => {
-          const uReal = getCallTokenBreakdown(real);
-          return uReal.inp === uSyn.inp
-            && uReal.cap === uSyn.cap
-            && uReal.out === uSyn.out
-            && areLedgerCallTimestampsCompatible(real, syn);
-        });
-        if (exactTripletCands.length === 1) {
-          matchedRealKey = exactTripletCands[0].realKey;
-        }
-      }
-    }
-
-    if (matchedRealKey && callsObj[matchedRealKey]) {
-      callsObj[matchedRealKey] = mergeSameCallRecords(callsObj[matchedRealKey], syn, matchedRealKey, synStep, false);
-      delete callsObj[synKey];
-      usedRealKeys.add(matchedRealKey);
-      reconciled = true;
-    } else {
-      unmatchedSyn.push(sItem);
-    }
+  } else {
+    unmatchedSyn.push(...synItems);
   }
 
-  // Rule B: 遗留 stepIndex == null 的真实记录，按唯一非零 (source, cascadeId, inp, cap, out) + 兼容模型 1-to-1 消重
-  if (unmatchedSyn.length) {
-    const synByUsage = new Map();
-    for (const sItem of unmatchedSyn) {
-      const uSyn = getCallTokenBreakdown(sItem.syn);
-      if (uSyn.inp + uSyn.cap + uSyn.out <= 0) continue;
-      const uKey = `${sItem.synSrc}:${sItem.synCid}:${uSyn.inp}:${uSyn.cap}:${uSyn.out}`;
-      let list = synByUsage.get(uKey);
-      if (!list) { list = []; synByUsage.set(uKey, list); }
-      list.push(sItem);
-    }
-
-    for (const [, synGroup] of synByUsage.entries()) {
-      if (synGroup.length !== 1) continue;
-      const { synKey, syn, synSrc, synCid, synStep } = synGroup[0];
-      const uSyn = getCallTokenBreakdown(syn);
-      const indexedB = ruleBIndex.get(`${synSrc}\0${synCid}\0${uSyn.inp}:${uSyn.cap}:${uSyn.out}`);
-      const cands = indexedB ? indexedB.filter(({ realKey, real }) => {
-        if (usedRealKeys.has(realKey) || !callsObj[realKey]) return false;
-        return areModelsCompatible(real.model, syn.model);
-      }) : [];
-
-      if (cands.length === 1) {
-        const matchedRealKey = cands[0].realKey;
-        callsObj[matchedRealKey] = mergeSameCallRecords(callsObj[matchedRealKey], syn, matchedRealKey, synStep, false);
-        delete callsObj[synKey];
-        usedRealKeys.add(matchedRealKey);
+  // Rule 0-syn: 纯日志 + .db 回填共享显式 responseId 的多步回退键合并（D2.2）
+  const synByRespId = new Map();
+  for (const sItem of unmatchedSyn) {
+    const liveSyn = callsObj[sItem.synKey];
+    if (!liveSyn) continue;
+    const rid = liveSyn.responseId;
+    if (!rid || isStepFallbackCallId(String(rid), liveSyn.cascadeId)) continue;
+    const rKey = `${sItem.synSrc}\0${sItem.synCid}\0${String(rid)}`;
+    let list = synByRespId.get(rKey);
+    if (!list) { list = []; synByRespId.set(rKey, list); }
+    list.push(sItem);
+  }
+  for (const list of synByRespId.values()) {
+    if (list.length < 2) continue;
+    list.sort((a, b) => (a.synStep ?? Number.MAX_SAFE_INTEGER) - (b.synStep ?? Number.MAX_SAFE_INTEGER) || a.synKey.localeCompare(b.synKey));
+    const groupHosts = [];
+    for (const sItem of list) {
+      const liveSyn = callsObj[sItem.synKey];
+      if (!liveSyn) continue;
+      let mergedIntoHost = false;
+      for (const h of groupHosts) {
+        const liveHost = callsObj[h.hostKey];
+        if (!liveHost) continue;
+        if (!areCallRecordsModelCompatible(liveHost, liveSyn)) continue;
+        if (!areLedgerCallTimestampsCompatible(liveHost, liveSyn)) continue;
+        const hRev = extractSourceRevision(liveHost);
+        const sRev = extractSourceRevision(liveSyn);
+        const hasDistinctRev = hRev !== null && sRev !== null && hRev !== sRev;
+        if (!hasDistinctRev && !isConfirmableSingleStepMatch(liveHost, liveSyn)) continue;
+        const stepSet = new Set([
+          ...(Array.isArray(liveHost.stepIndices) ? liveHost.stepIndices : []),
+          ...(Array.isArray(liveSyn.stepIndices) ? liveSyn.stepIndices : []),
+          ...(liveHost.stepIndex != null ? [liveHost.stepIndex] : []),
+          ...(liveSyn.stepIndex != null ? [liveSyn.stepIndex] : [])
+        ]);
+        const nextHost = mergeSameCallRecords(liveHost, liveSyn, h.hostKey, liveHost.stepIndex ?? null, false);
+        if (stepSet.size > 1) {
+          nextHost.stepIndices = Array.from(stepSet).sort((x, y) => x - y);
+        }
+        callsObj[h.hostKey] = nextHost;
+        delete callsObj[sItem.synKey];
         reconciled = true;
+        mergedIntoHost = true;
+        break;
+      }
+      if (!mergedIntoHost) {
+        groupHosts.push({ hostKey: sItem.synKey, hostStep: sItem.synStep });
       }
     }
   }
@@ -3027,14 +3575,40 @@ function buildRecordModelCallsLockedExecutor(newCalls = [], options = {}) {
     // 第一阶段：每条传入记录仅按自身 targetKey 入表或同键合并，避免逐条贪心跨键绑定引发输入顺序依赖
     const beforeCalls = ledger.calls || {};
     const draftCalls = { ...beforeCalls };
+    if (options.trustTranscriptDate) alignTranscriptOccurrences(draftCalls, newCalls);
+    const numberedFallbackIndex = new Map();
+    const indexFallbackKey = (k, srcHint = null) => {
+      const rawK = unwrapSourceScopedLedgerKey(k).rawCallId;
+      if (!/#\d+@\d+$/.test(rawK)) return;
+      const entrySrc = srcHint || draftCalls[k]?.source || 'desktop';
+      const base = `${entrySrc === 'cli' ? 'cli' : 'desktop'}\0${rawK.replace(/@\d+$/, '')}`;
+      let list = numberedFallbackIndex.get(base);
+      if (!list) { list = []; numberedFallbackIndex.set(base, list); }
+      if (!list.includes(k)) list.push(k);
+    };
+    for (const k of Object.keys(draftCalls)) indexFallbackKey(k);
 
     for (const call of newCalls) {
       if (!call || !call.callId) continue;
       // 默认阻止测试样例和合成调用污染生产账本
       if (!options.allowSynthetic && isSyntheticCall(call.callId, call)) continue;
 
-      const targetKey = String(call.callId);
-      const incomingFallback = parseStepFallbackKey(targetKey, call.cascadeId);
+      const callSrc = call.source === 'cli' ? 'cli' : 'desktop';
+      let rawCallId = unwrapSourceScopedLedgerKey(String(call.callId)).rawCallId;
+      const incomingFallback = parseStepFallbackKey(rawCallId, call.cascadeId);
+      const fbGroupKey = `${callSrc}\0${rawCallId}`;
+      const directKey = findLedgerKeyForSource(draftCalls, rawCallId, callSrc);
+      if (incomingFallback && !incomingFallback.variantSuffix && numberedFallbackIndex.has(fbGroupKey) &&
+          (!directKey || !sameDatedOccurrence(draftCalls[directKey], call))) {
+        const matches = [];
+        for (const alt of numberedFallbackIndex.get(fbGroupKey)) {
+          if (draftCalls[alt] && (draftCalls[alt].source || 'desktop') === callSrc && sameDatedOccurrence(draftCalls[alt], call)) {
+            matches.push(alt);
+          }
+        }
+        if (matches.length === 1) rawCallId = unwrapSourceScopedLedgerKey(matches[0]).rawCallId;
+      }
+      const targetKey = resolveLedgerStorageKey(draftCalls, rawCallId, callSrc);
       const callCidRaw = call.cascadeId || incomingFallback?.cascadeId;
       const existing = draftCalls[targetKey];
 
@@ -3070,9 +3644,10 @@ function buildRecordModelCallsLockedExecutor(newCalls = [], options = {}) {
         const uInc = getCallTokenBreakdown(callWithAttr);
         const dInfo = extractNormalizedDateInfo(callWithAttr);
         const incRev = extractSourceRevision(callWithAttr);
+        const computedTot = uInc.inp + uInc.cw + uInc.cap + uInc.out;
         const nextEntry = {
           ...callWithAttr,
-          callId: targetKey,
+          callId: rawCallId,
           ...(resolvedScopeKey ? { accountScopeKey: resolvedScopeKey } : {}),
           accountAttributionConfidence: resolvedAttrConf,
           ...(resolvedAttrEvidence ? { accountAttributionEvidence: resolvedAttrEvidence } : {}),
@@ -3081,7 +3656,7 @@ function buildRecordModelCallsLockedExecutor(newCalls = [], options = {}) {
           ...(call.isKeepalive ? { isKeepalive: true } : {}),
           ...(callCidRaw && !call.cascadeId ? { cascadeId: callCidRaw } : {}),
           ...(normalizedStep !== null && call.stepIndex == null ? { stepIndex: normalizedStep } : {}),
-          ...(call.totalTokens == null && uInc.tot > 0 ? { totalTokens: uInc.tot } : {}),
+          ...(computedTot > 0 ? { totalTokens: computedTot } : (call.totalTokens == null && uInc.tot > 0 ? { totalTokens: uInc.tot } : {})),
           ...(dInfo.date ? { date: dInfo.date } : {}),
           ...(dInfo.created_at ? { created_at: dInfo.created_at } : (dInfo.dateIsProvisional ? { created_at: null } : {})),
           ...(dInfo.dateSource ? { dateSource: dInfo.dateSource } : {}),
@@ -3092,15 +3667,22 @@ function buildRecordModelCallsLockedExecutor(newCalls = [], options = {}) {
         if (incRev === null) {
           delete nextEntry.sourceRevision;
         }
-        if (dInfo.date && dInfo.date !== call.date) {
+        delete nextEntry._dbRefreshed;
+        delete nextEntry._dbClearFields;
+        delete nextEntry._fallbackKeyAligned;
+        const staleFreshTot = call.totalTokens != null && computedTot > 0 && Number(call.totalTokens) !== computedTot;
+        if (isFailedOrCanceledCall(nextEntry) || (dInfo.date && dInfo.date !== call.date) || call.isPriced == null || call.costUSD == null || staleFreshTot) {
+          if (isFailedOrCanceledCall(nextEntry)) nextEntry.costUSD = 0;
           const recalc = calculateRequestApiCost(nextEntry);
           if (recalc.isPriced) {
             nextEntry.modelKey = recalc.modelKey;
             nextEntry.isPriced = true;
-            nextEntry.costUSD = recalc.costUSD ?? 0;
+            if (isFailedOrCanceledCall(nextEntry)) nextEntry.failedCostUSD = recalc.costUSD ?? 0;
+            else nextEntry.costUSD = recalc.costUSD ?? 0;
           }
         }
         draftCalls[targetKey] = nextEntry;
+        indexFallbackKey(targetKey, callSrc);
         continue;
       }
 
@@ -3109,9 +3691,13 @@ function buildRecordModelCallsLockedExecutor(newCalls = [], options = {}) {
       const usageCmp = compareCallUsage(uCall, uExist);
       const existRev = extractSourceRevision(existing);
       const callRev = extractSourceRevision(call);
+      const hasExplicitRevPair = existRev !== null && callRev !== null;
       const revCmp = compareSourceRevision(callRev, existRev);
-      const incomingIsStaleStatus = isTerminalCallStatus(existing.status) && Boolean(call.status) && !isTerminalCallStatus(call.status);
-      const isUsageRollback = incomingIsStaleStatus || (isTerminalCallStatus(existing.status) && usageCmp < 0);
+      const incomingIsStaleStatus = staleCallState(existing, call);
+      const recovered = isFailedOrCanceledCall(existing) && call.status === 'final' && !isFailedOrCanceledCall(call) && !incomingIsStaleStatus;
+      const isUsageRollback = incomingIsStaleStatus
+        || (hasExplicitRevPair && revCmp < 0)
+        || (!(hasExplicitRevPair && revCmp > 0) && !recovered && !isFailedOrCanceledCall(call) && isTerminalCallStatus(existing.status) && usageCmp < 0);
       const existDateInfo = extractNormalizedDateInfo(existing);
       const callDateInfo = extractNormalizedDateInfo(call);
       const trustIncomingTranscriptDate = Boolean(options.trustTranscriptDate && callDateInfo.dateSource === 'transcript');
@@ -3128,13 +3714,14 @@ function buildRecordModelCallsLockedExecutor(newCalls = [], options = {}) {
         (existing.date && existDateInfo.date && existing.date !== existDateInfo.date)
       ) && Boolean(callDateInfo.date || existDateInfo.date);
       const stateProgressed = (
-        (!isTerminalCallStatus(existing.status) && isTerminalCallStatus(call.status))
+        (!existing.error && Boolean(call.error)) || (!existing.outcomeStatus && Boolean(call.outcomeStatus))
+        || (!isTerminalCallStatus(existing.status) && isTerminalCallStatus(call.status))
         || (existing.status === 'final' && (call.status === 'canceled' || call.status === 'failed'))
         || (isFailedOrCanceledCall(existing) && call.status === 'final' && !isFailedOrCanceledCall(call))
       );
       const usageProgressed = !incomingIsStaleStatus && usageCmp > 0;
-      const revisionUsageProgressed = !isUsageRollback && usageCmp === 0 && revCmp > 0 && (
-        uCall.inp !== uExist.inp || uCall.cap !== uExist.cap || uCall.think !== uExist.think
+      const revisionUsageProgressed = !isUsageRollback && revCmp > 0 && (
+        usageCmp !== 0 || ledgerUsageKey(uCall) !== ledgerUsageKey(uExist) || uCall.think !== uExist.think
       );
       const revisionMetaProgressed = !isUsageRollback && revCmp > 0 && callRev !== existRev;
       const modelProgressed = getCollectorModelRank(call.model) > getCollectorModelRank(existing.model);
@@ -3159,7 +3746,7 @@ function buildRecordModelCallsLockedExecutor(newCalls = [], options = {}) {
         || (existScopeClean && !resolvedScopeKey && attrRes.forceUnattributed && !existBaseHardBound)
         || (!existScopeClean && !existing.unattributedReason && resolvedUnattrReason)
       );
-      const metaProgressed = (existing.stepIndex == null && resolvedStepIndex != null) || (!existing.cascadeId && Boolean(callCidRaw)) || modelExactProgressed || attributionProgressed;
+      const metaProgressed = addsRelation(existing, call) || (existing.stepIndex == null && resolvedStepIndex != null) || (!existing.cascadeId && Boolean(callCidRaw)) || modelExactProgressed || attributionProgressed;
 
       if (modelProgressed || metaProgressed || dateProgressed || (!isUsageRollback && (stateProgressed || usageProgressed || revisionUsageProgressed || revisionMetaProgressed || pricingProgressed || speedProgressed))) {
         draftCalls[targetKey] = mergeSameCallRecords(
@@ -3419,7 +4006,7 @@ function buildAccountUsageBreakdown({
       ? call.accountScopeKey.trim()
       : 'unattributed';
     const dKey = resolveLedgerCallDate(ledgerKey, call);
-    if (!dKey || !/^\d{4}-\d{2}-\d{2}$/.test(dKey)) continue;
+    if (!dKey || !/^\d{4}-\d{2}-\d{2}$/.test(dKey) || dKey > todayKey) continue;
     const u = getCallTokenBreakdown(call);
     const tot = u.tot || (u.inp + (u.cw || 0) + u.cap + u.out);
     if (tot <= 0 && !call.isKeepalive) continue;
@@ -3484,26 +4071,26 @@ function buildAccountUsageBreakdown({
     accumulateModelDayBucket(attributedModelByDay.all, dKey, vKey, u, tot, 1);
     accumulateModelDayBucket(attributedModelByDay[srcKey], dKey, vKey, u, tot, 1);
 
-    acc._cacheItems.push({ inputTokens: u.inp, cacheReadTokens: u.cap, outputTokens: u.out, totalTokens: tot, hasInputCacheFields: true });
+    acc._cacheItems.push({ inputTokens: u.inp + u.cw, cacheReadTokens: u.cap, outputTokens: u.out, totalTokens: tot, hasInputCacheFields: true });
     acc._calls.push(call);
     if (srcKey === 'cli') acc._cliCalls.push(call);
     else acc._desktopCalls.push(call);
   }
 
   for (const acc of Object.values(byAccount)) {
-    acc.activeDaysCount = Object.keys(acc.dailyMap).length;
+    acc.activeDaysCount = Object.keys(acc.dailyMap).filter(k => k <= todayKey).length;
     acc.totalConversations = acc._convIds.size;
     acc.cacheReadStats = summarizeCacheReadStats(acc._cacheItems);
     acc.currentMonthCacheReadStats = summarizeCacheReadStats(acc._monthCacheItems);
     acc.cacheReadStatsBySource = {
       all: acc.cacheReadStats,
-      desktop: summarizeDailyMapCacheStats(acc.dailyMapBySource.desktop),
-      cli: summarizeDailyMapCacheStats(acc.dailyMapBySource.cli)
+      desktop: summarizeDailyMapCacheStats(acc.dailyMapBySource.desktop, '', todayKey),
+      cli: summarizeDailyMapCacheStats(acc.dailyMapBySource.cli, '', todayKey)
     };
     acc.currentMonthCacheReadStatsBySource = {
       all: acc.currentMonthCacheReadStats,
-      desktop: summarizeDailyMapCacheStats(acc.dailyMapBySource.desktop, monthPrefix),
-      cli: summarizeDailyMapCacheStats(acc.dailyMapBySource.cli, monthPrefix)
+      desktop: summarizeDailyMapCacheStats(acc.dailyMapBySource.desktop, monthPrefix, todayKey),
+      cli: summarizeDailyMapCacheStats(acc.dailyMapBySource.cli, monthPrefix, todayKey)
     };
     acc.costEstimate = summarizeApiCost(acc._calls, 0, {}, 0);
     acc.costEstimateCurrentMonth = summarizeApiCost(acc._monthCalls, 0, {}, 0);
@@ -3561,6 +4148,7 @@ function buildAccountUsageBreakdown({
   unattributed.dailyMapBySource.legacyUnallocated = { ...(mergedLegacyUnallocated || {}) };
 
   for (const [dKey, rec] of Object.entries(unattributed.dailyMap)) {
+    if (dKey > todayKey) continue;
     if (!unattributed.firstUseDate || dKey < unattributed.firstUseDate) unattributed.firstUseDate = dKey;
     unattributed.totalInputTokens += rec.input;
     unattributed.totalCacheWriteTokens += (rec.cacheWrite || 0);
@@ -3632,19 +4220,19 @@ function buildAccountUsageBreakdown({
     else unattrDesktopCalls.push(call);
   }
 
-  unattributed.activeDaysCount = Object.keys(unattributed.dailyMap).length;
+  unattributed.activeDaysCount = Object.keys(unattributed.dailyMap).filter(k => k <= todayKey).length;
   unattributed.totalConversations = Math.max(0, (Number(totalConversationsAll) || unattributed.activeDaysCount) - attributedConvIds.size);
-  unattributed.cacheReadStats = summarizeDailyMapCacheStats(unattributed.dailyMap);
-  unattributed.currentMonthCacheReadStats = summarizeDailyMapCacheStats(unattributed.dailyMap, monthPrefix);
+  unattributed.cacheReadStats = summarizeDailyMapCacheStats(unattributed.dailyMap, '', todayKey);
+  unattributed.currentMonthCacheReadStats = summarizeDailyMapCacheStats(unattributed.dailyMap, monthPrefix, todayKey);
   unattributed.cacheReadStatsBySource = {
     all: unattributed.cacheReadStats,
-    desktop: summarizeDailyMapCacheStats(unattributed.dailyMapBySource.desktop),
-    cli: summarizeDailyMapCacheStats(unattributed.dailyMapBySource.cli)
+    desktop: summarizeDailyMapCacheStats(unattributed.dailyMapBySource.desktop, '', todayKey),
+    cli: summarizeDailyMapCacheStats(unattributed.dailyMapBySource.cli, '', todayKey)
   };
   unattributed.currentMonthCacheReadStatsBySource = {
     all: unattributed.currentMonthCacheReadStats,
-    desktop: summarizeDailyMapCacheStats(unattributed.dailyMapBySource.desktop, monthPrefix),
-    cli: summarizeDailyMapCacheStats(unattributed.dailyMapBySource.cli, monthPrefix)
+    desktop: summarizeDailyMapCacheStats(unattributed.dailyMapBySource.desktop, monthPrefix, todayKey),
+    cli: summarizeDailyMapCacheStats(unattributed.dailyMapBySource.cli, monthPrefix, todayKey)
   };
   unattributed.costEstimate = summarizeApiCost(
     unattrCalls,
@@ -5556,6 +6144,7 @@ function parseTranscriptLineRecord(line, fallbackLineIdx, jobPath, brainMatch) {
     return null;
   }
 
+  if (event && !event.created_at && event.createdAt) event.created_at = event.createdAt;
   let hasValidCreatedAt = false;
   if (event && event.created_at) {
     const d = new Date(event.created_at);
@@ -5578,7 +6167,7 @@ function parseTranscriptLineRecord(line, fallbackLineIdx, jobPath, brainMatch) {
     || ((event.chatModel?.model && event.chatModel?.responseModel && event.chatModel.model !== event.chatModel.responseModel) ? event.chatModel.model : '')
   );
 
-  if (event.input_tokens != null || event.output_tokens != null || event.cache_read_tokens != null || event.cache_creation_input_tokens != null || event.cache_creation != null) {
+  if (event.input_tokens != null || event.output_tokens != null || event.cache_read_tokens != null || event.cache_creation_input_tokens != null || event.cache_creation != null || event.cacheWriteTokens != null || event.cacheCreationInputTokens != null) {
     inp = Math.max(0, Number(event.input_tokens || 0) || 0);
     const cwSplit = extractCacheWriteSplitTokens({
       cache_creation_input_tokens: event.cache_creation_input_tokens ?? event.cacheCreationInputTokens ?? event.cacheWriteTokens,
@@ -5654,7 +6243,10 @@ function parseTranscriptLineRecord(line, fallbackLineIdx, jobPath, brainMatch) {
       }
     }
   }
-  if (tot > 0) {
+  const failedModelEvent = (event.type === 'PLANNER_RESPONSE' || event.type === 'MODEL_ERROR'
+    || event.type === 'LLM_ERROR' || event.chatModel != null) &&
+    isFailedOrCanceledCall({ ...normalizeTranscriptEventStatus(event.status), error: event.error });
+  if (tot > 0 || failedModelEvent) {
     const cascadeId = cascadeIdMeta;
     const rawStep = event.step_index ?? event.stepIndex;
     const parsedStep = rawStep !== undefined && rawStep !== null && rawStep !== '' ? Number(rawStep) : NaN;
@@ -5665,20 +6257,22 @@ function parseTranscriptLineRecord(line, fallbackLineIdx, jobPath, brainMatch) {
     const evStream = parseEventDurSec(event.chatModel?.streamingDuration ?? event.streamingSec);
     const evError = formatErrorValueToText(event.error, 200);
     const evState = normalizeTranscriptEventStatus(event.status);
+    const sourceRevision = extractSourceRevision(event);
 
     return {
       eventId,
+      ...(sourceRevision != null ? { sourceRevision } : {}),
       cascadeId,
       stepIndex,
       ...(requestedModelRaw ? { requestedModel: requestedModelRaw } : {}),
       model,
       ...(modelExactId ? { modelExactId } : {}),
       ...(modelLabel ? { modelLabel } : {}),
-      ...(evTtft !== null ? { ttftSec: evTtft } : {}),
-      ...(evStream !== null ? { streamingSec: evStream } : {}),
+      ...(evTtft !== null ? { ttftSec: evTtft, _fromTranscriptTtft: true } : {}),
+      ...(evStream !== null ? { streamingSec: evStream, _fromTranscriptStream: true } : {}),
       ...(evError ? { error: evError } : {}),
       status: evState.status,
-      ...(evState.outcomeStatus && evState.outcomeStatus !== 'streaming' ? { outcomeStatus: evState.outcomeStatus } : {}),
+      ...(evState.outcomeStatus && evState.outcomeStatus !== 'streaming' ? { outcomeStatus: evError && evState.status !== 'canceled' ? 'failed' : evState.outcomeStatus } : {}),
       inp,
       cw,
       ...(cw1h > 0 ? { cw5m, cw1h } : {}),
@@ -5720,7 +6314,7 @@ function cloneStepStateMap(srcMap) {
  * 同步重复镜像或流式增量更新复用原 eventId，而回退/编辑/重发在同 stepIndex 产生的独立调用则分配 @2/@3 后缀防止碰撞。
  */
 function assignDeterministicStepEventId(rec, stepStateMap) {
-  if (!rec || !(rec.tot > 0) || rec.stepIndex === null || rec._hasExplicitId) return rec;
+  if (!rec || (!(rec.tot > 0) && !isFailedOrCanceledCall(rec)) || rec.stepIndex === null || rec._hasExplicitId) return rec;
   const normModel = String(normalizeModelId(rec.model) || rec.model || '').trim().toLowerCase();
   const tsMs = Date.parse(rec.created_at);
   let list = stepStateMap.get(rec.stepIndex);
@@ -5731,7 +6325,7 @@ function assignDeterministicStepEventId(rec, stepStateMap) {
       const prev = list[i];
       const exactSamePayload =
         prev.normModel === normModel &&
-        prev.inp === rec.inp &&
+        prev.inp === rec.inp && (prev.cw || 0) === (rec.cw || 0) && (prev.cw1h || 0) === (rec.cw1h || 0) &&
         prev.cap === rec.cap &&
         prev.out === rec.outp &&
         prev.created_at === rec.created_at;
@@ -5744,11 +6338,10 @@ function assignDeterministicStepEventId(rec, stepStateMap) {
         ? Math.abs(tsMs - prev.tsMs) <= 120000
         : prev.created_at === rec.created_at;
       if (modelsCompat && timeClose) {
-        if (prev.status === 'streaming') {
-          matchedPrev = prev;
-          break;
-        }
-        if (rec.status === 'final' && prev.inp === rec.inp && prev.cap === rec.cap && rec.outp >= prev.out && prev.created_at === rec.created_at) {
+        const sameInput = prev.inp === rec.inp && (prev.cw || 0) === (rec.cw || 0)
+          && (prev.cw1h || 0) === (rec.cw1h || 0) && prev.cap === rec.cap;
+        if (prev.status === 'streaming' || (sameInput && prev.created_at === rec.created_at &&
+            rec.status === 'streaming' && rec.outp <= prev.out)) {
           matchedPrev = prev;
           break;
         }
@@ -5758,8 +6351,10 @@ function assignDeterministicStepEventId(rec, stepStateMap) {
 
   if (matchedPrev) {
     rec.eventId = matchedPrev.eventId;
-    if (rec.tot > matchedPrev.tot || (rec.tot === matchedPrev.tot && rec.outp >= matchedPrev.out) || rec.status === 'final') {
+    if (!(rec.status === 'streaming' && matchedPrev.status !== 'streaming') && (rec.tot > matchedPrev.tot || (rec.tot === matchedPrev.tot && rec.outp >= matchedPrev.out) || rec.status === 'final')) {
       matchedPrev.inp = rec.inp;
+      matchedPrev.cw = rec.cw;
+      matchedPrev.cw1h = rec.cw1h;
       matchedPrev.cap = rec.cap;
       matchedPrev.out = rec.outp;
       matchedPrev.tot = rec.tot;
@@ -5789,6 +6384,8 @@ function assignDeterministicStepEventId(rec, stepStateMap) {
     normModel,
     rawModel: rec.model,
     inp: rec.inp,
+    cw: rec.cw,
+    cw1h: rec.cw1h,
     cap: rec.cap,
     out: rec.outp,
     tot: rec.tot,
@@ -5979,7 +6576,7 @@ function loadIncrementalTranscriptRecords(jobPath, st, cacheMap = transcriptFile
     committedRecords: newCommittedRecords,
     committedStepState: newCommittedStepState,
     records: fileRecords,
-    hasPendingDbMeta: undefined
+    dbSignatures: new Map()
   };
   cacheMap.set(jobPath, cacheEntry);
 
@@ -6764,6 +7361,7 @@ function extractStepMetaFromGenMetadataBlob(rawData) {
   }
   return steps.map(stepIndex => ({
     stepIndex,
+    ...(steps.length > 1 ? { stepIndices: steps } : {}),
     model: resolvedModel,
     rawModel,
     modelLabel: label,
@@ -6990,18 +7588,47 @@ function needsDbLabelEnrichment(rec) {
   return false;
 }
 
-function backfillMissingModelsFromConversationDb(records, convDir, options = {}) {
+function makeDbMetaSig(dbPath, sig) {
+  if (!dbPath || !sig) return null;
+  const norm = process.platform === 'win32' ? path.resolve(dbPath).toLowerCase() : path.resolve(dbPath);
+  const pathHash = crypto.createHash('sha256').update(norm).digest('hex').slice(0, 8);
+  return `${pathHash}:${sig}`;
+}
+
+function backfillMissingModelsFromConversationDb(records, convDir, options = {}, signatures, checkedDbSteps, persistedDbSigByCascade = null, source = 'desktop') {
   if (!Array.isArray(records) || !records.length || !convDir || options.fs || isFsMonkeyPatched()) return 0;
 
   const targetByCascade = new Map();
+  const distinctEventIdsByStep = new Map();
+  const hasSignatures = Boolean(signatures && typeof signatures.get === 'function');
+  const sigOnlyDbPaths = hasSignatures ? new Map() : null;
   for (const rec of records) {
     if (!rec || !(rec.tot > 0)) continue;
-    const needsLabel = needsDbLabelEnrichment(rec);
-    const needsMeta = !rec.modelExactId || rec.ttftSec == null || rec.streamingSec == null;
-    if (!needsLabel && !needsMeta) continue;
     if (!Number.isInteger(rec.stepIndex) || rec.stepIndex < 0) continue;
     const cid = String(rec.cascadeId || '').trim();
     if (!cid || cid.includes('..') || cid.includes('/') || cid.includes('\\')) continue;
+    const stKey = `${cid}\0${rec.stepIndex}`;
+    let idSet = distinctEventIdsByStep.get(stKey);
+    if (!idSet) { idSet = new Set(); distinctEventIdsByStep.set(stKey, idSet); }
+    idSet.add(String(rec.eventId || `${cid}#${rec.stepIndex}`));
+    const needsLabel = needsDbLabelEnrichment(rec);
+    const needsMeta = !rec.modelExactId || rec.ttftSec == null || rec.streamingSec == null;
+    const dbPath = path.join(convDir, `${cid}.db`);
+    const knownPrevSig = hasSignatures ? signatures.get(dbPath) : null;
+    const persistedMap = (!knownPrevSig && persistedDbSigByCascade) ? persistedDbSigByCascade.get(`${source}\0${cid.toLowerCase()}`) : null;
+    let hasPersistedMismatch = false;
+    if (persistedMap && persistedMap.size > 0 && !needsLabel && !needsMeta && rec.rootCascadeId) {
+      const rawCheck = getDbFileCacheSig(dbPath)?.sig;
+      const fullCheck = rawCheck ? makeDbMetaSig(dbPath, rawCheck) : null;
+      const parts = parseDbMetaSigParts(fullCheck);
+      if (parts && (!persistedMap.has(parts.pathHash) || persistedMap.get(parts.pathHash) !== parts.rawSig)) {
+        hasPersistedMismatch = true;
+      }
+    }
+    if (!needsLabel && !needsMeta && rec.rootCascadeId && !knownPrevSig && !hasPersistedMismatch) {
+      if (sigOnlyDbPaths) sigOnlyDbPaths.set(dbPath, cid);
+      continue;
+    }
     let list = targetByCascade.get(cid);
     if (!list) {
       list = [];
@@ -7009,50 +7636,167 @@ function backfillMissingModelsFromConversationDb(records, convDir, options = {})
     }
     list.push(rec);
   }
+  if (sigOnlyDbPaths && sigOnlyDbPaths.size > 0) {
+    for (const [dbPath, cid] of sigOnlyDbPaths.entries()) {
+      if (targetByCascade.has(cid)) continue;
+      const rawSig = getDbFileCacheSig(dbPath)?.sig;
+      const fullSig = rawSig ? makeDbMetaSig(dbPath, rawSig) : null;
+      if (fullSig) signatures.set(dbPath, fullSig);
+    }
+  }
   if (targetByCascade.size === 0) return 0;
+
+  const recordCheckedSteps = (dbPath, recs) => {
+    if (!checkedDbSteps) return;
+    if (typeof checkedDbSteps.get === 'function') {
+      let stepSet = checkedDbSteps.get(dbPath);
+      if (!stepSet) { stepSet = new Set(); checkedDbSteps.set(dbPath, stepSet); }
+      for (const r of recs) stepSet.add(r.stepIndex);
+    } else if (typeof checkedDbSteps.add === 'function') {
+      checkedDbSteps.add(dbPath);
+    }
+  };
 
   let filledCount = 0;
   for (const [cid, recs] of targetByCascade.entries()) {
     const dbPath = path.join(convDir, `${cid}.db`);
+    const rawSig = (signatures || persistedDbSigByCascade) ? getDbFileCacheSig(dbPath)?.sig : null;
+    const fullSig = rawSig ? makeDbMetaSig(dbPath, rawSig) : null;
+    const prevSig = signatures ? signatures.get(dbPath) : undefined;
+    const persistedMap = (!prevSig && persistedDbSigByCascade) ? persistedDbSigByCascade.get(`${source}\0${cid.toLowerCase()}`) : undefined;
+    const fullParts = parseDbMetaSigParts(fullSig);
+    const hasPersistedEntry = Boolean(persistedMap && persistedMap.size > 0 && fullParts);
+    const persistedMatchesCurrent = Boolean(hasPersistedEntry && persistedMap.has(fullParts.pathHash) && persistedMap.get(fullParts.pathHash) === fullParts.rawSig);
+    const knownSig = prevSig || (persistedMatchesCurrent ? fullSig : undefined);
+    if (fullSig && prevSig === fullSig) {
+      for (const rec of recs) { delete rec._dbRefreshed; delete rec._dbClearFields; }
+      recordCheckedSteps(dbPath, recs);
+      continue;
+    }
+    const dbChanged = Boolean(
+      (prevSig && fullSig && prevSig !== fullSig)
+      || (!prevSig && hasPersistedEntry && !persistedMatchesCurrent)
+    );
+    if (!dbChanged) {
+      const anyNeeds = recs.some(rec => needsDbLabelEnrichment(rec) || !rec.modelExactId || rec.ttftSec == null || rec.streamingSec == null || !rec.rootCascadeId);
+      if (!anyNeeds) {
+        if (fullSig && signatures) signatures.set(dbPath, fullSig);
+        recordCheckedSteps(dbPath, recs);
+        continue;
+      }
+    }
     const dbMeta = loadConversationDbMeta(dbPath, cid);
-    if (dbMeta.stepMetaMap.size === 0) continue;
+    if (dbMeta.skippedReason) {
+      if ((knownSig || dbChanged) && signatures) signatures.set(dbPath, '__dirty__');
+      continue;
+    }
+    recordCheckedSteps(dbPath, recs);
+    if (fullSig && signatures) signatures.set(dbPath, fullSig);
     for (const rec of recs) {
+      if (fullSig) {
+        rec.dbMetaSig = fullSig;
+        rec.dbMetaSigs = mergeDbMetaSigsMap(rec.dbMetaSigs, null, fullSig, true);
+      }
       const recovered = dbMeta.stepMetaMap.get(rec.stepIndex);
-      if (!recovered) continue;
+      const clearFields = [];
+      if (dbChanged) rec._dbRefreshed = true;
+      else { delete rec._dbRefreshed; delete rec._dbClearFields; }
+      if (dbMeta.subagentRole) {
+        if (dbChanged || !rec.subagentRole) rec.subagentRole = dbMeta.subagentRole;
+      } else if (dbChanged) {
+        delete rec.subagentRole;
+        clearFields.push('subagentRole');
+      }
+      if (!recovered) {
+        if (dbMeta.parentCascadeId) { if (dbChanged || !rec.parentCascadeId) rec.parentCascadeId = dbMeta.parentCascadeId; }
+        else if (dbChanged) { delete rec.parentCascadeId; clearFields.push('parentCascadeId'); }
+        if (dbMeta.rootCascadeId) { if (dbChanged || !rec.rootCascadeId) rec.rootCascadeId = dbMeta.rootCascadeId; }
+        else if (dbChanged) { delete rec.rootCascadeId; clearFields.push('rootCascadeId'); }
+        if (dbMeta.subagentType) { if (dbChanged || !rec.subagentType) rec.subagentType = dbMeta.subagentType; }
+        else if (dbChanged) { delete rec.subagentType; clearFields.push('subagentType'); }
+        if (dbChanged) {
+          if (!rec._hasExplicitId || rec.responseId) { delete rec.responseId; clearFields.push('responseId'); }
+          if (rec._dbSpeedTtft || (!rec._fromTranscriptTtft && rec.ttftSec != null)) { delete rec.ttftSec; delete rec._dbSpeedTtft; clearFields.push('ttftSec'); }
+          else if (rec._dbSpeedTtft || !rec._fromTranscriptTtft) { clearFields.push('ttftSec'); }
+          if (rec._dbSpeedStream || (!rec._fromTranscriptStream && rec.streamingSec != null)) { delete rec.streamingSec; delete rec._dbSpeedStream; clearFields.push('streamingSec', 'streamingTps'); }
+          else if (rec._dbSpeedStream || !rec._fromTranscriptStream) { clearFields.push('streamingSec', 'streamingTps'); }
+          if ((clearFields.includes('ttftSec') || clearFields.includes('streamingSec')) && rec.ttftSec == null && rec.streamingSec == null) {
+            clearFields.push('durationSec', 'tps', 'streamingTps');
+          }
+          const uniqClear = Array.from(new Set(clearFields));
+          if (uniqClear.length) rec._dbClearFields = uniqClear;
+          else delete rec._dbClearFields;
+        }
+        continue;
+      }
       let modelOrLabelFilled = false;
-      if (recovered.model && (!rec.model || (/^model_/i.test(rec.model) && recovered.model !== rec.model))) {
+      if (recovered.model && (dbChanged || !rec.model || (/^model_/i.test(rec.model) && recovered.model !== rec.model))) {
         rec.model = recovered.model;
         modelOrLabelFilled = true;
       }
-      if (!rec.modelExactId && recovered.modelExactId) {
-        rec.modelExactId = recovered.modelExactId;
+      if (recovered.modelExactId) {
+        if (dbChanged || !rec.modelExactId) rec.modelExactId = recovered.modelExactId;
+      } else if (dbChanged && recovered.model) {
+        delete rec.modelExactId;
+        clearFields.push('modelExactId');
       }
-      if (!rec.requestedModel && recovered.requestedModel) {
+      if ((dbChanged || !rec.requestedModel) && recovered.requestedModel) {
         rec.requestedModel = recovered.requestedModel;
       }
       const recoveredLabel = recovered.modelLabel || (recovered.model && /[A-Z\s()]/.test(recovered.model) ? recovered.model : '');
-      if (!rec.modelLabel && recoveredLabel) {
-        rec.modelLabel = recoveredLabel;
-        modelOrLabelFilled = true;
+      if (recoveredLabel) {
+        if (dbChanged || !rec.modelLabel) {
+          rec.modelLabel = recoveredLabel;
+          modelOrLabelFilled = true;
+        }
+      } else if (dbChanged && recovered.model) {
+        delete rec.modelLabel;
+        clearFields.push('modelLabel');
       }
       if (modelOrLabelFilled) filledCount++;
-      if (rec.ttftSec == null && recovered.ttftSec != null) {
+      if ((dbChanged || rec.ttftSec == null) && recovered.ttftSec != null) {
         rec.ttftSec = recovered.ttftSec;
+        rec._dbSpeedTtft = true;
+      } else if (dbChanged && (rec._dbSpeedTtft || !rec._fromTranscriptTtft)) {
+        delete rec.ttftSec;
+        delete rec._dbSpeedTtft;
+        clearFields.push('ttftSec');
       }
-      if (rec.streamingSec == null && recovered.streamingSec != null) {
+      if ((dbChanged || rec.streamingSec == null) && recovered.streamingSec != null) {
         rec.streamingSec = recovered.streamingSec;
+        rec._dbSpeedStream = true;
+      } else if (dbChanged && (rec._dbSpeedStream || !rec._fromTranscriptStream)) {
+        delete rec.streamingSec;
+        delete rec._dbSpeedStream;
+        clearFields.push('streamingSec', 'streamingTps');
       }
-      if (!rec.responseId && recovered.responseId) {
+      if (dbChanged && (clearFields.includes('ttftSec') || clearFields.includes('streamingSec')) && rec.ttftSec == null && rec.streamingSec == null) {
+        clearFields.push('durationSec', 'tps', 'streamingTps');
+      }
+      const stepOcc = distinctEventIdsByStep.get(`${cid}\0${rec.stepIndex}`)?.size || 1;
+      if (stepOcc === 1 && recovered.responseId && (dbChanged || !rec.responseId)) {
         rec.responseId = recovered.responseId;
+      } else if (dbChanged && stepOcc === 1 && !recovered.responseId) {
+        delete rec.responseId;
+        clearFields.push('responseId');
       }
-      if (!rec.parentCascadeId && (recovered.parentCascadeId || dbMeta.parentCascadeId)) {
-        rec.parentCascadeId = recovered.parentCascadeId || dbMeta.parentCascadeId;
+      if (stepOcc === 1 && Array.isArray(recovered.stepIndices) && recovered.stepIndices.length > 1
+          && (recovered.responseId === rec.eventId || (rec.responseId && recovered.responseId === rec.responseId))) {
+        rec.stepIndices = recovered.stepIndices;
       }
-      if (!rec.rootCascadeId && (recovered.rootCascadeId || dbMeta.rootCascadeId)) {
-        rec.rootCascadeId = recovered.rootCascadeId || dbMeta.rootCascadeId;
-      }
-      if (!rec.subagentType && (recovered.subagentType || dbMeta.subagentType)) {
-        rec.subagentType = recovered.subagentType || dbMeta.subagentType;
+      const nextParent = recovered.parentCascadeId || dbMeta.parentCascadeId;
+      if (nextParent) { if (dbChanged || !rec.parentCascadeId) rec.parentCascadeId = nextParent; }
+      else if (dbChanged) { delete rec.parentCascadeId; clearFields.push('parentCascadeId'); }
+      const nextRoot = recovered.rootCascadeId || dbMeta.rootCascadeId;
+      if (nextRoot) { if (dbChanged || !rec.rootCascadeId) rec.rootCascadeId = nextRoot; }
+      else if (dbChanged) { delete rec.rootCascadeId; clearFields.push('rootCascadeId'); }
+      const nextSubType = recovered.subagentType || dbMeta.subagentType;
+      if (nextSubType) { if (dbChanged || !rec.subagentType) rec.subagentType = nextSubType; }
+      else if (dbChanged) { delete rec.subagentType; clearFields.push('subagentType'); }
+      if (dbChanged) {
+        const uniqClear = Array.from(new Set(clearFields));
+        if (uniqClear.length) rec._dbClearFields = uniqClear;
+        else delete rec._dbClearFields;
       }
     }
   }
@@ -7330,9 +8074,13 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
     }
   }
 
+  const scanTodayKey = formatLocalDateKey(new Date());
   let earliestDate = archiveV2.firstUseDate || legacyV1Archive.firstUseDate || null;
+  if (earliestDate && (!/^\d{4}-\d{2}-\d{2}$/.test(earliestDate) || earliestDate > scanTodayKey)) {
+    earliestDate = null;
+  }
   const registerDate = (dateStr) => {
-    if (dateStr && /^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+    if (dateStr && /^\d{4}-\d{2}-\d{2}$/.test(dateStr) && dateStr <= scanTodayKey) {
       if (!earliestDate || dateStr < earliestDate) earliestDate = dateStr;
     }
   };
@@ -7480,6 +8228,23 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
   const crossCmdAgg = new Map();
   const crossSkillAgg = new Map();
   const sessionMetaHints = new Map();
+  const checkedDbSteps = new Map();
+  const persistedDbSigByCascade = new Map();
+  try {
+    const preCalls = loadPricingLedger(agDir, options.readOnly ? { readOnly: true } : undefined).calls || {};
+    for (const c of Object.values(preCalls)) {
+      if (!c || !c.cascadeId || (!c.dbMetaSig && !c.dbMetaSigs)) continue;
+      const k = `${c.source || 'desktop'}\0${String(c.cascadeId).toLowerCase()}`;
+      let map = persistedDbSigByCascade.get(k);
+      if (!map) { map = new Map(); persistedDbSigByCascade.set(k, map); }
+      const merged = mergeDbMetaSigsMap(c.dbMetaSigs, null, c.dbMetaSig, true);
+      if (merged) {
+        for (const [ph, rs] of Object.entries(merged)) {
+          if (!map.has(ph)) map.set(ph, rs);
+        }
+      }
+    }
+  } catch { }
 
   for (let jIdx = 0; jIdx < transcriptJobs.length; jIdx++) {
     const job = transcriptJobs[jIdx];
@@ -7491,21 +8256,8 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
       const loaded = loadIncrementalTranscriptRecords(job.path, st, transcriptFileCache);
       const fileRecords = loaded.records;
 
-      if (loaded.mode === 'cache-hit') {
-        if (loaded.cachedEntry && loaded.cachedEntry.hasPendingDbMeta !== false) {
-          backfillMissingModelsFromConversationDb(fileRecords, job.convDir, options);
-          loaded.cachedEntry.hasPendingDbMeta = fileRecords.some(
-            r => r && r.tot > 0 && (needsDbLabelEnrichment(r) || !r.modelExactId || r.ttftSec == null || r.streamingSec == null)
-          );
-        }
-      } else {
-        backfillMissingModelsFromConversationDb(fileRecords, job.convDir, options);
-        if (loaded.cachedEntry) {
-          loaded.cachedEntry.hasPendingDbMeta = fileRecords.some(
-            r => r && r.tot > 0 && (needsDbLabelEnrichment(r) || !r.modelExactId || r.ttftSec == null || r.streamingSec == null)
-          );
-        }
-      }
+      // Cache negative lookups per (dbPath, stepIndex). A changed DB/WAL signature always retries enrichment.
+      backfillMissingModelsFromConversationDb(fileRecords, job.convDir, options, loaded.cachedEntry?.dbSignatures, checkedDbSteps, persistedDbSigByCascade, job.source);
 
       const jobConvNorm = job.convDir ? (process.platform === 'win32' ? path.resolve(job.convDir).toLowerCase() : path.resolve(job.convDir)) : '';
       const jobCidMatch = String(job.path || '').match(/[\\/]brain[\\/]([^\\/]+)[\\/]/i);
@@ -7552,19 +8304,23 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
             sa.byDate[dateKey] = (sa.byDate[dateKey] || 0) + 1;
           }
         }
-        if (!rec.tot || !rec.eventId) continue;
+        if (!rec.eventId || (!rec.tot && !isFailedOrCanceledCall(rec))) continue;
 
-        const existingReq = seenEvents.get(rec.eventId);
+        const eventDedupKey = `${job.source || 'desktop'}\0${rec.eventId}`;
+        const existingReq = seenEvents.get(eventDedupKey);
         if (existingReq) {
+          if (staleCallState(existingReq, rec)) continue;
           // 跨根/流式重复事件绝不重复累加 Token；仅当新行包含更完整用量、流式终态或更优模型标识时就地更新原记录
           const isTerminalTransition = existingReq.status === 'streaming' && rec.status && rec.status !== 'streaming';
           const isErrorRecoveryTransition = isFailedOrCanceledCall(existingReq) && rec.status === 'final' && !rec.error && (!rec.outcomeStatus || rec.outcomeStatus === 'success');
           const isUsageUpdated = (
+            compareSourceRevision(rec.sourceRevision, existingReq.sourceRevision) > 0 ||
             rec.tot > existingReq.totalTokens ||
             (rec.tot === existingReq.totalTokens && rec.outp > existingReq.outputTokens) ||
-            ((isTerminalTransition || isErrorRecoveryTransition) && rec.tot >= existingReq.totalTokens)
+            isTerminalTransition || isErrorRecoveryTransition
           );
           if (isUsageUpdated) {
+            if (rec.sourceRevision != null) existingReq.sourceRevision = rec.sourceRevision;
             existingReq.inputTokens = rec.inp;
             if (rec.cw > 0) {
               existingReq.cacheWriteTokens = rec.cw;
@@ -7592,7 +8348,7 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
               delete existingReq.error;
               delete existingReq.errorClassification;
               delete existingReq.failedCostUSD;
-              existingReq.outcomeStatus = 'success';
+              if (rec.outcomeStatus || isErrorRecoveryTransition) existingReq.outcomeStatus = 'success';
             } else {
               if (rec.outcomeStatus) existingReq.outcomeStatus = rec.outcomeStatus;
               if (rec.error) existingReq.error = rec.error;
@@ -7600,19 +8356,92 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
             existingReq.date = dateKey;
             if (rec.created_at) existingReq.created_at = rec.created_at;
             existingReq.timestamp = parsedDate.getTime();
-          } else if (rec.status === 'canceled' || rec.status === 'failed') {
+          } else if (isFailedOrCanceledCall(rec)) {
             existingReq.status = rec.status;
-            if (rec.outcomeStatus) existingReq.outcomeStatus = rec.outcomeStatus;
+            existingReq.outcomeStatus = rec.outcomeStatus || 'failed';
             if (rec.error) existingReq.error = rec.error;
           }
-          if (getCollectorModelRank(rec.model) > getCollectorModelRank(existingReq.model)) {
+          if (rec.dbMetaSigs || rec.dbMetaSig) {
+            const nextSigs = mergeDbMetaSigsMap(existingReq.dbMetaSigs, rec.dbMetaSigs, rec.dbMetaSig, Boolean(rec._dbRefreshed));
+            if (nextSigs) existingReq.dbMetaSigs = nextSigs;
+            if (!existingReq.dbMetaSig && rec.dbMetaSig) existingReq.dbMetaSig = rec.dbMetaSig;
+          }
+          if (rec._dbRefreshed) {
+            existingReq._dbRefreshed = true;
+            if (rec.dbMetaSig) existingReq.dbMetaSig = rec.dbMetaSig;
+            if (Array.isArray(rec._dbClearFields) && rec._dbClearFields.length) {
+              const mergedClear = new Set(Array.isArray(existingReq._dbClearFields) ? existingReq._dbClearFields : []);
+              for (const cf of rec._dbClearFields) mergedClear.add(cf);
+              existingReq._dbClearFields = Array.from(mergedClear);
+            }
+            if (rec.responseId) existingReq.responseId = rec.responseId;
+            else if (Array.isArray(rec._dbClearFields) && rec._dbClearFields.includes('responseId')) delete existingReq.responseId;
+            if (rec.model && !/^model_/i.test(rec.model)) {
+              existingReq.model = rec.model;
+              existingReq.modelKey = normalizeModelId(rec.model);
+            }
+            if (rec.modelExactId) existingReq.modelExactId = rec.modelExactId;
+            else if (Array.isArray(rec._dbClearFields) && rec._dbClearFields.includes('modelExactId')) delete existingReq.modelExactId;
+            if (rec.modelLabel) existingReq.modelLabel = rec.modelLabel;
+            else if (Array.isArray(rec._dbClearFields) && rec._dbClearFields.includes('modelLabel')) delete existingReq.modelLabel;
+            for (const rf of dbRefreshableRelFields) {
+              if (rec[rf]) existingReq[rf] = rec[rf];
+              else if (Array.isArray(rec._dbClearFields) && rec._dbClearFields.includes(rf)) delete existingReq[rf];
+            }
+            if (existingReq.parentCascadeId) existingReq.agentRole = 'subagent';
+            else if (Array.isArray(rec._dbClearFields) && rec._dbClearFields.includes('parentCascadeId') && existingReq.agentRole === 'subagent') delete existingReq.agentRole;
+            if (rec.ttftSec != null) existingReq.ttftSec = rec.ttftSec;
+            else if (Array.isArray(rec._dbClearFields) && rec._dbClearFields.includes('ttftSec')) delete existingReq.ttftSec;
+            if (rec.streamingSec != null) existingReq.streamingSec = rec.streamingSec;
+            else if (Array.isArray(rec._dbClearFields) && rec._dbClearFields.includes('streamingSec')) {
+              delete existingReq.streamingSec;
+              delete existingReq.streamingTps;
+            }
+            if (existingReq.ttftSec == null && existingReq.streamingSec == null) {
+              if (Array.isArray(rec._dbClearFields) && (rec._dbClearFields.includes('ttftSec') || rec._dbClearFields.includes('streamingSec'))) {
+                delete existingReq.durationSec;
+                delete existingReq.tps;
+                delete existingReq.streamingTps;
+              }
+            } else {
+              const dSum = (existingReq.ttftSec != null && existingReq.streamingSec != null)
+                ? Number((Number(existingReq.ttftSec) + Number(existingReq.streamingSec)).toFixed(4))
+                : Number((existingReq.streamingSec ?? existingReq.ttftSec));
+              if (Number.isFinite(dSum) && dSum > 0) {
+                existingReq.durationSec = dSum;
+                if (existingReq.outputTokens > 0) existingReq.tps = Number((existingReq.outputTokens / dSum).toFixed(1));
+                else delete existingReq.tps;
+              } else {
+                delete existingReq.durationSec;
+                delete existingReq.tps;
+              }
+              if (existingReq.outputTokens > 0 && existingReq.streamingSec > 0) {
+                existingReq.streamingTps = Number((existingReq.outputTokens / existingReq.streamingSec).toFixed(1));
+              } else {
+                delete existingReq.streamingTps;
+              }
+            }
+          }
+          const existingDbRefreshed = Boolean(existingReq._dbRefreshed);
+          const staleAfterDbRefresh = existingDbRefreshed && !rec._dbRefreshed;
+          const existingClearSet = (existingDbRefreshed && Array.isArray(existingReq._dbClearFields))
+            ? new Set(existingReq._dbClearFields)
+            : null;
+          if (!staleAfterDbRefresh && getCollectorModelRank(rec.model) > getCollectorModelRank(existingReq.model)) {
             existingReq.model = rec.model;
             existingReq.modelKey = normalizeModelId(rec.model);
           }
           if (!existingReq.requestedModel && rec.requestedModel) existingReq.requestedModel = rec.requestedModel;
-          if (!existingReq.modelExactId && rec.modelExactId) existingReq.modelExactId = rec.modelExactId;
-          if (!existingReq.modelLabel && rec.modelLabel) existingReq.modelLabel = rec.modelLabel;
-          if (isUsageUpdated || rec.status === 'canceled' || rec.status === 'failed' || getCollectorModelRank(rec.model) >= getCollectorModelRank(existingReq.model)) {
+          if (!rec._dbRefreshed && !staleAfterDbRefresh) {
+            for (const rf of dbRefreshableRelFields) {
+              if (!existingReq[rf] && rec[rf] && !existingClearSet?.has(rf)) existingReq[rf] = rec[rf];
+            }
+            if (!existingReq.agentRole && existingReq.parentCascadeId) existingReq.agentRole = 'subagent';
+          }
+          if (!existingReq.responseId && rec.responseId && !existingClearSet?.has('responseId') && !staleAfterDbRefresh) existingReq.responseId = rec.responseId;
+          if (!existingReq.modelExactId && rec.modelExactId && !existingClearSet?.has('modelExactId') && !staleAfterDbRefresh) existingReq.modelExactId = rec.modelExactId;
+          if (!existingReq.modelLabel && rec.modelLabel && !existingClearSet?.has('modelLabel') && !staleAfterDbRefresh) existingReq.modelLabel = rec.modelLabel;
+          if (rec._dbRefreshed || isUsageUpdated || isFailedOrCanceledCall(rec) || (!staleAfterDbRefresh && getCollectorModelRank(rec.model) >= getCollectorModelRank(existingReq.model))) {
             const enrichedCost = calculateRequestApiCost(existingReq);
             if (enrichedCost.isPriced && enrichedCost.modelKey) existingReq.modelKey = enrichedCost.modelKey;
             existingReq.isPriced = enrichedCost.isPriced;
@@ -7624,18 +8453,18 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
               delete existingReq.failedCostUSD;
             }
           }
-          if (existingReq.ttftSec == null && rec.ttftSec != null) existingReq.ttftSec = rec.ttftSec;
-          if (existingReq.streamingSec == null && rec.streamingSec != null) existingReq.streamingSec = rec.streamingSec;
-          if (existingReq.durationSec == null && (existingReq.ttftSec != null || existingReq.streamingSec != null)) {
+          if (existingReq.ttftSec == null && rec.ttftSec != null && !existingClearSet?.has('ttftSec')) existingReq.ttftSec = rec.ttftSec;
+          if (existingReq.streamingSec == null && rec.streamingSec != null && !existingClearSet?.has('streamingSec')) existingReq.streamingSec = rec.streamingSec;
+          if (existingReq.durationSec == null && !existingClearSet?.has('durationSec') && (existingReq.ttftSec != null || existingReq.streamingSec != null)) {
             const dSum = (existingReq.ttftSec != null && existingReq.streamingSec != null)
               ? Number((Number(existingReq.ttftSec) + Number(existingReq.streamingSec)).toFixed(4))
               : Number((existingReq.streamingSec ?? existingReq.ttftSec));
             if (Number.isFinite(dSum) && dSum > 0) existingReq.durationSec = dSum;
           }
-          if (existingReq.tps == null && existingReq.outputTokens > 0 && existingReq.durationSec > 0) {
+          if (existingReq.tps == null && !existingClearSet?.has('tps') && existingReq.outputTokens > 0 && existingReq.durationSec > 0) {
             existingReq.tps = Number((existingReq.outputTokens / existingReq.durationSec).toFixed(1));
           }
-          if (existingReq.streamingTps == null && existingReq.outputTokens > 0 && existingReq.streamingSec > 0) {
+          if (existingReq.streamingTps == null && !existingClearSet?.has('streamingTps') && !existingClearSet?.has('streamingSec') && existingReq.outputTokens > 0 && existingReq.streamingSec > 0) {
             existingReq.streamingTps = Number((existingReq.outputTokens / existingReq.streamingSec).toFixed(1));
           }
           // 若两个不同 convDir 下的非 UUID 同名会话共享同一真实 responseId（非 step 拼接键），证明是同一镜像会话
@@ -7691,10 +8520,15 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
         const reqObj = {
           callId: rec.eventId,
           ...(rec.responseId ? { responseId: rec.responseId } : {}),
+          ...(rec.dbMetaSig ? { dbMetaSig: rec.dbMetaSig } : {}),
+          ...(rec.dbMetaSigs ? { dbMetaSigs: rec.dbMetaSigs } : {}),
+          ...(rec._dbRefreshed ? { _dbRefreshed: true } : {}),
+          ...(rec._dbRefreshed && Array.isArray(rec._dbClearFields) && rec._dbClearFields.length ? { _dbClearFields: rec._dbClearFields } : {}),
           source: job.source,
           _convDirNorm: jobConvNorm,
           cascadeId: rec.cascadeId,
           stepIndex: rec.stepIndex,
+          ...(rec.stepIndices ? { stepIndices: rec.stepIndices } : {}),
           ...(rec.requestedModel ? { requestedModel: rec.requestedModel } : {}),
           model: rec.model,
           ...(rec.modelExactId ? { modelExactId: rec.modelExactId } : {}),
@@ -7705,7 +8539,9 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
           ...(recTps !== null ? { tps: recTps } : {}),
           ...(recStreamingTps !== null ? { streamingTps: recStreamingTps } : {}),
           ...(rec.error ? { error: rec.error } : {}),
-          ...(rec.parentCascadeId ? { parentCascadeId: rec.parentCascadeId } : {}),
+          ...(rec.parentCascadeId ? { parentCascadeId: rec.parentCascadeId, agentRole: 'subagent' } : {}),
+          ...(rec.rootCascadeId ? { rootCascadeId: rec.rootCascadeId } : {}),
+          ...(rec.subagentRole ? { subagentRole: rec.subagentRole } : {}),
           ...(rec.subagentType ? { subagentType: rec.subagentType } : {}),
           modelKey,
           inputTokens: rec.inp,
@@ -7717,6 +8553,7 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
           thinkingTokens: rec.thinking,
           totalTokens: rec.tot,
           status: rec.status || 'final',
+          ...(rec.sourceRevision != null ? { sourceRevision: rec.sourceRevision } : {}),
           ...(rec.outcomeStatus ? { outcomeStatus: rec.outcomeStatus } : {}),
           isEstimated: false,
           date: dateKey,
@@ -7734,7 +8571,7 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
           reqObj.failedCostUSD = costCalc.costUSD;
         }
 
-        seenEvents.set(rec.eventId, reqObj);
+        seenEvents.set(eventDedupKey, reqObj);
         recentRequests.push(reqObj);
       }
     } catch { }
@@ -7829,19 +8666,30 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
 
   // 8. 结合持久化逐请求账本与本次扫描调用：先与既有账本做双阶段 1-to-1 对齐与富化，再将所有未匹配的真实扫描调用（含未计价模型）落盘保留
   const ledgerReadOpt = options.readOnly ? { readOnly: true } : undefined;
-  const initialCallsMap = loadPricingLedger(agDir, ledgerReadOpt).calls || {};
+  const initialCallsMap = { ...loadPricingLedger(agDir, ledgerReadOpt).calls };
+  const movedOccurrences = alignTranscriptOccurrences(initialCallsMap, recentRequests);
   const matchedTranscriptReqs = new Set();
   const matchedLedgerKeys = new Set();
   const callEffectiveDate = new Map();
   const reqsByCallId = new Map();
+  const reqsByResponseId = new Map();
   const reqsByStepKey = new Map();
 
   for (const r of recentRequests) {
     if (r.callId) {
-      const rId = String(r.callId);
+      const rId = `${r.source || 'desktop'}\0${String(r.callId)}`;
       let list = reqsByCallId.get(rId);
       if (!list) { list = []; reqsByCallId.set(rId, list); }
       list.push(r);
+    }
+    const rRespIds = new Set();
+    if (r.responseId && !isStepFallbackCallId(String(r.responseId), r.cascadeId)) rRespIds.add(String(r.responseId));
+    if (r.callId && !isStepFallbackCallId(String(r.callId), r.cascadeId)) rRespIds.add(String(r.callId));
+    for (const rRespId of rRespIds) {
+      const rpKey = `${r.source || 'desktop'}:${String(r.cascadeId || '').toLowerCase()}\0${rRespId}`;
+      let rpList = reqsByResponseId.get(rpKey);
+      if (!rpList) { rpList = []; reqsByResponseId.set(rpKey, rpList); }
+      rpList.push(r);
     }
     if (r.cascadeId && r.stepIndex !== null && r.stepIndex !== undefined) {
       const sKey = `${r.source || 'desktop'}:${String(r.cascadeId).toLowerCase()}#${r.stepIndex}`;
@@ -7878,9 +8726,13 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
 
   // 严格规则：仅允许“合成键 <-> 真实 ID”（或合成键之间）通过 stepIndex / 用量指纹兜底关联，严禁两条不同真实 ID 跨绑
   const canFallbackLink = (ledgerKey, c, cidKey, reqItem) => {
-    const cIsFallback = isStepFallbackCallId(ledgerKey, c.cascadeId) || isStepFallbackCallId(cidKey, c.cascadeId);
+    const rawLedgerKey = unwrapSourceScopedLedgerKey(ledgerKey).rawCallId;
+    const rawCidKey = unwrapSourceScopedLedgerKey(cidKey).rawCallId;
+    const cIsFallback = isStepFallbackCallId(rawLedgerKey, c.cascadeId) || isStepFallbackCallId(rawCidKey, c.cascadeId);
     const rId = String(reqItem.callId || '');
     const rIsFallback = !rId || isStepFallbackCallId(rId, reqItem.cascadeId);
+    if (c.mergedFallbackKey && rIsFallback && c.mergedFallbackKey !== rId) return false;
+    if (cIsFallback && rIsFallback && rawCidKey !== rId) return false;
     return cIsFallback || rIsFallback;
   };
 
@@ -7907,52 +8759,78 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
   const ledgerEnrichmentCalls = [];
   const inMemoryEnrichments = new Map();
   const matchedReqByCallKey = new Map();
+  const claimedTargetSource = new Map();
 
   const applyTranscriptMatch = (ledgerKey, c, cidKey, matched) => {
-    const cIsFallback = isStepFallbackCallId(ledgerKey, c.cascadeId) || isStepFallbackCallId(cidKey, c.cascadeId);
-    const mId = String(matched.callId || '');
+    const rawLedgerKey = unwrapSourceScopedLedgerKey(ledgerKey).rawCallId;
+    const rawCidKey = unwrapSourceScopedLedgerKey(String(cidKey || rawLedgerKey)).rawCallId;
+    const cIsFallback = isStepFallbackCallId(rawLedgerKey, c.cascadeId) || isStepFallbackCallId(rawCidKey, c.cascadeId);
+    const mId = unwrapSourceScopedLedgerKey(String(matched.callId || '')).rawCallId;
     const mIsFallback = !mId || isStepFallbackCallId(mId, matched.cascadeId);
-    const targetCallId = (cIsFallback && !mIsFallback) ? mId : cidKey;
+    const targetCallId = (cIsFallback && !mIsFallback) ? mId : rawCidKey;
+    const cSrc = c.source || matched.source || 'desktop';
+    const keyChanged = targetCallId !== rawLedgerKey;
+    let targetStorageKey = keyChanged
+      ? resolveLedgerStorageKey(initialCallsMap, targetCallId, cSrc)
+      : ledgerKey;
+    if (keyChanged && claimedTargetSource.has(targetStorageKey) && claimedTargetSource.get(targetStorageKey) !== cSrc) {
+      targetStorageKey = makeSourceScopedLedgerKey(cSrc, targetCallId);
+    }
+    claimedTargetSource.set(targetStorageKey, cSrc);
 
     matchedReqByCallKey.set(ledgerKey, matched);
-    if (targetCallId) matchedReqByCallKey.set(targetCallId, matched);
+    if (targetStorageKey && targetStorageKey !== ledgerKey) matchedReqByCallKey.set(targetStorageKey, matched);
 
     const uC = getCallTokenBreakdown(c);
     const merged = mergeSameCallRecords(c, matched, targetCallId, null, false, true);
     const uMerged = getCallTokenBreakdown(merged);
 
-    const keyChanged = targetCallId !== ledgerKey;
-    const modelEnriched = getCollectorModelRank(merged.model) > getCollectorModelRank(c.model);
-    const usageEnriched = uMerged.tot > uC.tot || (uMerged.tot === uC.tot && uMerged.out > uC.out);
+    const dbRefreshed = Boolean(matched._dbRefreshed);
+    const dbClearFields = dbRefreshed && Array.isArray(matched._dbClearFields) && matched._dbClearFields.length
+      ? matched._dbClearFields
+      : null;
+    const fallbackAligned = movedOccurrences.has(ledgerKey);
+    const mergedWithDbFlags = (dbRefreshed || fallbackAligned)
+      ? {
+        ...merged,
+        ...(dbRefreshed ? { _dbRefreshed: true, ...(dbClearFields ? { _dbClearFields: dbClearFields } : {}) } : {}),
+        ...(fallbackAligned ? { _fallbackKeyAligned: true } : {})
+      }
+      : merged;
+    const modelEnriched = Boolean(dbRefreshed && (merged.model !== c.model || merged.modelLabel !== c.modelLabel || merged.modelExactId !== c.modelExactId))
+      || getCollectorModelRank(merged.model) > getCollectorModelRank(c.model);
+    const usageEnriched = uMerged.tot !== uC.tot || uMerged.out !== uC.out || ledgerUsageKey(uMerged) !== ledgerUsageKey(uC);
     const stepEnriched = (c.stepIndex === null || c.stepIndex === undefined) && merged.stepIndex !== null && merged.stepIndex !== undefined;
     const cascadeEnriched = !c.cascadeId && Boolean(merged.cascadeId);
     const dateEnriched = String(c.date || '') !== String(merged.date || '')
       || String(c.created_at || '') !== String(merged.created_at || '')
       || Boolean(c.dateIsProvisional) !== Boolean(merged.dateIsProvisional);
-    const statusEnriched = String(c.status || '') !== String(merged.status || '');
+    const statusEnriched = addsRelation(c, mergedWithDbFlags) || extractSourceRevision(c) !== extractSourceRevision(merged) || String(c.status || '') !== String(merged.status || '')
+      || merged.outcomeStatus !== c.outcomeStatus || formatErrorValueToText(merged.error) !== formatErrorValueToText(c.error);
     const pricingEnriched = Boolean(c.isPriced) !== Boolean(merged.isPriced) || Number(c.costUSD || 0) !== Number(merged.costUSD || 0);
     const mergedExactKey = String(merged.modelExactId || resolveStableModelId(merged) || merged.model || '').trim().toLowerCase();
     const speedCutoffTs = mergedExactKey ? (speedSampleMinTsByModel.get(mergedExactKey) ?? 0) : 0;
     const withinSpeedWindow = !speedCutoffTs || getCallSortTimestamp(merged) >= speedCutoffTs;
-    const speedEnriched = withinSpeedWindow && (
-      (c.ttftSec == null && merged.ttftSec != null)
-      || (c.streamingSec == null && merged.streamingSec != null)
-      || (c.durationSec == null && merged.durationSec != null)
-      || (c.streamingSec == null && merged.streamingSec != null && Number(merged.durationSec) > Number(c.durationSec || 0))
-      || (c.tps == null && merged.tps != null)
-      || (c.streamingTps == null && merged.streamingTps != null)
-    );
+    const speedEnriched = (dbRefreshed && (c.ttftSec !== merged.ttftSec || c.streamingSec !== merged.streamingSec || c.durationSec !== merged.durationSec || c.tps !== merged.tps || c.streamingTps !== merged.streamingTps))
+      || (withinSpeedWindow && (
+        (c.ttftSec == null && merged.ttftSec != null)
+        || (c.streamingSec == null && merged.streamingSec != null)
+        || (c.durationSec == null && merged.durationSec != null)
+        || (c.streamingSec == null && merged.streamingSec != null && Number(merged.durationSec) > Number(c.durationSec || 0))
+        || (c.tps == null && merged.tps != null)
+        || (c.streamingTps == null && merged.streamingTps != null)
+      ));
 
-    if (keyChanged || modelEnriched || usageEnriched || stepEnriched || cascadeEnriched || dateEnriched || statusEnriched || pricingEnriched || speedEnriched) {
-      ledgerEnrichmentCalls.push(merged);
-      inMemoryEnrichments.set(ledgerKey, { targetCallId, merged });
+    if (fallbackAligned || keyChanged || modelEnriched || usageEnriched || stepEnriched || cascadeEnriched || dateEnriched || statusEnriched || pricingEnriched || speedEnriched) {
+      ledgerEnrichmentCalls.push(mergedWithDbFlags);
+      inMemoryEnrichments.set(ledgerKey, { targetCallId, source: merged.source || c.source || 'desktop', merged, dbRefreshed, dbClearFields, fallbackAligned });
     }
     const effectiveDateVal = merged.date || matched.date || c.date || null;
     matchedLedgerKeys.add(ledgerKey);
     callEffectiveDate.set(ledgerKey, effectiveDateVal);
-    if (targetCallId !== ledgerKey) {
-      matchedLedgerKeys.add(targetCallId);
-      callEffectiveDate.set(targetCallId, effectiveDateVal);
+    if (targetStorageKey && targetStorageKey !== ledgerKey) {
+      matchedLedgerKeys.add(targetStorageKey);
+      callEffectiveDate.set(targetStorageKey, effectiveDateVal);
     }
   };
 
@@ -7960,10 +8838,12 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
   const unmatchedAfterExactId = [];
   for (const [ledgerKey, c] of Object.entries(initialCallsMap)) {
     if (!c) continue;
-    const cidKey = String(c.callId || ledgerKey);
-    let matched = takeUnmatchedReq(reqsByCallId.get(cidKey));
-    if (!matched && cidKey !== ledgerKey) {
-      matched = takeUnmatchedReq(reqsByCallId.get(ledgerKey));
+    const cSrc = c.source || 'desktop';
+    const rawLedgerKey = unwrapSourceScopedLedgerKey(ledgerKey).rawCallId;
+    const cidKey = unwrapSourceScopedLedgerKey(String(c.callId || rawLedgerKey)).rawCallId;
+    let matched = takeUnmatchedReq(reqsByCallId.get(`${cSrc}\0${cidKey}`));
+    if (!matched && cidKey !== rawLedgerKey) {
+      matched = takeUnmatchedReq(reqsByCallId.get(`${cSrc}\0${rawLedgerKey}`));
     }
     if (matched) {
       applyTranscriptMatch(ledgerKey, c, cidKey, matched);
@@ -7972,10 +8852,50 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
     }
   }
 
+  // Pass 1A-resp: 共享显式 responseId 的跨步对齐（D2.2）
+  const unmatchedAfterRespId = [];
+  for (const [ledgerKey, c] of unmatchedAfterExactId) {
+    const rawLedgerKey = unwrapSourceScopedLedgerKey(ledgerKey).rawCallId;
+    const cidKey = unwrapSourceScopedLedgerKey(String(c.callId || rawLedgerKey)).rawCallId;
+    const cSrc = c.source || 'desktop';
+    const cCid = String(c.cascadeId || '').toLowerCase();
+    let matched = null;
+    for (const idCand of [cidKey, rawLedgerKey, c.responseId]) {
+      if (!idCand || isStepFallbackCallId(String(idCand), c.cascadeId)) continue;
+      const respList = reqsByResponseId.get(`${cSrc}:${cCid}\0${String(idCand)}`) || [];
+      const avail = respList.filter(item => !matchedTranscriptReqs.has(item)
+        && (!c.mergedFallbackKey || !isStepFallbackCallId(item.callId, item.cascadeId) || c.mergedFallbackKey === item.callId)
+        && areCallRecordsModelCompatible(c, item)
+        && areLedgerCallTimestampsCompatible(c, item));
+      if (avail.length === 1) {
+        const cRev = extractSourceRevision(c);
+        const rRev = extractSourceRevision(avail[0]);
+        const hasDistinctRev = cRev !== null && rRev !== null && cRev !== rRev;
+        if (hasDistinctRev || isConfirmableSingleStepMatch(c, avail[0])) {
+          matched = avail[0];
+        }
+      } else if (avail.length > 1) {
+        const uC = getCallTokenBreakdown(c);
+        const exact = avail.filter(item => ledgerUsageKey(getCallTokenBreakdown(item)) === ledgerUsageKey(uC));
+        if (exact.length === 1) matched = exact[0];
+      }
+      if (matched) {
+        matchedTranscriptReqs.add(matched);
+        break;
+      }
+    }
+    if (matched) {
+      applyTranscriptMatch(ledgerKey, c, cidKey, matched);
+    } else {
+      unmatchedAfterRespId.push([ledgerKey, c]);
+    }
+  }
+
   // Pass 1B: 跨键 stepIndex 对齐（同步骤出现多条调用或回退重发时强制精确三元组+时间窗，禁止宽松合并撞车）
   const unmatchedLedgerPass2 = [];
-  for (const [ledgerKey, c] of unmatchedAfterExactId) {
-    const cidKey = String(c.callId || ledgerKey);
+  for (const [ledgerKey, c] of unmatchedAfterRespId) {
+    const rawLedgerKey = unwrapSourceScopedLedgerKey(ledgerKey).rawCallId;
+    const cidKey = unwrapSourceScopedLedgerKey(String(c.callId || rawLedgerKey)).rawCallId;
     let matched = null;
     if (c.cascadeId) {
       const cSrc = c.source || 'desktop';
@@ -7987,19 +8907,24 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
         const sKey = `${cSrc}:${cCid}#${stIdx}`;
         const stepList = reqsByStepKey.get(sKey) || [];
         const multiRealAtStep = (realLedgerCountByStepKey.get(sKey) || 0) > 1 || stepList.length > 1 || Boolean(parsedLedgerFb?.variantSuffix);
-        if (multiRealAtStep && (uC.inp + uC.cap + uC.out) > 0) {
-          matched = takeUnmatchedReq(stepList, (item) => {
+        if (multiRealAtStep && uC.tot > 0) {
+          const at = !c.dateIsProvisional && getCallSortTimestamp(c);
+          const ranked = at ? [...stepList].sort((a, b) =>
+            Number(getCallSortTimestamp(b) === at) - Number(getCallSortTimestamp(a) === at)) : stepList;
+          matched = takeUnmatchedReq(ranked, (item) => {
             if (!canFallbackLink(ledgerKey, c, cidKey, item)) return false;
-            if (!areCallRecordsModelCompatible(c, item)) return false;
             if (!areLedgerCallTimestampsCompatible(c, item)) return false;
+            if (isPinnedDbRefreshedMatch(c, item)) return true;
+            if (!areCallRecordsModelCompatible(c, item)) return false;
             const uItem = getCallTokenBreakdown(item);
-            return uItem.inp === uC.inp && uItem.cap === uC.cap && uItem.out === uC.out;
+            return ledgerUsageKey(uItem) === ledgerUsageKey(uC);
           });
         } else if (!multiRealAtStep) {
           const cIsFallback = isStepFallbackCallId(ledgerKey, c.cascadeId) || isStepFallbackCallId(cidKey, c.cascadeId);
           matched = takeUnmatchedReq(stepList, (item) => {
             if (!canFallbackLink(ledgerKey, c, cidKey, item)) return false;
             if (!areLedgerCallTimestampsCompatible(c, item)) return false;
+            if (isPinnedDbRefreshedMatch(c, item)) return true;
             const rId = String(item.callId || '');
             const rIsFallback = !rId || isStepFallbackCallId(rId, item.cascadeId);
             return (cIsFallback && !rIsFallback)
@@ -8023,8 +8948,8 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
     for (const r of recentRequests) {
       if (matchedTranscriptReqs.has(r) || !r.cascadeId) continue;
       const uR = getCallTokenBreakdown(r);
-      if (uR.inp + uR.cap + uR.out <= 0) continue;
-      const uKey = `${r.source || 'desktop'}:${String(r.cascadeId).toLowerCase()}:${uR.inp}:${uR.cap}:${uR.out}`;
+      if (uR.inp + uR.cw + uR.cap + uR.out <= 0) continue;
+      const uKey = `${r.source || 'desktop'}:${String(r.cascadeId).toLowerCase()}:${ledgerUsageKey(uR)}`;
       let list = reqsByUsageKey.get(uKey);
       if (!list) { list = []; reqsByUsageKey.set(uKey, list); }
       list.push(r);
@@ -8035,11 +8960,12 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
       if (c.stepIndex !== null && c.stepIndex !== undefined) continue;
       if (extractCallStepNumbers(c, ledgerKey).length > 0) continue;
       const uC = getCallTokenBreakdown(c);
-      if (uC.inp + uC.cap + uC.out <= 0) continue;
-      const uKey = `${c.source || 'desktop'}:${String(c.cascadeId).toLowerCase()}:${uC.inp}:${uC.cap}:${uC.out}`;
+      if (uC.inp + uC.cw + uC.cap + uC.out <= 0) continue;
+      const uKey = `${c.source || 'desktop'}:${String(c.cascadeId).toLowerCase()}:${ledgerUsageKey(uC)}`;
       let list = ledgerCandsByUsageKey.get(uKey);
       if (!list) { list = []; ledgerCandsByUsageKey.set(uKey, list); }
-      list.push([ledgerKey, c, String(c.callId || ledgerKey)]);
+      const rawLedgerKey = unwrapSourceScopedLedgerKey(ledgerKey).rawCallId;
+      list.push([ledgerKey, c, unwrapSourceScopedLedgerKey(String(c.callId || rawLedgerKey)).rawCallId]);
     }
     for (const [uKey, ledgerGroup] of ledgerCandsByUsageKey.entries()) {
       const reqCandidates = (reqsByUsageKey.get(uKey) || []).filter(item => !matchedTranscriptReqs.has(item));
@@ -8049,7 +8975,7 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
       for (const lEntry of ledgerGroup) {
         const [ledgerKey, c, cidKey] = lEntry;
         const compatReqs = reqCandidates.filter(
-          item => canFallbackLink(ledgerKey, c, cidKey, item) && areCallRecordsModelCompatible(c, item)
+          item => canFallbackLink(ledgerKey, c, cidKey, item) && areCallRecordsModelCompatible(c, item) && areLedgerCallTimestampsCompatible(c, item)
         );
         ledgerToCompatibleReqs.set(lEntry, compatReqs);
         for (const rItem of compatReqs) {
@@ -8071,6 +8997,13 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
     }
   }
 
+  for (const mk of movedOccurrences) {
+    if (matchedLedgerKeys.has(mk)) continue;
+    const movedRec = initialCallsMap[mk];
+    if (!movedRec || !movedRec.mergedFallbackKey || isStepFallbackCallId(mk, movedRec.cascadeId)) continue;
+    ledgerEnrichmentCalls.push({ ...movedRec, _fallbackKeyAligned: true });
+  }
+
   // 向账本写入既有记录的富化更新（补齐 model / 最新完整用量 / stepIndex）以及未匹配的真实扫描调用：
   // 已计价模型、带显式 responseId、或带有明确模型名的调用落盘至 pricing_ledger_v1.json；
   // 缺模型且无 responseId 的 provisional fallback 暂不落盘（避免污染 RPC 对账门禁），其已删会话保留由 archiveV2.unpersistedBySource 接管
@@ -8078,8 +9011,8 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
     !matchedTranscriptReqs.has(r) &&
     r.callId &&
     !isSyntheticCall(r.callId, r) &&
-    (r.totalTokens > 0 || (r.inputTokens + (r.cacheTokens || 0) + r.outputTokens) > 0) &&
-    (r.isPriced || !isStepFallbackCallId(r.callId, r.cascadeId) || Boolean(r.model && String(r.model).trim()))
+    (isFailedOrCanceledCall(r) || r.totalTokens > 0 || (r.inputTokens + (r.cacheWriteTokens ?? r.cacheCreationInputTokens ?? 0) + (r.cacheTokens || 0) + r.outputTokens) > 0) &&
+    (isFailedOrCanceledCall(r) || r.isPriced || !isStepFallbackCallId(r.callId, r.cascadeId) || Boolean(r.model && String(r.model).trim()))
   );
   const ledgerUpdates = [
     ...ledgerEnrichmentCalls,
@@ -8095,10 +9028,19 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
   }
 
   const effectiveCallsMap = { ...(loadPricingLedger(agDir, ledgerReadOpt).calls || {}) };
-  for (const [origKey, { targetCallId, merged }] of inMemoryEnrichments.entries()) {
-    if (effectiveCallsMap[targetCallId]) {
-      const diskRec = effectiveCallsMap[targetCallId];
-      const nextMerged = mergeSameCallRecords(diskRec, merged, targetCallId, merged.stepIndex, false, true);
+  if (options.readOnly) alignTranscriptOccurrences(effectiveCallsMap, recentRequests);
+  for (const [origKey, { targetCallId, source: enrichSrc, merged, dbRefreshed, dbClearFields, fallbackAligned }] of inMemoryEnrichments.entries()) {
+    const resolvedTargetKey = findLedgerKeyForSource(effectiveCallsMap, targetCallId, enrichSrc || merged.source || 'desktop');
+    if (resolvedTargetKey && effectiveCallsMap[resolvedTargetKey]) {
+      const diskRec = effectiveCallsMap[resolvedTargetKey];
+      const incRec = (dbRefreshed || fallbackAligned)
+        ? {
+          ...merged,
+          ...(dbRefreshed ? { _dbRefreshed: true, ...(dbClearFields ? { _dbClearFields: dbClearFields } : {}) } : {}),
+          ...(fallbackAligned ? { _fallbackKeyAligned: true } : {})
+        }
+        : merged;
+      const nextMerged = mergeSameCallRecords(diskRec, incRec, targetCallId, merged.stepIndex, false, true);
       if (diskRec.attributionRepairVersion === CURRENT_ATTRIBUTION_REPAIR_VERSION) {
         nextMerged.attributionRepairVersion = diskRec.attributionRepairVersion;
         if (diskRec.accountAttributionConfidence === 'unattributed') {
@@ -8112,19 +9054,32 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
           if (diskRec.accountAttributionEvidence) nextMerged.accountAttributionEvidence = diskRec.accountAttributionEvidence;
         }
       }
-      effectiveCallsMap[targetCallId] = nextMerged;
+      effectiveCallsMap[resolvedTargetKey] = nextMerged;
+      matchedLedgerKeys.add(resolvedTargetKey);
+      callEffectiveDate.set(resolvedTargetKey, nextMerged.date || callEffectiveDate.get(origKey) || null);
     } else if (effectiveCallsMap[origKey]) {
-      if (targetCallId !== origKey) delete effectiveCallsMap[origKey];
-      effectiveCallsMap[targetCallId] = merged;
+      const storeKey = resolveLedgerStorageKey(effectiveCallsMap, targetCallId, enrichSrc || merged.source || 'desktop');
+      if (storeKey !== origKey) delete effectiveCallsMap[origKey];
+      effectiveCallsMap[storeKey] = merged;
+      matchedLedgerKeys.add(storeKey);
+      callEffectiveDate.set(storeKey, merged.date || callEffectiveDate.get(origKey) || null);
     }
   }
 
   const finalRealKeysByStep = new Map();
+  const finalRealKeysByResponseId = new Map();
   for (const [ledgerKey, c] of Object.entries(effectiveCallsMap)) {
     if (!c || !c.cascadeId) continue;
-    if (isStepFallbackCallId(ledgerKey, c.cascadeId)) continue;
     const src = c.source || 'desktop';
     const cid = String(c.cascadeId).toLowerCase();
+    for (const idCand of [unwrapSourceScopedLedgerKey(ledgerKey).rawCallId, c.callId, c.responseId]) {
+      if (!idCand || isStepFallbackCallId(String(idCand), c.cascadeId)) continue;
+      const rKey = `${src}:${cid}\0${String(idCand)}`;
+      let rList = finalRealKeysByResponseId.get(rKey);
+      if (!rList) { rList = []; finalRealKeysByResponseId.set(rKey, rList); }
+      if (!rList.includes(ledgerKey)) rList.push(ledgerKey);
+    }
+    if (isStepFallbackCallId(ledgerKey, c.cascadeId)) continue;
     for (const st of extractCallStepNumbers(c, ledgerKey)) {
       const sKey = `${src}:${cid}#${st}`;
       let list = finalRealKeysByStep.get(sKey);
@@ -8134,37 +9089,65 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
   }
   for (const r of unmatchedTranscriptReqsToPersist) {
     const rKey = String(r.callId);
-    let persistedKey = effectiveCallsMap[rKey] ? rKey : null;
+    const rSrc = r.source || 'desktop';
+    let persistedKey = findLedgerKeyForSource(effectiveCallsMap, rKey, rSrc);
     const parsedRFb = parseStepFallbackKey(rKey, r.cascadeId);
+    if (!persistedKey && parsedRFb && r.cascadeId && r.responseId && !isStepFallbackCallId(String(r.responseId), r.cascadeId)) {
+      const rCid = String(r.cascadeId).toLowerCase();
+      const rRev = extractSourceRevision(r);
+      const rCands = (finalRealKeysByResponseId.get(`${rSrc}:${rCid}\0${String(r.responseId)}`) || [])
+        .filter(k => effectiveCallsMap[k]
+          && areCallRecordsModelCompatible(effectiveCallsMap[k], r)
+          && areLedgerCallTimestampsCompatible(effectiveCallsMap[k], r));
+      if (rCands.length === 1) {
+        const kRev = extractSourceRevision(effectiveCallsMap[rCands[0]]);
+        const hasDistinctRev = kRev !== null && rRev !== null && kRev !== rRev;
+        if (hasDistinctRev || isConfirmableSingleStepMatch(effectiveCallsMap[rCands[0]], r)) {
+          persistedKey = rCands[0];
+        }
+      } else if (rCands.length > 1) {
+        const uR = getCallTokenBreakdown(r);
+        const exactR = rCands.filter(k => ledgerUsageKey(getCallTokenBreakdown(effectiveCallsMap[k])) === ledgerUsageKey(uR));
+        if (exactR.length === 1) persistedKey = exactR[0];
+      }
+    }
     if (!persistedKey && parsedRFb && r.cascadeId && r.stepIndex !== null && r.stepIndex !== undefined) {
-      const sKey = `${r.source || 'desktop'}:${String(r.cascadeId).toLowerCase()}#${r.stepIndex}`;
+      const sKey = `${rSrc}:${String(r.cascadeId).toLowerCase()}#${r.stepIndex}`;
       const stepSiblingCount = (reqsByStepKey.get(sKey) || []).length;
       const cands = (finalRealKeysByStep.get(sKey) || [])
-        .filter(k => effectiveCallsMap[k] && areCallRecordsModelCompatible(effectiveCallsMap[k], r));
-      if (cands.length === 1 && stepSiblingCount <= 1 && !parsedRFb.variantSuffix) {
-        if (isConfirmableSingleStepMatch(effectiveCallsMap[cands[0]], r) && areLedgerCallTimestampsCompatible(effectiveCallsMap[cands[0]], r)) {
+        .filter(k => effectiveCallsMap[k] && (!effectiveCallsMap[k].mergedFallbackKey || effectiveCallsMap[k].mergedFallbackKey === rKey)
+          && (isPinnedDbRefreshedMatch(effectiveCallsMap[k], r) || areCallRecordsModelCompatible(effectiveCallsMap[k], r)));
+      if (cands.length === 1 && (effectiveCallsMap[cands[0]].mergedFallbackKey === rKey || (stepSiblingCount <= 1 && !parsedRFb.variantSuffix))) {
+        if ((isPinnedDbRefreshedMatch(effectiveCallsMap[cands[0]], r) || isConfirmableSingleStepMatch(effectiveCallsMap[cands[0]], r)) && areLedgerCallTimestampsCompatible(effectiveCallsMap[cands[0]], r)) {
           persistedKey = cands[0];
         }
       } else if (cands.length >= 1) {
         const uR = getCallTokenBreakdown(r);
-        if (uR.inp + uR.cap + uR.out > 0) {
+        if (uR.inp + uR.cw + uR.cap + uR.out > 0) {
           const exact = cands.filter(k => {
             const uK = getCallTokenBreakdown(effectiveCallsMap[k]);
-            return uK.inp === uR.inp && uK.cap === uR.cap && uK.out === uR.out && areLedgerCallTimestampsCompatible(effectiveCallsMap[k], r);
+            return ledgerUsageKey(uK) === ledgerUsageKey(uR) && areLedgerCallTimestampsCompatible(effectiveCallsMap[k], r);
           });
           if (exact.length === 1) persistedKey = exact[0];
         }
       }
     }
+    if (options.readOnly && persistedKey && effectiveCallsMap[persistedKey] && unwrapSourceScopedLedgerKey(persistedKey).rawCallId !== rKey) {
+      effectiveCallsMap[persistedKey] = mergeSameCallRecords(effectiveCallsMap[persistedKey], r, persistedKey, null, false, true);
+    }
     if (!persistedKey && !isSyntheticCall(rKey, r)) {
-      effectiveCallsMap[rKey] = r;
-      persistedKey = rKey;
+      const storeKey = resolveLedgerStorageKey(effectiveCallsMap, rKey, rSrc);
+      effectiveCallsMap[storeKey] = r;
+      persistedKey = storeKey;
     }
     if (persistedKey) {
       matchedTranscriptReqs.add(r);
       matchedLedgerKeys.add(persistedKey);
       callEffectiveDate.set(persistedKey, r.date || effectiveCallsMap[persistedKey].date || null);
     }
+  }
+  if (options.readOnly) {
+    reconcileConfirmableDuplicateStepCalls(effectiveCallsMap);
   }
 
   const finalCallsEntries = Object.entries(effectiveCallsMap);
@@ -8256,9 +9239,9 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
         const cap = Math.max(0, Number(rec.cache) || 0);
         const outp = Math.max(0, Number(rec.output) || 0);
         const steps = Math.max(1, Number(rec.steps) || 0);
-        accumulateDailyEntry(preservedUnpersistedDaily[srcName], dk, inp, cap, outp, tot, steps);
+        accumulateDailyEntry(preservedUnpersistedDaily[srcName], dk, inp, cap, outp, tot, steps, Math.max(0, Number(rec.cacheWrite) || 0));
         if (!nextUnpersistedBySource[srcName][cidLower]) nextUnpersistedBySource[srcName][cidLower] = {};
-        accumulateDailyEntry(nextUnpersistedBySource[srcName][cidLower], dk, inp, cap, outp, tot, steps);
+        accumulateDailyEntry(nextUnpersistedBySource[srcName][cidLower], dk, inp, cap, outp, tot, steps, Math.max(0, Number(rec.cacheWrite) || 0));
       }
     }
   }
@@ -8359,6 +9342,7 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
   ]);
 
   let grandTotalTokens = 0, totalInputTokens = 0, totalCacheWriteTokens = 0, totalOutputTokens = 0, totalCacheTokens = 0, totalSteps = 0;
+  let activeDaysCount = 0;
   let todayTokens = 0, monthTokens = 0, yearTokens = 0;
   let currentMonthInput = 0, currentMonthCacheWrite = 0, currentMonthOutput = 0, currentMonthCache = 0, currentMonthSteps = 0;
   let archDeskUncovSteps = 0, archDeskUncovTokens = 0;
@@ -8370,7 +9354,8 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
 
   for (const k of Array.from(allDateKeys).sort()) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(k)) continue;
-    registerDate(k);
+    const isFutureDay = k > todayKey;
+    if (!isFutureDay) registerDate(k);
     const uD = unionBySource.desktop[k] || { total: 0, input: 0, output: 0, cache: 0, steps: 0 };
     const uC = unionBySource.cli[k] || { total: 0, input: 0, output: 0, cache: 0, steps: 0 };
     const pUD = preservedUnpersistedDaily.desktop[k] || { total: 0, input: 0, output: 0, cache: 0, steps: 0 };
@@ -8418,6 +9403,9 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
     };
     dailyMapAll[k] = dayRec;
 
+    if (isFutureDay) continue;
+    if (dayRec.total > 0) activeDaysCount++;
+
     grandTotalTokens += dayRec.total;
     totalInputTokens += dayRec.input;
     totalCacheWriteTokens += dayCw;
@@ -8455,7 +9443,8 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
       archMonthUncovSteps += pudSteps + pucSteps + fdSteps + fcSteps + fuSteps;
     }
   }
-  if (!earliestDate) earliestDate = todayKey;
+  if (earliestDate && earliestDate > todayKey) earliestDate = null;
+  if (!earliestDate && Object.keys(dailyMapAll).length === 0) earliestDate = todayKey;
 
   const frozenLegacyBySource = {
     desktop: frozenDesk,
@@ -8464,7 +9453,7 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
   };
 
   // 分来源与全量动态统计未被账本覆盖的剩余未计价请求与原因
-  const unmatchedRecentUnpriced = recentRequests.filter(r => !matchedTranscriptReqs.has(r) && !r.isPriced);
+  const unmatchedRecentUnpriced = recentRequests.filter(r => !matchedTranscriptReqs.has(r) && !r.isPriced && !isFailedOrCanceledCall(r) && (!r.date || String(r.date).slice(0, 10) <= todayKey));
   const desktopRecentUnpriced = unmatchedRecentUnpriced.filter(r => r.source === 'desktop');
   const cliRecentUnpriced = unmatchedRecentUnpriced.filter(r => r.source === 'cli');
 
@@ -8472,9 +9461,9 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
     const reasons = { missingModel: extraCount, unsupportedModel: 0, missingUsage: 0 };
     let tokens = extraTokens;
     for (const it of items) {
-      tokens += (it.inputTokens + it.cacheTokens + it.outputTokens);
+      tokens += getCallTokenBreakdown(it).tot;
       if (!it.model) reasons.missingModel++;
-      else if ((it.inputTokens + it.cacheTokens + it.outputTokens) === 0) reasons.missingUsage++;
+      else if (getCallTokenBreakdown(it).tot === 0) reasons.missingUsage++;
       else reasons.unsupportedModel++;
     }
     return { count: items.length + extraCount, tokens, reasons };
@@ -8491,16 +9480,23 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
     missingUsage: deskUnpriced.reasons.missingUsage + cliUnpriced.reasons.missingUsage
   };
 
-  const costEstimateAll = summarizeApiCost(mergedCalls, totalUnpricedCount, totalUnpricedReasons, totalUnpricedTokens);
-  const costEstimateDesktop = summarizeApiCost(mergedCalls.filter(c => (c.source || 'desktop') === 'desktop'), deskUnpriced.count, deskUnpriced.reasons, deskUnpriced.tokens);
-  const costEstimateCli = summarizeApiCost(mergedCalls.filter(c => c.source === 'cli'), cliUnpriced.count, cliUnpriced.reasons, cliUnpriced.tokens);
+  const nonFutureCalls = finalCallsEntries
+    .filter(([ledgerKey, c]) => {
+      if (!c) return false;
+      const effDate = resolveLedgerCallDate(ledgerKey, c);
+      return !effDate || effDate <= todayKey;
+    })
+    .map(([, c]) => c);
+  const costEstimateAll = summarizeApiCost(nonFutureCalls, totalUnpricedCount, totalUnpricedReasons, totalUnpricedTokens);
+  const costEstimateDesktop = summarizeApiCost(nonFutureCalls.filter(c => (c.source || 'desktop') === 'desktop'), deskUnpriced.count, deskUnpriced.reasons, deskUnpriced.tokens);
+  const costEstimateCli = summarizeApiCost(nonFutureCalls.filter(c => c.source === 'cli'), cliUnpriced.count, cliUnpriced.reasons, cliUnpriced.tokens);
 
   // 本期 (本月自然月) 账本过滤与计价分析（仅追加未被账本覆盖的本月剩余步骤与 v2/v1 遗留差额）
   const currentMonthCalls = finalCallsEntries
     .filter(([ledgerKey, c]) => {
       if (!c) return false;
       const effDate = resolveLedgerCallDate(ledgerKey, c);
-      return effDate && effDate.startsWith(monthPrefix);
+      return effDate && effDate <= todayKey && effDate.startsWith(monthPrefix);
     })
     .map(([, c]) => c);
   const currentMonthUnmatchedReqs = unmatchedRecentUnpriced.filter(r => r.date && String(r.date).startsWith(monthPrefix));
@@ -8590,7 +9586,7 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
   const sumSourceMapTotals = (srcDailyMap) => {
     let inp = 0, cw = 0, outp = 0, cap = 0, tot = 0, mInp = 0, mCw = 0, mOutp = 0, mCap = 0, mTot = 0;
     for (const [dk, rec] of Object.entries(srcDailyMap || {})) {
-      if (!rec) continue;
+      if (!rec || dk > todayKey) continue;
       inp += Number(rec.input) || 0;
       cw += Number(rec.cacheWrite) || 0;
       outp += Number(rec.output) || 0;
@@ -8637,11 +9633,20 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
     if (!UUID_SESSION_FILE_RE.test(`${cid}.db`) || !Number.isInteger(call.stepIndex) || options.fs || isFsMonkeyPatched()) return null;
     const source = call.source === 'cli' ? 'cli' : 'desktop';
     const key = `${source}:${cid}`;
-    if (!localSpeedDb.has(key)) {
+    let entry = localSpeedDb.get(key);
+    if (!entry) {
       const dirs = source === 'cli' ? cliAgDirs : desktopAgDirs;
-      localSpeedDb.set(key, dirs.map(dir => loadConversationDbMeta(path.join(dir, 'conversations', `${cid}.db`), cid).stepMetaMap).filter(map => map.size));
+      entry = { paths: dirs.map(dir => path.join(dir, 'conversations', `${cid}.db`)), loaded: new Map() };
+      localSpeedDb.set(key, entry);
     }
-    for (const map of localSpeedDb.get(key)) {
+    for (const p of entry.paths) {
+      if (checkedDbSteps.get(p)?.has(call.stepIndex)) continue;
+      let map = entry.loaded.get(p);
+      if (!entry.loaded.has(p)) {
+        map = loadConversationDbMeta(p, cid).stepMetaMap;
+        entry.loaded.set(p, map);
+      }
+      if (!map || !map.size) continue;
       const meta = map.get(call.stepIndex);
       if (meta?.responseId && (meta.responseId === call.responseId || meta.responseId === call.callId)) return meta;
     }
@@ -8653,13 +9658,16 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
     const [ledgerKey, call] = finalCallsEntries[index];
     let c = call;
     if (!isValidSpeedSample(c) && Number(c.outputTokens) > 0) {
-      const matched = matchedReqByCallKey.get(ledgerKey) || matchedReqByCallKey.get(call.callId);
+      const directMatched = matchedReqByCallKey.get(ledgerKey);
+      const rawFallbackMatched = !directMatched ? matchedReqByCallKey.get(call.callId) : null;
+      const matched = directMatched
+        || ((rawFallbackMatched && (rawFallbackMatched.source || 'desktop') === (call.source || 'desktop')) ? rawFallbackMatched : null);
       const db = !call.speedArchive && !matched?.durationSec ? speedDbMeta(c) : null;
       c = { ...call };
       for (const key of ['durationSec', 'ttftSec', 'streamingSec', 'tps', 'streamingTps', 'origin']) {
         c[key] ??= call.speedArchive?.[key] ?? matched?.[key] ?? db?.[key];
       }
-      if (db && c.durationSec == null && Number(c.streamingSec) > 0) {
+      if ((db || matched) && c.durationSec == null && Number(c.streamingSec) > 0) {
         c.durationSec = Number(c.ttftSec || 0) + Number(c.streamingSec);
       }
     }
@@ -8702,7 +9710,7 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
       const cache = Math.max(0, Number(c.cacheReadTokens ?? c.cacheTokens ?? c.cache_read_tokens ?? c.cached ?? 0) || 0);
       const outp = Math.max(0, Number(c.outputTokens ?? c.output_tokens ?? c.output ?? 0) || 0);
       const tot = inp + cw + cache + outp;
-      if (tot <= 0 && !c.error && c.status !== 'streaming') return;
+      if (tot <= 0 && !isFailedOrCanceledCall(c) && c.status !== 'streaming') return;
       const ts = getCallSortTimestamp(c);
       if (!Number.isFinite(ts) || ts <= 0) return;
       const key = String(c.callId || `${c.source || 'desktop'}:${c.cascadeId || ''}:${c.stepIndex ?? ''}:${ts}`);
@@ -8712,7 +9720,12 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
         const stepLookupKey = (c.cascadeId && Number.isInteger(c.stepIndex) && c.stepIndex >= 0)
           ? `${c.source || 'desktop'}:${String(c.cascadeId).toLowerCase()}#${c.stepIndex}`
           : '';
-        const liveMatched = matchedReqByCallKey.get(key) || (stepLookupKey ? matchedReqByStep.get(stepLookupKey) : null);
+        const cSrcLog = c.source || 'desktop';
+        const scopedLogMatched = matchedReqByCallKey.get(makeSourceScopedLedgerKey(cSrcLog, key));
+        const rawLogMatched = matchedReqByCallKey.get(key);
+        const liveMatched = scopedLogMatched
+          || ((rawLogMatched && (rawLogMatched.source || 'desktop') === cSrcLog) ? rawLogMatched : null)
+          || (stepLookupKey ? matchedReqByStep.get(stepLookupKey) : null);
         if (liveMatched && (c.ttftSec == null || c.streamingSec == null || c.durationSec == null || c.tps == null || c.streamingTps == null)) {
           viewCall = {
             ...c,
@@ -8776,9 +9789,9 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
       const totalInput = inp + cw + cache;
       const cacheReadPct = totalInput > 0 ? Number(((cache / totalInput) * 100).toFixed(1)) : null;
       const exactId = c.modelExactId || resolveStableModelId(c, modelConfigs) || null;
-      const status = c.status === 'streaming' ? 'streaming' : 'final';
+      const status = c.status || 'final';
       const errText = c.error ? String(c.error).slice(0, 200) : null;
-      const outcomeStatus = c.outcomeStatus || (errText ? 'failed' : (status === 'streaming' ? 'streaming' : 'success'));
+      const outcomeStatus = status === 'canceled' ? 'canceled' : c.outcomeStatus || (errText ? 'failed' : (status === 'streaming' ? 'streaming' : 'success'));
       const isFailed = isFailedOrCanceledCall({ error: errText, outcomeStatus, status });
       const liveCalc = calculateRequestApiCost({
         ...c,
@@ -8953,12 +9966,12 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
     availableModelDetails: livePlanStatus?.availableModelDetails || null
   });
 
-  const cacheReadStatsAll = summarizeDailyMapCacheStats(dailyMapAll);
-  const cacheReadStatsDesktop = summarizeDailyMapCacheStats(mergedDesktop);
-  const cacheReadStatsCli = summarizeDailyMapCacheStats(mergedCli);
-  const currentMonthCacheReadStatsAll = summarizeDailyMapCacheStats(dailyMapAll, monthPrefix);
-  const currentMonthCacheReadStatsDesktop = summarizeDailyMapCacheStats(mergedDesktop, monthPrefix);
-  const currentMonthCacheReadStatsCli = summarizeDailyMapCacheStats(mergedCli, monthPrefix);
+  const cacheReadStatsAll = summarizeDailyMapCacheStats(dailyMapAll, '', todayKey);
+  const cacheReadStatsDesktop = summarizeDailyMapCacheStats(mergedDesktop, '', todayKey);
+  const cacheReadStatsCli = summarizeDailyMapCacheStats(mergedCli, '', todayKey);
+  const currentMonthCacheReadStatsAll = summarizeDailyMapCacheStats(dailyMapAll, monthPrefix, todayKey);
+  const currentMonthCacheReadStatsDesktop = summarizeDailyMapCacheStats(mergedDesktop, monthPrefix, todayKey);
+  const currentMonthCacheReadStatsCli = summarizeDailyMapCacheStats(mergedCli, monthPrefix, todayKey);
 
   const prevAccountEmail = Object.prototype.hasOwnProperty.call(extraContext, 'prevAccountEmail')
     ? extraContext.prevAccountEmail
@@ -9031,7 +10044,7 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
       const dKey = resolveLedgerCallDate(ledgerKey, c);
       if (!dKey || !/^\d{4}-\d{2}-\d{2}$/.test(dKey)) continue;
       const uC = getCallTokenBreakdown(c);
-      if (uC.tot <= 0) continue;
+      if (uC.tot <= 0 && !isFailedOrCanceledCall(c)) continue;
       allDatedCalls.push({ c, dKey, u: uC, src: c.source === 'cli' ? 'cli' : 'desktop' });
     }
     for (const r of recentRequests) {
@@ -9039,7 +10052,7 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
       const dKey = r.date && /^\d{4}-\d{2}-\d{2}$/.test(String(r.date)) ? String(r.date).slice(0, 10) : null;
       if (!dKey) continue;
       const uR = getCallTokenBreakdown(r);
-      if (uR.tot <= 0) continue;
+      if (uR.tot <= 0 && !isFailedOrCanceledCall(r)) continue;
       allDatedCalls.push({ c: r, dKey, u: uR, src: r.source === 'cli' ? 'cli' : 'desktop' });
     }
 
@@ -9123,12 +10136,13 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
         if (!/^\d{4}-\d{2}-\d{2}$/.test(dk)) continue;
         const day = maps[src][dk] || emptyDay();
         const tokRec = srcDailyMap?.[dk] || null;
-        let resInCost = 0, resCapCost = 0, resOutCost = 0, residualCost = 0;
+        let unpricedTokens = 0, resInCost = 0, resCapCost = 0, resOutCost = 0, residualCost = 0;
         if (tokRec && Number(tokRec.total) > 0) {
           const resIn = Math.max(0, (Number(tokRec.input) || 0) - (day.pricedInputTokens + day.pricedCacheWriteTokens + day.failedInputTokens));
           const resCap = Math.max(0, (Number(tokRec.cache) || 0) - (day.pricedCacheTokens + day.failedCacheTokens));
           const resOut = Math.max(0, (Number(tokRec.output) || 0) - (day.pricedOutputTokens + day.failedOutputTokens));
-          if (resIn + resCap + resOut > 0) {
+          unpricedTokens = resIn + resCap + resOut;
+          if (unpricedTokens > 0) {
             const refRes = calculateReferenceModelCost({
               inputTokens: resIn,
               cacheTokens: resCap,
@@ -9156,6 +10170,7 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
           failedCallsCount: day.failedCallsCount,
           effectiveCallsCount: day.effectiveCallsCount,
           unpricedEffectiveCallsCount: day.unpricedEffectiveCallsCount,
+          unpricedTokens,
           coldMissLossUSD: Number(day.coldMissLossUSD.toFixed(6)),
           coldMissCallsCount: day.coldMissCallsCount,
           byCategoryCostUSD: {
@@ -9227,7 +10242,7 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
       archiveMap.set(cidLower, sa);
     }
     sa.totalTokens += uC.tot;
-    sa.inputTokens += uC.inp;
+    sa.inputTokens += uC.inp + uC.cw;
     sa.cacheReadTokens += uC.cap;
     sa.outputTokens += uC.out;
     sa.costUSD += costV;
@@ -9402,7 +10417,7 @@ async function collectTokenHistoryCoreAsync(options = {}, extraContext = {}) {
       totalSteps,
       totalConversations,
       firstUseDate: earliestDate,
-      activeDaysCount: Object.keys(dailyMapAll).length,
+      activeDaysCount,
       costEstimate,
       costEstimateCurrentMonth,
       referenceCost: {
@@ -9921,13 +10936,14 @@ function parseTranscriptForSessionTimeline(transcriptPath, cascadeId, convDir, s
   const toolEntries = [];
   const uuidExtractRe = /["']?conversationId["']?\s*[:=]\s*["']?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})["']?/gi;
 
-  if (!transcriptPath || !fs.existsSync(transcriptPath)) {
+  const fsImpl = extraOpts.fs || fs;
+  if (!transcriptPath || !fsImpl.existsSync(transcriptPath)) {
     return { turns, calls, subagentLinks, rawSteps, toolEntries };
   }
 
   let content = '';
   try {
-    content = fs.readFileSync(transcriptPath, 'utf8');
+    content = fsImpl.readFileSync(transcriptPath, 'utf8');
   } catch {
     return { turns, calls, subagentLinks, rawSteps, toolEntries };
   }
@@ -9939,10 +10955,15 @@ function parseTranscriptForSessionTimeline(transcriptPath, cascadeId, convDir, s
   const lines = content.split(/\r?\n/);
   const explicitUserTurns = [];
   const fallbackUserTurns = [];
+  const dispatchEvents = [];
   const pendingInvokes = [];
+  const anonymousClaimedInvokes = [];
+  const anonymousIdLinks = new WeakSet();
+  let firstPrompt = null;
   const parsedEvents = [];
   const stepUsageCounts = new Map();
-  const lastStepUsageByStep = new Map();
+  const stepIdentities = new Map();
+  const emittedUsage = new Map();
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -9962,58 +10983,33 @@ function parseTranscriptForSessionTimeline(transcriptPath, cascadeId, convDir, s
       const evCap = event.cache_read_tokens != null
         ? Number(event.cache_read_tokens || 0)
         : (evU?.cacheReadTokens != null ? Number(evU.cacheReadTokens || 0) : (evU?.cacheTokens != null ? Number(evU.cacheTokens || 0) : null));
-      if (evInp !== null || evCap !== null || evOut !== null) {
+      const directWrite = extractCacheWriteSplitTokens(event);
+      const split = directWrite.cacheWrite ? directWrite : extractCacheWriteSplitTokens(evU);
+      const evWrite = split.cacheWrite;
+      const state = normalizeTranscriptEventStatus(event.status);
+      const failedModelEvent = (['PLANNER_RESPONSE', 'MODEL_ERROR', 'LLM_ERROR'].includes(event.type) || event.chatModel)
+        && isFailedOrCanceledCall({ ...state, error: event.error });
+      if (evInp !== null || evCap !== null || evOut !== null || evWrite > 0 || failedModelEvent) {
         const evRawId = extractCallId(event, cascadeId, si);
-        const isFallback = isStepFallbackCallId(evRawId, cascadeId);
-        const explicitId = isFallback ? '' : evRawId;
-        const evCreated = event.created_at || event.createdAt || null;
-        const evTs = evCreated ? Date.parse(evCreated) : NaN;
-        const evModelRaw = event.chatModel?.model || event.chatModel?.responseModel || event.model || event.modelId || '';
-        const evNormModel = String(normalizeModelId(evModelRaw) || evModelRaw || '').trim().toLowerCase();
-        const evStatus = event.status === 'RUNNING' ? 'streaming' : 'final';
-        const prev = lastStepUsageByStep.get(si);
-        let isSameInvocation = false;
+        const current = { ...state, error: event.error, sourceRevision: extractSourceRevision(event),
+          eventId: evRawId, cascadeId, stepIndex: si, _hasExplicitId: !isStepFallbackCallId(evRawId, cascadeId),
+          created_at: event.created_at || event.createdAt || null,
+          model: event.chatModel?.model || event.chatModel?.responseModel || event.model || event.modelId || '',
+          inp: evInp || 0, cap: evCap || 0, cw: evWrite, cw1h: split.cacheWrite1h, outp: evOut || 0,
+          tot: (evInp || 0) + (evCap || 0) + evWrite + (evOut || 0), parsedIdx };
+        assignDeterministicStepEventId(current, stepIdentities);
+        const prev = emittedUsage.get(current.eventId);
         if (prev) {
-          if (explicitId && prev.explicitId && explicitId === prev.explicitId) {
-            isSameInvocation = true;
-          } else if (!explicitId && !prev.explicitId) {
-            const exactSame =
-              prev.normModel === evNormModel &&
-              prev.inp === (evInp || 0) &&
-              prev.cap === (evCap || 0) &&
-              prev.outp === (evOut || 0) &&
-              prev.createdAt === evCreated;
-            const modelsCompat = !prev.normModel || !evNormModel || prev.normModel === evNormModel;
-            const timeClose = Number.isFinite(evTs) && Number.isFinite(prev.tsMs)
-              ? Math.abs(evTs - prev.tsMs) <= 120000
-              : prev.createdAt === evCreated;
-            if (exactSame) {
-              isSameInvocation = true;
-            } else if (modelsCompat && timeClose) {
-              if (prev.status === 'streaming') {
-                isSameInvocation = true;
-              } else if (evStatus === 'final' && prev.inp === (evInp || 0) && prev.cap === (evCap || 0) && (evOut || 0) >= prev.outp && prev.createdAt === evCreated) {
-                isSameInvocation = true;
-              }
+          if (staleCallState(prev, current)) {
+            evEntry._skipCallEmission = true;
+            continue;
             }
-          }
-        }
-        if (isSameInvocation) {
           parsedEvents[prev.parsedIdx]._skipCallEmission = true;
         } else {
           stepUsageCounts.set(si, (stepUsageCounts.get(si) || 0) + 1);
-        }
-        lastStepUsageByStep.set(si, {
-          parsedIdx,
-          explicitId,
-          createdAt: evCreated,
-          tsMs: evTs,
-          normModel: evNormModel,
-          inp: evInp || 0,
-          cap: evCap || 0,
-          outp: evOut || 0,
-          status: evStatus
-        });
+          }
+        evEntry.eventId = current.eventId;
+        emittedUsage.set(current.eventId, current);
       }
     }
   }
@@ -10030,6 +11026,22 @@ function parseTranscriptForSessionTimeline(transcriptPath, cascadeId, convDir, s
     const createdAt = event.created_at || event.createdAt || null;
     const ts = createdAt ? Date.parse(createdAt) : NaN;
     const validTs = Number.isFinite(ts) && ts > 0 ? ts : null;
+    if (event.type === 'SYSTEM_MESSAGE' && event.source === 'SYSTEM' && typeof event.content === 'string' && stepIndex != null) {
+      // Only the envelope is evidence. Do not read quoted messages from the body.
+      const header = event.content.split('<SYSTEM_MESSAGE>', 3).at(-1).trimStart();
+      const envelope = /^\[Message\]\s+timestamp=\S+\s+sender=([\w-]+)\s+priority=\S+\s+content=([^\n]*)/.exec(header);
+      if (envelope) {
+        const sender = envelope[1].toLowerCase();
+        const idle = sender === 'system' && /^Subagent ([0-9a-f-]{36}) has gone idle\b/i.exec(envelope[2]);
+        const stamp = /^\[Message\]\s+timestamp=(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))\s/.exec(header);
+        const timestamp = validTs || (stamp && Date.parse(stamp[1])) || null;
+        if (idle) dispatchEvents.push({ kind: 'idle', peer: idle[1].toLowerCase(), stepIndex, timestamp });
+        else if (sender !== 'system') {
+          if (!firstPrompt) firstPrompt = { kind: 'system_message', peer: sender };
+          dispatchEvents.push({ kind: 'received', peer: sender, stepIndex, timestamp });
+        }
+      }
+    }
 
     if (event.type === 'TOOL_RESULT' || event.source === 'TOOL_RESULT') {
       const resBody = typeof event.content === 'string'
@@ -10053,6 +11065,13 @@ function parseTranscriptForSessionTimeline(transcriptPath, cascadeId, convDir, s
     }
 
     if (event.type === 'USER_INPUT' || event.type === 'user' || event.role === 'user') {
+      if (!firstPrompt) firstPrompt = { kind: 'user_input' };
+      for (let j = pendingInvokes.length - 1; j >= 0; j--) {
+        pendingInvokes[j].crossedTurn = true;
+      }
+      for (let j = anonymousClaimedInvokes.length - 1; j >= 0; j--) {
+        anonymousClaimedInvokes[j].crossedTurn = true;
+      }
       const textBody = typeof event.content === 'string'
         ? event.content
         : (typeof event.text === 'string' ? event.text : (typeof event.userInput === 'string' ? event.userInput : ''));
@@ -10099,6 +11118,7 @@ function parseTranscriptForSessionTimeline(transcriptPath, cascadeId, convDir, s
         });
       }
     } else if (event.type === 'PLANNER_RESPONSE' || event.plannerResponse || typeof event.thinking === 'string') {
+      if (!firstPrompt) firstPrompt = { kind: 'planner_only' };
       const respTxt = typeof event.content === 'string' ? event.content : (event.plannerResponse?.response || '');
       const thinkTxt = typeof event.thinking === 'string' ? event.thinking : (event.plannerResponse?.thinking || '');
       if (rawSteps.length < 1500) {
@@ -10116,6 +11136,7 @@ function parseTranscriptForSessionTimeline(transcriptPath, cascadeId, convDir, s
         });
       }
     } else if (Array.isArray(event.tool_calls) && event.tool_calls.length) {
+      if (!firstPrompt) firstPrompt = { kind: 'planner_only' };
       if (rawSteps.length < 1500) {
         rawSteps.push({
           stepIndex,
@@ -10147,13 +11168,20 @@ function parseTranscriptForSessionTimeline(transcriptPath, cascadeId, convDir, s
           const typeArg = cleanArg(tc.args?.TypeName || (tc.name === 'swarm' ? `swarm:${cleanArg(tc.args?.action) || 'worker'}` : ''));
           const rcptArg = cleanArg(tc.args?.Recipient || tc.args?.name);
           const promptArg = cleanArg(tc.args?.Prompt ?? tc.args?.Message ?? tc.args?.brief);
-          pendingInvokes.push({
-            stepIndex,
-            toolName: tc.name,
-            role: roleArg,
-            typeName: typeArg,
-            recipient: rcptArg
-          });
+          if (!tc.error && !event.error) {
+            if (tc.name === 'send_message') {
+              if (rcptArg && stepIndex != null) dispatchEvents.push({ kind: 'send', peer: rcptArg.toLowerCase(), stepIndex, timestamp: validTs });
+            } else if (tc.name !== 'swarm' || /^(?:add|spawn|create)$/i.test(cleanArg(tc.args?.action))) {
+              if (pendingInvokes.some(inv => inv.anonymousResults)) {
+                for (let j = pendingInvokes.length - 1; j >= 0; j--) {
+                  if (!pendingInvokes[j].id) pendingInvokes.splice(j, 1);
+                }
+              }
+              pendingInvokes.push({ stepIndex, toolName: tc.name, id: tc.id || tc.tool_call_id || tc.toolCallId,
+                mixed: event.tool_calls.some(t => !['invoke_subagent', 'swarm'].includes(t?.name)),
+                role: roleArg, typeName: typeArg });
+            }
+          }
           subagentReceipts.push({
             id: `rcpt-inv-${stepIndex ?? i}-${subagentReceipts.length}`,
             stepIndex,
@@ -10169,33 +11197,185 @@ function parseTranscriptForSessionTimeline(transcriptPath, cascadeId, convDir, s
       }
     }
 
-    if (typeof event.content === 'string' && event.content.includes('conversationId')) {
-      let m;
-      uuidExtractRe.lastIndex = 0;
-      while ((m = uuidExtractRe.exec(event.content)) !== null) {
-        const childCid = m[1];
-        if (!childCid || childCid.toLowerCase() === String(cascadeId).toLowerCase()) continue;
-        let matchedInvoke = null;
-        for (let pIdx = pendingInvokes.length - 1; pIdx >= 0; pIdx--) {
-          const inv = pendingInvokes[pIdx];
-          if ((inv.toolName === 'invoke_subagent' || inv.toolName === 'swarm') && (stepIndex === null || inv.stepIndex === null || Math.abs(stepIndex - inv.stepIndex) <= 15)) {
-            matchedInvoke = inv;
-            break;
-          }
-        }
-        const alreadyLinked = subagentLinks.find(l => l.childCid.toLowerCase() === childCid.toLowerCase());
-        if (!alreadyLinked) {
-          subagentLinks.push({
-            childCid,
-            parentCascadeId: cascadeId,
-            parentStepIndex: matchedInvoke?.stepIndex ?? stepIndex,
-            subagentRole: matchedInvoke?.role || '',
-            subagentType: matchedInvoke?.typeName || '',
-            confidence: 'verified_tool_output'
-          });
+    // Desktop emits a GENERIC JSON receipt. Never scan arbitrary user text, file contents or model prose.
+    const resultName = event.tool_name || event.toolName || event.name || '';
+    const resultId = event.tool_call_id || event.toolCallId || '';
+    const isToolResult = event.type === 'TOOL_RESULT' || event.source === 'TOOL_RESULT';
+    const resultBody = typeof event.content === 'string' ? event.content : (typeof event.output === 'string' ? event.output : '');
+    const generic = event.type === 'GENERIC' && (!event.source || event.source === 'MODEL');
+    const prefix = generic && /^(?:Created At: [^\n]+\nCompleted At: [^\n]+\n)?Created the following subagent:\s*/i.exec(resultBody);
+    if ((isToolResult || generic) && !event.error && resultBody.includes('conversationId')) {
+      const removeFromPools = (inv) => {
+        const pIdx = pendingInvokes.indexOf(inv);
+        if (pIdx >= 0) { pendingInvokes.splice(pIdx, 1); return 'pending'; }
+        const cIdx = anonymousClaimedInvokes.indexOf(inv);
+        if (cIdx >= 0) { anonymousClaimedInvokes.splice(cIdx, 1); return 'claimed'; }
+        return null;
+      };
+      const candidatePool = resultId ? [...pendingInvokes, ...anonymousClaimedInvokes] : pendingInvokes;
+      let eligible = candidatePool.filter(inv => (!resultId || resultId === inv.id)
+        && (!resultName || resultName === inv.toolName) && (stepIndex == null || inv.stepIndex == null || stepIndex >= inv.stepIndex));
+      if (!resultId && eligible.some(inv => !inv.id)) eligible = eligible.filter(inv => !inv.id);
+      // Only a desktop creation envelope or an explicit tool identity can disambiguate a mixed batch.
+      const isolated = eligible.length && eligible.every(inv => !inv.mixed && inv.stepIndex === toolEntries.at(-1)?.stepIndex);
+      const canPair = resultId || resultName || prefix || isolated;
+      // Anonymous, unordered results cannot prove parentage. Retire a completed ambiguous
+      // batch together, without letting its unclaimed slots steal later dispatches.
+      if (!canPair && eligible.length > 1 && eligible.every(inv => !inv.id && !inv.mixed)) {
+        const batch = eligible[0];
+        batch.anonymousResults = (batch.anonymousResults || 0) + 1;
+        if (batch.anonymousResults >= eligible.length) {
+          for (const inv of eligible) removeFromPools(inv);
         }
       }
-      if (subagentReceipts.length < 150) {
+      let receiptId = '';
+      if (eligible.length && canPair) {
+        const body = prefix ? resultBody.slice(prefix[0].length) : resultBody;
+        try {
+          // Some desktop versions append a separate Details section after the JSON.
+          const obj = JSON.parse(prefix ? body.slice(0, body.lastIndexOf('}') + 1) : body);
+          if (typeof obj?.conversationId === 'string') receiptId = obj.conversationId;
+        } catch {
+          if (isToolResult && (resultName || resultId || eligible.every(inv => inv.toolName === 'swarm'))) {
+            uuidExtractRe.lastIndex = 0;
+            receiptId = uuidExtractRe.exec(resultBody)?.[1] || '';
+          }
+        }
+      }
+      const isExplicitIdMatch = Boolean(resultId && eligible.length === 1 && eligible[0].id === resultId);
+      const matchedInvoke = isExplicitIdMatch
+        ? eligible[0]
+        : (eligible.length === 1 && !eligible[0].uncertain && !eligible[0].crossedTurn && !eligible[0].ambiguousStep ? eligible[0] : null);
+      const sameStep = isExplicitIdMatch
+        ? (eligible[0].stepIndex != null)
+        : (eligible.length > 0 && !eligible.some(inv => inv.crossedTurn || inv.ambiguousStep) && eligible.every(inv => inv.stepIndex === eligible[0].stepIndex));
+      const spawnStep = sameStep ? eligible[0].stepIndex : null;
+      const canClearDisambiguatedSlot = (slot, batch) => Boolean(
+        slot && Array.isArray(batch) && batch.length >= 2
+        && batch.every(p => p === slot || (!pendingInvokes.includes(p) && !anonymousClaimedInvokes.includes(p)))
+        && !anonymousClaimedInvokes.some(c => Array.isArray(c.claimedBatch) && c.claimedBatch.includes(slot))
+      );
+      const clearResolvedAmbiguousPendingSlots = () => {
+        for (const slot of pendingInvokes) {
+          if (!slot || (!slot.uncertain && !slot.ambiguousStep)) continue;
+          if (!Array.isArray(slot.ambiguousBatches) || !slot.ambiguousBatches.length) continue;
+          if (slot.ambiguousBatches.every(batch => canClearDisambiguatedSlot(slot, batch))) {
+            delete slot.uncertain;
+            delete slot.ambiguousStep;
+            delete slot.ambiguousBatches;
+          }
+        }
+      };
+      let linked = false;
+      const childCid = receiptId.toLowerCase();
+      const anonymousOnlyIdDispatches = !resultId && eligible.length > 0 && eligible.every(inv => Boolean(inv.id));
+      const existingLink = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(childCid)
+        ? subagentLinks.find(l => l.childCid === childCid)
+        : null;
+      if (/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(childCid)
+          && childCid !== String(cascadeId).toLowerCase() && !existingLink) {
+        linked = true;
+        const linkObj = {
+          childCid, parentCascadeId: cascadeId, parentStepIndex: spawnStep,
+          subagentRole: matchedInvoke?.role || '', subagentType: matchedInvoke?.typeName || '',
+          confidence: spawnStep != null ? 'verified_tool_output' : 'verified_unassigned'
+        };
+        subagentLinks.push(linkObj);
+        if (anonymousOnlyIdDispatches) anonymousIdLinks.add(linkObj);
+        if (!resultId) {
+          const batchCopy = eligible.slice();
+          if (eligible.length > 1) {
+            for (const inv of eligible) {
+              inv.uncertain = true;
+              if (!sameStep) inv.ambiguousStep = true;
+              if (anonymousOnlyIdDispatches) {
+                if (!Array.isArray(inv.ambiguousBatches)) inv.ambiguousBatches = [];
+                inv.ambiguousBatches.push(batchCopy);
+              }
+            }
+          }
+          const claimed = eligible[0];
+          removeFromPools(claimed);
+          if (claimed.id) {
+            claimed.claimedForCid = childCid;
+            claimed.claimedBatch = batchCopy;
+            anonymousClaimedInvokes.push(claimed);
+          }
+        } else {
+          if (eligible.length > 1) {
+            for (const inv of eligible) {
+              inv.uncertain = true;
+              if (!sameStep) inv.ambiguousStep = true;
+            }
+          }
+          const chosen = eligible[0];
+          const fromPool = removeFromPools(chosen);
+          if (fromPool === 'claimed' && Array.isArray(chosen.claimedBatch)) {
+            const peer = chosen.claimedBatch.find(p => p !== chosen && p.id && pendingInvokes.includes(p));
+            if (peer) {
+              removeFromPools(peer);
+              peer.claimedForCid = chosen.claimedForCid;
+              peer.claimedBatch = chosen.claimedBatch;
+              anonymousClaimedInvokes.push(peer);
+            }
+          }
+          if (eligible.length === 1) {
+            clearResolvedAmbiguousPendingSlots();
+          }
+        }
+      } else if (existingLink && resultId && (existingLink.confidence === 'verified_unassigned' || anonymousIdLinks.has(existingLink)) && spawnStep != null) {
+        existingLink.parentStepIndex = spawnStep;
+        existingLink.subagentRole = matchedInvoke?.role || existingLink.subagentRole;
+        existingLink.subagentType = matchedInvoke?.typeName || existingLink.subagentType;
+        existingLink.confidence = 'verified_tool_output';
+        anonymousIdLinks.delete(existingLink);
+        if (eligible.length === 1) {
+          const chosen = eligible[0];
+          const fromPool = removeFromPools(chosen);
+          if (fromPool === 'pending') {
+            const wrongClaimed = anonymousClaimedInvokes.find(inv => inv.claimedForCid === childCid);
+            if (wrongClaimed) {
+              const wrongBatch = wrongClaimed.claimedBatch;
+              removeFromPools(wrongClaimed);
+              delete wrongClaimed.claimedForCid;
+              delete wrongClaimed.claimedBatch;
+              pendingInvokes.push(wrongClaimed);
+              if (canClearDisambiguatedSlot(wrongClaimed, wrongBatch)) {
+                delete wrongClaimed.uncertain;
+                delete wrongClaimed.ambiguousStep;
+              }
+            }
+          } else if (fromPool === 'claimed') {
+            if (chosen.claimedForCid && chosen.claimedForCid !== childCid) {
+              const wrongClaimed = anonymousClaimedInvokes.find(inv => inv.claimedForCid === childCid);
+              if (wrongClaimed) {
+                wrongClaimed.claimedForCid = chosen.claimedForCid;
+                const mergedBatch = [];
+                for (const p of [...(Array.isArray(wrongClaimed.claimedBatch) ? wrongClaimed.claimedBatch : []), ...(Array.isArray(chosen.claimedBatch) ? chosen.claimedBatch : [])]) {
+                  if (p && !mergedBatch.includes(p)) mergedBatch.push(p);
+                }
+                wrongClaimed.claimedBatch = mergedBatch;
+              } else if (Array.isArray(chosen.claimedBatch)) {
+                const peer = chosen.claimedBatch.find(p => p !== chosen && p.id && pendingInvokes.includes(p));
+                if (peer) {
+                  removeFromPools(peer);
+                  peer.claimedForCid = chosen.claimedForCid;
+                  peer.claimedBatch = chosen.claimedBatch;
+                  anonymousClaimedInvokes.push(peer);
+                }
+              }
+            } else if (chosen.claimedForCid === childCid && Array.isArray(chosen.claimedBatch)) {
+              const pendingPeers = chosen.claimedBatch.filter(p => p !== chosen && pendingInvokes.includes(p));
+              if (pendingPeers.length === 1 && canClearDisambiguatedSlot(pendingPeers[0], chosen.claimedBatch)) {
+                delete pendingPeers[0].uncertain;
+                delete pendingPeers[0].ambiguousStep;
+              }
+            }
+          }
+          clearResolvedAmbiguousPendingSlots();
+        }
+      }
+      if (linked && subagentReceipts.length < 150) {
         subagentReceipts.push({
           id: `rcpt-ret-${stepIndex ?? i}-${subagentReceipts.length}`,
           stepIndex,
@@ -10204,19 +11384,19 @@ function parseTranscriptForSessionTimeline(transcriptPath, cascadeId, convDir, s
           toAgent: 'main',
           kind: 'subagent_receipt',
           status: event.error ? 'failed' : 'completed',
-          summary: sanitizeCompositionPreview(event.content, 110),
-          detail: sanitizeCompositionPreview(event.content, 2000)
+          summary: sanitizeCompositionPreview(resultBody, 110),
+          detail: sanitizeCompositionPreview(resultBody, 2000)
         });
       }
     }
 
     const u = event.chatModel?.usage || null;
-    const hasTokenFields = event.input_tokens != null || event.cache_creation_input_tokens != null || event.output_tokens != null || event.cache_read_tokens != null || u != null;
+    const hasTokenFields = event.input_tokens != null || extractCacheWriteSplitTokens(event).cacheWrite > 0 || event.output_tokens != null || event.cache_read_tokens != null || u != null;
     if (!hasTokenFields && !event.error && event.type !== 'PLANNER_RESPONSE') continue;
 
     const inp = event.input_tokens != null ? Math.max(0, Number(event.input_tokens || 0) || 0) : (u?.inputTokens != null ? Math.max(0, Number(u.inputTokens || 0) || 0) : null);
     const cwSplit = extractCacheWriteSplitTokens({
-      cache_creation_input_tokens: event.cache_creation_input_tokens ?? event.cacheCreationInputTokens ?? u?.cacheCreationInputTokens ?? u?.cacheWriteTokens ?? u?.cacheWriteInputTokens,
+      cache_creation_input_tokens: event.cache_creation_input_tokens ?? event.cacheWriteTokens ?? event.cacheCreationInputTokens ?? u?.cacheCreationInputTokens ?? u?.cacheWriteTokens ?? u?.cacheWriteInputTokens,
       cacheWrite1hTokens: event.cacheWrite1hTokens ?? event.cacheCreation1hInputTokens ?? event.ephemeral_1h_input_tokens ?? u?.cacheCreation1hInputTokens ?? u?.cacheWrite1hTokens ?? u?.ephemeral_1h_input_tokens,
       cacheWrite5mTokens: event.cacheWrite5mTokens ?? event.cacheCreation5mInputTokens ?? event.ephemeral_5m_input_tokens ?? u?.cacheCreation5mInputTokens ?? u?.cacheWrite5mTokens ?? u?.ephemeral_5m_input_tokens,
       cache_creation: event.cache_creation || event.cacheCreation || u?.cache_creation || u?.cacheCreation
@@ -10233,7 +11413,7 @@ function parseTranscriptForSessionTimeline(transcriptPath, cascadeId, convDir, s
     const evTimelineError = formatErrorValueToText(event.error, 500);
     const evTimelineState = normalizeTranscriptEventStatus(event.status);
     const isModelErrorEvent = Boolean(
-      evTimelineError && (
+      (evTimelineError || isFailedOrCanceledCall(evTimelineState)) && (
         event.type === 'PLANNER_RESPONSE' ||
         event.type === 'MODEL_ERROR' ||
         event.type === 'LLM_ERROR' ||
@@ -10248,24 +11428,27 @@ function parseTranscriptForSessionTimeline(transcriptPath, cascadeId, convDir, s
     const modelExactId = event.chatModel?.modelId || event.modelId || dbStep?.modelExactId || '';
     const modelLabel = event.chatModel?.modelDisplayName || dbStep?.modelLabel || '';
 
-    const stepTotalOcc = (stepIndex !== null && hasUsageNums) ? (stepUsageCounts.get(stepIndex) || 1) : 1;
+    const stepTotalOcc = (stepIndex !== null && (hasUsageNums || isModelErrorEvent)) ? (stepUsageCounts.get(stepIndex) || 1) : 1;
     let occ = 1;
     if (stepIndex !== null && hasUsageNums) {
       occ = (stepUsageSeen.get(stepIndex) || 0) + 1;
       stepUsageSeen.set(stepIndex, occ);
     }
-    const callId = (stepTotalOcc > 1 && stepIndex !== null)
-      ? `${cascadeId}#${stepIndex}@${occ}`
-      : (dbStep?.responseId || extractCallId(event, cascadeId, stepIndex ?? i));
+    const callId = parsedEvents[idx].eventId || extractCallId(event, cascadeId, stepIndex ?? i);
+    const attachedResponseId = (stepIndex !== null && isStepFallbackCallId(callId, cascadeId) && stepTotalOcc === 1 && dbStep?.responseId)
+      ? dbStep.responseId
+      : null;
     if (!callId) continue;
 
     const allowDbSpeed = stepTotalOcc === 1 || occ === stepTotalOcc;
 
     calls.push({
       callId,
+      ...(attachedResponseId ? { responseId: attachedResponseId } : {}),
       cascadeId,
       source: sourceName,
       stepIndex,
+      ...(dbStep?.stepIndices && dbStep.responseId && (dbStep.responseId === callId || dbStep.responseId === attachedResponseId) ? { stepIndices: dbStep.stepIndices } : {}),
       model,
       ...(modelExactId ? { modelExactId } : {}),
       ...(modelLabel ? { modelLabel } : {}),
@@ -10281,6 +11464,7 @@ function parseTranscriptForSessionTimeline(transcriptPath, cascadeId, convDir, s
       ttftSec: allowDbSpeed ? (dbStep?.ttftSec ?? null) : null,
       streamingSec: allowDbSpeed ? (dbStep?.streamingSec ?? null) : null,
       status: evTimelineState.status,
+      sourceRevision: extractSourceRevision(event),
       ...(evTimelineState.outcomeStatus && evTimelineState.outcomeStatus !== 'streaming' ? { outcomeStatus: evTimelineState.outcomeStatus } : {}),
       ...(evTimelineError ? { error: evTimelineError } : {}),
       date: validTs ? formatLocalDateKey(new Date(validTs)) : null,
@@ -10293,10 +11477,10 @@ function parseTranscriptForSessionTimeline(transcriptPath, cascadeId, convDir, s
 
   const chosenTurns = explicitUserTurns.length ? explicitUserTurns : fallbackUserTurns;
   for (const t of chosenTurns) turns.push(t);
-  return { turns, calls, subagentLinks, rawSteps, toolEntries, toolResultsByStep, subagentReceipts, dbMeta };
+  return { turns, calls, subagentLinks, rawSteps, toolEntries, toolResultsByStep, subagentReceipts, dispatchEvents, firstPrompt, firstPromptKind: firstPrompt?.kind || null, dbMeta };
 }
 
-const subagentParentIndexCache = { dirMtimesKey: '', byParent: new Map(), at: 0 };
+const subagentParentIndexCache = { dirMtimesKey: '', byParent: new Map(), relations: new Map(), at: 0 };
 
 /**
  * 基于目录签名缓存扫描所有可用根目录 conversations/*.db，查找显式记录了 parentCascadeId / rootCascadeId 的子代理会话。
@@ -10315,15 +11499,43 @@ function findSubagentChildrenFromConvDirs(parentCascadeId, convDirs = [], option
     } catch { }
   }
   const dirKey = dirSigParts.join('|');
-  if (subagentParentIndexCache.dirMtimesKey !== dirKey || (Date.now() - subagentParentIndexCache.at) > 60000) {
+  let anyDbSigChanged = false;
+  if (subagentParentIndexCache.dirMtimesKey === dirKey && (Date.now() - subagentParentIndexCache.at) <= 15000) {
+    for (const [dbPath, meta] of subagentParentIndexCache.relations.entries()) {
+      const curSig = getDbFileCacheSig(dbPath)?.sig;
+      if (curSig !== meta?.sig) {
+        anyDbSigChanged = true;
+        break;
+      }
+    }
+  }
+  if (subagentParentIndexCache.dirMtimesKey !== dirKey || anyDbSigChanged || (Date.now() - subagentParentIndexCache.at) > 15000) {
     const nextByParent = new Map();
+    // Keep only relationship fields across index refreshes. Full step maps remain bounded.
+    const relations = new Map();
     for (const cDir of uniqueConvDirs) {
       try {
         if (!origFsMethods.existsSync(cDir)) continue;
         for (const name of origFsMethods.readdirSync(cDir)) {
           if (!name.endsWith('.db')) continue;
           const cid = name.slice(0, -3);
-          const dbMeta = loadConversationDbMeta(path.join(cDir, name), cid);
+          const dbPath = path.join(cDir, name);
+          const sig = getDbFileCacheSig(dbPath)?.sig;
+          let dbMeta = subagentParentIndexCache.relations.get(dbPath);
+          if (!sig || dbMeta?.sig !== sig || dbMeta?.skippedPlaceholder) {
+            const loaded = loadConversationDbMeta(dbPath, cid);
+            if (loaded.skippedReason) {
+              // Retain only the last verified relationship, or store a placeholder sig so in-place recovery triggers reload.
+              if (!sig || !['wal_without_shm', 'initializing_empty_db', 'SQLITE_BUSY', 'SQLITE_LOCKED'].includes(loaded.skippedReason)) continue;
+              if (!dbMeta) {
+                dbMeta = { sig, parentCascadeId: '', rootCascadeId: '', subagentType: '', subagentRole: '', skippedPlaceholder: true };
+              }
+            } else {
+              const { parentCascadeId, rootCascadeId, subagentType, subagentRole } = loaded;
+              dbMeta = { sig, parentCascadeId, rootCascadeId, subagentType, subagentRole };
+            }
+          }
+          if (sig) relations.set(dbPath, dbMeta);
           const pRaw = String(dbMeta.parentCascadeId || '').trim();
           const rRaw = String(dbMeta.rootCascadeId || '').trim();
           const parentKeys = new Set([pRaw.toLowerCase(), rRaw.toLowerCase()].filter(k => k && k !== cid.toLowerCase()));
@@ -10346,6 +11558,7 @@ function findSubagentChildrenFromConvDirs(parentCascadeId, convDirs = [], option
     }
     subagentParentIndexCache.dirMtimesKey = dirKey;
     subagentParentIndexCache.byParent = nextByParent;
+    subagentParentIndexCache.relations = relations;
     subagentParentIndexCache.at = Date.now();
   }
   return subagentParentIndexCache.byParent.get(normParent) || [];
@@ -10370,68 +11583,157 @@ function findSessionTranscriptInRoots(targetCid, rootEntries = [], fsImpl = fs) 
 /**
  * 同步收集与指定主会话明确关联的可验证子代理调用（仅只读访问本地目录与传入账本数组）
  */
-function collectVerifiedSubagentCallsForSessionSync({ cascadeId, rootEntries = [], initialLinks = [], ledgerCalls = [], parseOptions = {} } = {}) {
+function collectVerifiedSubagentCallsForSessionSync({
+  cascadeId, rootEntries = [], initialLinks = [], dispatchEvents = [], turns = [],
+  ancestorIds = [], ledgerCalls = [], parseOptions = {}
+} = {}) {
   const cid = String(cascadeId || '').trim();
   const fsImpl = parseOptions.fs || fs;
   const subagentMap = new Map();
-  for (const link of (Array.isArray(initialLinks) ? initialLinks : [])) {
-    if (link && link.childCid) {
-      subagentMap.set(String(link.childCid).toLowerCase(), { ...link });
-    }
+  const root = cid.toLowerCase();
+  const excluded = new Set([root, ...ancestorIds.filter(Boolean).map(id => String(id).toLowerCase())]);
+  const convDirs = rootEntries.map(r => path.join(r.dir, 'conversations'));
+  const transcripts = new Map([[root, { dispatchEvents }]]);
+  const byChild = new Map();
+  for (const c of ledgerCalls) {
+    if (!c?.cascadeId) continue;
+    const key = String(c.cascadeId).toLowerCase();
+    if (!byChild.has(key)) byChild.set(key, []);
+    byChild.get(key).push(c);
   }
 
-  const dbChildren = findSubagentChildrenFromConvDirs(cid, rootEntries.map(r => path.join(r.dir, 'conversations')), parseOptions);
-  for (const dc of dbChildren) {
-    const k = dc.childCid.toLowerCase();
-    const existing = subagentMap.get(k);
-    if (!existing) {
-      subagentMap.set(k, {
-        childCid: dc.childCid,
-        parentCascadeId: dc.parentCascadeId || cid,
-        parentStepIndex: null,
-        subagentRole: dc.subagentRole || '',
-        subagentType: dc.subagentType || '',
-        confidence: 'verified_db_meta'
+  // Iterate the growing map once per child. Prefer a verified spawn step over a DB-only root link.
+  const discover = (parent, links) => {
+    const dbLinks = findSubagentChildrenFromConvDirs(parent, convDirs, parseOptions);
+    for (const link of [...links, ...dbLinks]) {
+      const key = String(link?.childCid || '').toLowerCase();
+      if (!key || excluded.has(key) || key === parent || /[\\/]|\.\./.test(key)) continue;
+      const existing = subagentMap.get(key);
+      if (existing && (existing.parentStepIndex != null || link.parentStepIndex == null)) {
+        if (!existing.subagentType && link.subagentType) existing.subagentType = link.subagentType;
+        continue;
+      }
+      subagentMap.set(key, {
+        childCid: link.childCid,
+        parentCascadeId: link.parentCascadeId || parent,
+        parentStepIndex: link.parentStepIndex ?? null,
+        subagentType: link.subagentType || existing?.subagentType || '',
+        subagentRole: link.subagentRole || existing?.subagentRole || '',
+        confidence: link.confidence || 'verified_db_meta'
       });
-    } else if (!existing.subagentType && dc.subagentType) {
-      existing.subagentType = dc.subagentType;
     }
+  };
+  discover(root, initialLinks);
+  for (const [key, link] of subagentMap) {
+    const file = findSessionTranscriptInRoots(link.childCid, rootEntries, fsImpl);
+    const parsed = file && parseTranscriptForSessionTimeline(file.path, link.childCid, file.convDir, file.source, parseOptions);
+    transcripts.set(key, parsed && { dispatchEvents: parsed.dispatchEvents, firstPrompt: parsed.firstPrompt || null, firstPromptKind: parsed.firstPromptKind || null, calls: parsed.calls, dbMeta: parsed.dbMeta });
+    discover(key, parsed?.subagentLinks || []);
+  }
+
+  // Project a child-local step through each ancestor's spawn / subsequent dispatch.
+  // A clock comparison cannot prove that the previous task finished.
+  const boundaries = new Map();
+  const roles = new Map();
+  for (const [key, link] of subagentMap) {
+    if (!link.subagentRole) continue;
+    const role = String(link.parentCascadeId).toLowerCase() + '|' + link.subagentRole.toLowerCase();
+    roles.set(role, roles.has(role) ? null : key);
+  }
+  for (const [key, link] of subagentMap) {
+    const parent = String(link.parentCascadeId).toLowerCase();
+    const role = link.subagentRole.toLowerCase();
+    const seen = new Set([key]);
+    const edges = [];
+    let sender = parent;
+    while (sender && !seen.has(sender)) {
+      seen.add(sender);
+      const direct = sender === parent;
+      const events = transcripts.get(sender)?.dispatchEvents || [];
+      const sends = events.filter(e => e.kind === 'send' && (!direct || e.stepIndex > link.parentStepIndex)
+        && (e.peer === key || (direct && role && e.peer === role)));
+      const childEvents = transcripts.get(key)?.dispatchEvents || [];
+      const childFirstPrompt = transcripts.get(key)?.firstPrompt || null;
+      const received = childEvents.filter(e => e.kind === 'received' && e.peer === sender);
+      const replies = received.slice(direct && childFirstPrompt?.kind === 'system_message' && childFirstPrompt?.peer === sender ? 1 : 0);
+      const identified = sends.filter(s => s.peer === key || roles.get(parent + '|' + role) === key);
+      for (let i = 0; i < sends.length; i++) {
+        const send = sends[i];
+        const index = identified.indexOf(send);
+        const prev = i ? sends[i - 1].stepIndex : (direct ? link.parentStepIndex : -1);
+        let idle = events.find(e => e.kind === 'idle' && e.peer === key && e.stepIndex > prev && e.stepIndex < send.stepIndex);
+        let receipt = index >= 0 && identified.length === sends.length && replies.length === sends.length
+          ? replies[index] : null;
+        if (!receipt && index >= 0 && send.timestamp && sends.every(s => s.timestamp)) {
+          // A missing middle receipt must never shift every later boundary.
+          const candidates = replies.filter(r => r.timestamp >= send.timestamp &&
+            (!sends[i + 1] || r.timestamp < sends[i + 1].timestamp));
+          if (candidates.length === 1) receipt = candidates[0];
+        }
+        if (!direct && !idle && send.timestamp && receipt) {
+          const earlier = childEvents.filter(e => e.kind === 'received' && e.stepIndex < receipt.stepIndex).at(-1);
+          if (earlier?.timestamp) {
+            idle = transcripts.get(parent)?.dispatchEvents?.find(e => e.kind === 'idle' && e.peer === key &&
+              e.timestamp > earlier.timestamp && e.timestamp < send.timestamp);
+          }
+        }
+        edges.push({ local: receipt?.stepIndex ?? null, sender, step: send.stepIndex, idle, timestamp: send.timestamp });
+      }
+      sender = subagentMap.get(sender)?.parentCascadeId?.toLowerCase();
+    }
+    boundaries.set(key, edges.sort((a, b) => (a.local ?? Infinity) - (b.local ?? Infinity)));
+  }
+  function rootStep(key, step, callTime) {
+    // Project only along verified ancestry. An unaligned send can leave multiple possible turns.
+    let pending = [{ key, step, callTime }];
+    const resolved = new Set();
+    const visited = new Set();
+    while (pending.length) {
+      const item = pending.pop();
+      if (item.key === root) { resolved.add(item.step); continue; }
+      const token = item.key + '|' + item.step;
+      if (visited.has(token)) continue;
+      visited.add(token);
+      const link = subagentMap.get(item.key);
+      if (link?.parentStepIndex == null) return null;
+      const possible = [{ key: link.parentCascadeId.toLowerCase(), step: link.parentStepIndex }];
+    const settled = new Map();
+      for (const edge of boundaries.get(item.key) || []) {
+      if (edge.local == null && settled.get(edge.sender) > edge.step) continue;
+        if (item.step != null && edge.local != null && item.step < edge.local) continue;
+        if (edge.local == null && edge.idle?.timestamp && item.callTime && item.callTime < edge.idle.timestamp) continue;
+        if (edge.local == null && edge.timestamp && item.callTime && item.callTime < edge.timestamp) continue;
+      if (edge.idle && item.step != null && edge.local != null) {
+        possible.length = 0;
+        settled.set(edge.sender, edge.step);
+      }
+        possible.push({ key: edge.sender, step: edge.step });
+      }
+      pending.push(...possible);
+    }
+    if (!resolved.size) return null;
+    const first = Math.min(...resolved);
+    const last = Math.max(...resolved);
+    if (first !== last && (!turns.length || turns.some(t => t.stepIndex == null || (t.stepIndex > first && t.stepIndex <= last)))) return null;
+    return first;
   }
 
   const subagentLinks = Array.from(subagentMap.values());
   const subagentCalls = [];
-  for (const link of subagentLinks) {
-    const childFile = findSessionTranscriptInRoots(link.childCid, rootEntries, fsImpl);
-    const childNorm = link.childCid.toLowerCase();
-    let childDbMeta = null;
-    if (childFile) {
-      const childParsed = parseTranscriptForSessionTimeline(childFile.path, link.childCid, childFile.convDir, childFile.source, parseOptions);
-      childDbMeta = childParsed.dbMeta || null;
-      for (const cc of childParsed.calls) {
-        subagentCalls.push({
-          ...cc,
-          agentRole: 'subagent',
-          parentCascadeId: link.parentCascadeId || cid,
-          parentStepIndex: link.parentStepIndex ?? null,
-          subagentType: link.subagentType || childDbMeta?.subagentType || '',
-          subagentRole: link.subagentRole || childDbMeta?.subagentRole || '',
-          attributionConfidence: link.confidence
-        });
-      }
-    }
-    for (const lc of ledgerCalls) {
-      if (!lc || !lc.cascadeId) continue;
-      if (String(lc.cascadeId).toLowerCase() === childNorm) {
-        subagentCalls.push({
-          ...lc,
-          agentRole: 'subagent',
-          parentCascadeId: link.parentCascadeId || cid,
-          parentStepIndex: link.parentStepIndex ?? null,
-          subagentType: link.subagentType || childDbMeta?.subagentType || '',
-          subagentRole: link.subagentRole || childDbMeta?.subagentRole || '',
-          attributionConfidence: link.confidence
-        });
-      }
+  for (const [key, link] of subagentMap) {
+    const parsed = transcripts.get(key);
+    for (const cc of [...(parsed?.calls || []), ...(byChild.get(key) || [])]) {
+      const parentStepIndex = rootStep(key, cc.stepIndex, cc.dateIsProvisional ? null : cc.timestamp);
+      subagentCalls.push({
+        ...cc,
+        agentRole: 'subagent',
+        parentCascadeId: link.parentCascadeId,
+        parentStepIndex,
+        turnAttribution: parentStepIndex == null ? 'ambiguous' : 'verified',
+        subagentType: link.subagentType || parsed?.dbMeta?.subagentType || '',
+        subagentRole: link.subagentRole || parsed?.dbMeta?.subagentRole || '',
+        attributionConfidence: link.confidence
+      });
     }
   }
   return { subagentLinks, subagentCalls };
@@ -10465,9 +11767,11 @@ async function collectSessionTimelineCoreAsync(cascadeId, options = {}) {
   // 1. 解析主会话自身 transcript + .db
   let mainToolResultsByStep = new Map();
   let mainSubagentReceipts = [];
-  const mainFile = findSessionTranscriptInRoots(cid, rootEntries, fs);
+  let dispatchEvents = [];
+  const mainFile = findSessionTranscriptInRoots(cid, rootEntries, options.fs || fs);
   if (mainFile) {
     const parsed = parseTranscriptForSessionTimeline(mainFile.path, cid, mainFile.convDir, mainFile.source, options);
+    dispatchEvents = parsed.dispatchEvents || [];
     allTurns.push(...parsed.turns);
     allCalls.push(...parsed.calls);
     if (Array.isArray(parsed.rawSteps)) mainRawSteps.push(...parsed.rawSteps);
@@ -10481,7 +11785,7 @@ async function collectSessionTimelineCoreAsync(cascadeId, options = {}) {
   } else if (!options.fs && !isFsMonkeyPatched()) {
     for (const r of rootEntries) {
       const dbP = path.join(r.dir, 'conversations', `${cid}.db`);
-      if (fs.existsSync(dbP)) {
+      if ((options.fs || fs).existsSync(dbP)) {
         mainDbMeta = loadConversationDbMeta(dbP, cid);
         break;
       }
@@ -10582,12 +11886,32 @@ async function collectSessionTimelineCoreAsync(cascadeId, options = {}) {
     }
   }
 
+  // 打开子会话时，宿主可能只记录父代理来信，没有 USER_INPUT。用实际收信步骤作为本视图的轮次边界。
+  let parent = String(mainDbMeta?.parentCascadeId || allCalls.find(c => c.parentCascadeId)?.parentCascadeId || '').toLowerCase();
+  if (!parent && !allTurns.length) {
+    const senders = new Set(dispatchEvents.filter(e => e.kind === 'received' && /^[0-9a-f-]{36}$/i.test(e.peer)).map(e => e.peer));
+    if (senders.size === 1) parent = [...senders][0];
+  }
+  if (!allTurns.length && parent && parent !== normCid) {
+    for (const e of dispatchEvents) {
+      if (e.kind === 'received' && e.peer === parent) {
+        allTurns.push({ stepIndex: e.stepIndex, timestamp: e.timestamp, source: 'PARENT_MESSAGE' });
+      }
+    }
+  }
+  if (!allTurns.length && allCalls.length && [...subagentMap.values()].some(l => l.parentStepIndex != null)) {
+    allTurns.push({ stepIndex: 0, source: 'IMPLICIT_INITIAL' });
+  }
+
   // 5-6. 收集已验证关联子代理（tool output + .db 元数据）的 transcript + .db + ledger 调用
   const { subagentLinks, subagentCalls } = collectVerifiedSubagentCallsForSessionSync({
     cascadeId: cid,
     rootEntries,
     initialLinks: Array.from(subagentMap.values()),
-    ledgerCalls,
+    ancestorIds: [parent, mainDbMeta?.rootCascadeId],
+    dispatchEvents,
+    turns: allTurns,
+    ledgerCalls: Array.isArray(options.liveCalls) ? ledgerCalls.concat(options.liveCalls) : ledgerCalls,
     parseOptions: options
   });
   for (const sc of subagentCalls) {
